@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "properties": {
+    "intent": {"type": "string", "enum": ["assignment", "conditional", "self_plan", "revise_due", "correction", "cancel", "none"]},
+    "tasks": {
+      "type": "array", "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "quote": {"type": "string", "maxLength": 2048},
+          "goal_quote": {"type": "string", "maxLength": 1024},
+          "assignee_quote": {"type": "string", "maxLength": 128},
+          "due_quote": {"type": "string", "maxLength": 128},
+          "condition_quote": {"type": "string", "maxLength": 512},
+          "recipient_quote": {"type": "string", "maxLength": 128},
+          "project_quote": {"type": "string", "maxLength": 256},
+          "requirements_quote": {"type": "string", "maxLength": 1024}
+        },
+        "required": ["quote", "goal_quote", "assignee_quote", "due_quote", "condition_quote", "recipient_quote", "project_quote", "requirements_quote"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["intent", "tasks"],
+  "additionalProperties": false
+}

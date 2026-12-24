@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "mvp_scope": "Two Android API 35 profiles completed eight-hour emulator endurance. Preview 7 passed a separate fifteen-minute screen-off emulator regression. One Android 15 handset completed short acoustic capture, explicit stop and cold reopen. Physical endurance and battery comparison remain pending.",
+  "current_preview_regression": {
+    "application_sha256": "eba8ad223f4fd6eebc10a7065ce360fcfbed193be951c349a9a45af95e8e73c4",
+    "wall_seconds": 900.473,
+    "emulator_audio_frame_coverage": 0.9914433858649843,
+    "host_microphone": false,
+    "evidence": "../../evals/modules/AND/evidence-progress/preview7-endurance/metrics.json"
+  },
+  "profiles": [
+    {
+      "serial": "emulator-5554",
+      "avd": "MemoWeave_API35",
+      "fingerprint": "google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys",
+      "complete": {
+        "kind": "complete",
+        "elapsed_ms": 28800150,
+        "coverage_by_audio_frames": 0.9996981265722574,
+        "public_replays": 96,
+        "public_saved": 120,
+        "samples": 480
+      },
+      "pss_mib": {
+        "min": 103.74609375,
+        "median": 108.1591796875,
+        "p95_nearest_rank": 111.9384765625,
+        "max": 115.5595703125
+      },
+      "observed_snapshot_heartbeat_age_ms": {
+        "median": 47.0,
+        "p95_nearest_rank": 1134,
+        "max": 2654
+      },
+      "observed_doze_samples": 29,
+      "events": [
+        {
+          "kind": "network_off",
+          "elapsed_ms": 5340488
+        },
+        {
+          "kind": "network_on",
+          "elapsed_ms": 7140744
+        },
+        {
+          "kind": "force_doze",
+          "elapsed_ms": 10740175,
+          "result": "Now forced in to deep idle mode"
+        },
+        {
+          "kind": "unforce_doze",
+          "elapsed_ms": 12540924
+        }
+      ]
+    },
+    {
+      "serial": "emulator-5556",
+      "avd": "MemoWeave_QA_API35",
+      "fingerprint": "google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys",
+      "complete": {
+        "kind": "complete",
+        "elapsed_ms": 28800468,
+        "coverage_by_audio_frames": 0.9997481985362182,
+        "public_replays": 96,
+        "public_saved": 120,
+        "samples": 480
+      },
+      "pss_mib": {
+        "min": 105.3583984375,
+        "median": 110.802734375,
+        "p95_nearest_rank": 114.4287109375,
+        "max": 117.056640625
+      },
+      "observed_snapshot_heartbeat_age_ms": {
+        "median": 48.0,
+        "p95_nearest_rank": 1152,
+        "max": 2851
+      },
+      "observed_doze_samples": 30,
+      "events": [
+        {
+          "kind": "network_off",
+          "elapsed_ms": 5340398
+        },
+        {
+          "kind": "network_on",
+          "elapsed_ms": 7140816
+        },
+        {
+          "kind": "force_doze",
+          "elapsed_ms": 10740628,
+          "result": "Now forced in to deep idle mode"
+        },
+        {
+          "kind": "unforce_doze",
+          "elapsed_ms": 12540619
+        }
+      ]
+    }
+  ],
+  "physical_short_capture": [
+    {
+      "model": "23049RAD8C",
+      "api": 35,
+      "speaker_and_microphone": "built_in",
+      "screen_off_capture_verified": true,
+      "foreground_notification_stop_verified": true,
+      "evidence": "../../evals/modules/AND/evidence-progress/physical-screen-off/actual.json"
+    }
+  ],
+  "actual_8h_capture_and_public_codec": true,
+  "physical_phone_approved": false,
+  "battery_delta_verified": false,
+  "bluetooth_and_oem_power_verified": false,
+  "telephone_audio_contention_verified": false
+}

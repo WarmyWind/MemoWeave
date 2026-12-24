@@ -1,0 +1,210 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ImportAnalysis",
+  "type": "object",
+  "required": [
+    "attempt",
+    "batch",
+    "item",
+    "operation",
+    "revision",
+    "source",
+    "source_revision",
+    "state"
+  ],
+  "properties": {
+    "attempt": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "batch": {
+      "$ref": "#/definitions/RunId"
+    },
+    "item": {
+      "$ref": "#/definitions/RunId"
+    },
+    "operation": {
+      "description": "Reused while waiting; replaced only by explicit retry/cold interruption.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/RunId"
+        }
+      ]
+    },
+    "result": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AnalysisResult"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "source": {
+      "$ref": "#/definitions/SourceRef"
+    },
+    "source_revision": {
+      "$ref": "#/definitions/RevisionRef"
+    },
+    "state": {
+      "$ref": "#/definitions/AnalysisState"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AnalysisResult": {
+      "type": "object",
+      "required": [
+        "candidates",
+        "complete",
+        "elapsed_ms",
+        "job",
+        "processed_units",
+        "skipped_units"
+      ],
+      "properties": {
+        "candidates": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "job": {
+          "$ref": "#/definitions/JobId"
+        },
+        "processed_units": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "processing_warnings": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped_units": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "AnalysisState": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "waiting_model",
+        "waiting_owner",
+        "running",
+        "completed",
+        "partial",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "JobId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    }
+  }
+}

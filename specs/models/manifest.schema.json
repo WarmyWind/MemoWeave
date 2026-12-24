@@ -1,0 +1,149 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ModelManifest",
+  "type": "object",
+  "required": [
+    "capability",
+    "conversion_revision",
+    "files",
+    "license",
+    "local_only",
+    "name",
+    "preprocessing_revision",
+    "revision",
+    "runtime",
+    "schema_version",
+    "source_url"
+  ],
+  "properties": {
+    "capability": {
+      "$ref": "#/definitions/Capability"
+    },
+    "conversion_revision": {
+      "type": "string"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ModelFile"
+      }
+    },
+    "license": {
+      "$ref": "#/definitions/ModelLicense"
+    },
+    "local_only": {
+      "type": "boolean"
+    },
+    "max_input_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "name": {
+      "type": "string"
+    },
+    "output_dimension": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "preprocessing_revision": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "runtime": {
+      "type": "string"
+    },
+    "sample_rate": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 1.0,
+      "minimum": 1.0
+    },
+    "source_url": {
+      "type": "string"
+    },
+    "tokenizer_revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "definitions": {
+    "Capability": {
+      "type": "string",
+      "enum": [
+        "vad",
+        "asr",
+        "speaker",
+        "ocr",
+        "embedding",
+        "structured_generation"
+      ]
+    },
+    "ModelFile": {
+      "type": "object",
+      "required": [
+        "bytes",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      }
+    },
+    "ModelLicense": {
+      "type": "object",
+      "required": [
+        "attribution",
+        "identifier",
+        "notice_files",
+        "source_url"
+      ],
+      "properties": {
+        "attribution": {
+          "type": "string"
+        },
+        "identifier": {
+          "type": "string"
+        },
+        "notice_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelFile"
+          }
+        },
+        "source_url": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "task": "OPS-004",
+  "technical_design": "织记（MemoWeave）技术方案文档.md",
+  "model_configuration": "specs/models/supported-combinations.json",
+  "release_verified_combinations": [],
+  "workstation_preview_validation": {
+    "device": "Windows x64 development workstation with 31.93 GiB RAM",
+    "scope": "First usable preview. Separate frozen native builds are identified in each measurement.",
+    "V1": "evals/modules/OPS/evidence-progress/hybrid-scale/parallel-cold-abba.json",
+    "V2": "evals/modules/OPS/evidence-progress/joint-capacity/isolated-ocr-fix-summary.json",
+    "V3": [
+      "evals/modules/OPS/evidence-progress/joint-capacity/native-capture-capacity.log",
+      "evals/modules/OPS/evidence-progress/joint-capacity/budget-egress.log",
+      "evals/modules/OPS/evidence-progress/joint-capacity/pi-run-budget.log",
+      "evals/modules/OPS/evidence-progress/joint-capacity/configured-codex-offline.json"
+    ],
+    "deferred": ["16 GiB baseline", "phone power during the same workload", "whole-machine offline run"]
+  },
+  "windows_candidates": [
+    {
+      "id": "windows-x64-16gb",
+      "architecture": "x64",
+      "minimum_logical_processors": 8,
+      "nominal_ram_gb": 16,
+      "minimum_available_disk_gb": 10,
+      "resource_profile": "CPU baseline with serialized heavy workers",
+      "measurements": {
+        "V1": "pending_frozen_host",
+        "V2": "pending_frozen_host",
+        "V3": "pending_budget_fault_matrix"
+      }
+    },
+    {
+      "id": "windows-x64-32gb-gpu",
+      "architecture": "x64",
+      "nominal_ram_gb": 32,
+      "gpu": "available",
+      "resource_profile": "enhanced candidate",
+      "measurements": {
+        "V1": "development_subsets_measured",
+        "V2": "development_two_hour_measured",
+        "V3": "pending_budget_fault_matrix"
+      }
+    }
+  ],
+  "android_candidates": {
+    "minimum_os_version": 12,
+    "minimum_api_level": 31,
+    "minimum_nominal_ram_gb": 6,
+    "required_physical_profiles": ["near_stock_android", "mainland_vendor_android"],
+    "foreground_microphone_service_checks_from_api": 34,
+    "physical_endurance_gate": "AND-004",
+    "emulator_evidence": "evals/modules/AND/8h-field-matrix.md"
+  },
+  "acceptance": {
+    "V1": {
+      "vector_count": 100000,
+      "vector_dimensions": 512,
+      "event_history_simulated_days": 180,
+      "current_object_p95_ms_max": 2000,
+      "hybrid_search_p95_ms_max": 3000,
+      "record": ["sample_count", "cold_and_warm_conditions", "actual_embedding_provider", "resource_load"]
+    },
+    "V2": {
+      "minimum_continuous_seconds": 7200,
+      "core_ui_resident_target_mb": 500,
+      "local_light_inference_working_set_target_mb": 2000,
+      "record": ["input_and_completion_rates", "oldest_unprocessed_age", "queue_depth", "degradation", "cpu", "ram", "disk", "phone_power"]
+    },
+    "V3": {
+      "initial_device_storage_budget_gb": 10,
+      "cases": ["disk_limit", "configured_cloud_limit", "offline"],
+      "assert": ["new_affected_cost_or_capture_is_blocked", "existing_results_remain_available", "accurate_state_reported"]
+    }
+  },
+  "development_evidence": {
+    "capacity": "evals/modules/OPS/evidence-progress/hybrid-scale/current-object-and-hybrid.json",
+    "period": "evals/modules/OPS/evidence-progress/period-capacity/period-180-days.json",
+    "joint_perception": "docs/交付记录/VAL-006/交付记录.md",
+    "joint_capacity_two_hours": "evals/modules/OPS/evidence-progress/joint-capacity/two-hour-summary.json",
+    "paced_speech": "docs/交付记录/SPC-004/交付记录.md"
+  }
+}

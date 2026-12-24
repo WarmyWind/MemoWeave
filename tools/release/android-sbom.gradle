@@ -1,0 +1,30 @@
+import org.cyclonedx.Version
+import org.cyclonedx.gradle.CyclonedxDirectTask
+import org.cyclonedx.gradle.CyclonedxPlugin
+import org.cyclonedx.model.Component
+
+initscript {
+    repositories {
+        gradlePluginPortal()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'org.cyclonedx.bom:org.cyclonedx.bom.gradle.plugin:3.6.1'
+    }
+}
+
+rootProject { root ->
+    root.pluginManager.apply(CyclonedxPlugin)
+    def application = root.project(':app')
+    application.tasks.named('cyclonedxDirectBom', CyclonedxDirectTask) { bom ->
+        def android = application.extensions.getByName('android')
+        bom.dependsOn('assembleRelease')
+        bom.includeConfigs = ['releaseRuntimeClasspath']
+        bom.failOnUnresolvedDependencies = true
+        bom.includeBuildSystem = false
+        bom.projectType = Component.Type.APPLICATION
+        bom.schemaVersion = Version.VERSION_16
+        bom.componentName = android.defaultConfig.applicationId
+        bom.componentVersion = android.defaultConfig.versionName
+    }
+}

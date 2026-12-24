@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "name": "vad",
+  "capability": "vad",
+  "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+  "revision": "published-artifact-sha256:9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+  "files": [
+    {
+      "path": "silero_vad.onnx",
+      "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+      "bytes": 643854
+    }
+  ],
+  "license": {
+    "identifier": "MIT",
+    "source_url": "https://github.com/snakers4/silero-vad/blob/master/LICENSE",
+    "attribution": "Silero Team; k2-fsa ONNX conversion",
+    "notice_files": [
+      {
+        "path": "PUBLISHER_LICENSE.txt",
+        "sha256": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b",
+        "bytes": 1075
+      }
+    ]
+  },
+  "runtime": "sherpa-onnx-2.0.1-cpu",
+  "conversion_revision": "publisher-graph-artifact-sha256:9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+  "preprocessing_revision": "local-worker-v1-sha256:539f5c3fb0b8984eb51f3dc7f5f152dc0d97616eb071ddf722d32f38ec838ed6",
+  "tokenizer_revision": null,
+  "sample_rate": 16000,
+  "output_dimension": null,
+  "max_input_tokens": null,
+  "local_only": true
+}

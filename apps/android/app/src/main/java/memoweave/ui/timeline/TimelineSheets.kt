@@ -1,0 +1,478 @@
+package memoweave.ui.timeline
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import memoweave.capture.OFFLINE_DRAFT_BADGE
+import memoweave.capture.SpeakerClaimRecord
+import memoweave.syncwire.MobileTaskItem
+import memoweave.syncwire.MobileTimelineItem
+import memoweave.ui.theme.MemoWeaveIcons
+import memoweave.ui.theme.MemoWeaveTheme
+import memoweave.ui.theme.SyncDialogSystemBars
+import java.time.LocalDate
+
+private val ENTRY_TYPES = listOf(
+    "note" to "笔记",
+    "decision" to "决策",
+    "milestone" to "里程碑",
+    "todo" to "待办",
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TimelineEntryEditorSheet(
+    initialDate: LocalDate,
+    editing: MobileTimelineItem?,
+    prefillTitle: String = "",
+    prefillBody: String = "",
+    paired: Boolean,
+    onSave: (title: String, body: String, entryType: String, date: String, tags: List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MemoWeaveTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var title by remember(editing, prefillTitle) { mutableStateOf(editing?.title ?: prefillTitle) }
+    var body by remember(editing, prefillBody) { mutableStateOf(editing?.body ?: prefillBody) }
+    var entryType by remember(editing) { mutableStateOf(editing?.entry_type?.takeIf { t -> ENTRY_TYPES.any { it.first == t } } ?: "note") }
+    var dateText by remember(editing, initialDate) { mutableStateOf(editing?.occurred_date ?: initialDate.toString()) }
+    var tagsText by remember(editing) { mutableStateOf(editing?.tags?.joinToString(", ") ?: "") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.textPrimary,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.border) },
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+    ) {
+        SyncDialogSystemBars(darkTheme = colors.isDark)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                if (editing == null) "新建时间线记录" else "编辑时间线记录",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold, color = colors.textPrimary),
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ENTRY_TYPES, key = { it.first }) { (code, label) ->
+                    val selected = entryType == code
+                    Surface(
+                        onClick = { entryType = code },
+                        shape = RoundedCornerShape(99.dp),
+                        color = if (selected) colors.brand else colors.surfaceMuted,
+                        border = BorderStroke(1.dp, if (selected) colors.brand else colors.border),
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = if (selected) colors.onBrand else colors.textSecondary,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it; error = null },
+                label = { Text("标题") },
+                placeholder = { Text("例如：完成阿波罗重构评审") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            )
+            OutlinedTextField(
+                value = body,
+                onValueChange = { body = it },
+                label = { Text("正文与要点") },
+                placeholder = { Text("记录关键结论、会议要点或后续行动…") },
+                minLines = 3,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = dateText,
+                    onValueChange = { dateText = it; error = null },
+                    label = { Text("日期") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                OutlinedTextField(
+                    value = tagsText,
+                    onValueChange = { tagsText = it },
+                    label = { Text("标签（逗号分隔）") },
+                    placeholder = { Text("阿波罗, 评审") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1.2f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+            }
+            error?.let { Text(it, color = colors.liveRed, style = MaterialTheme.typography.bodySmall) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text("取消") }
+                Button(
+                    onClick = {
+                        val t = title.trim()
+                        val d = dateText.trim()
+                        if (t.isEmpty()) {
+                            error = "请输入标题"
+                            return@Button
+                        }
+                        if (runCatching { LocalDate.parse(d) }.isFailure) {
+                            error = "日期格式请使用 YYYY-MM-DD"
+                            return@Button
+                        }
+                        val tags = tagsText.split(",", "，", " ").map { it.trim().removePrefix("#") }.filter { it.isNotEmpty() }
+                        onSave(t, body.trim(), entryType, d, tags)
+                    },
+                    modifier = Modifier.weight(1.4f).heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
+                ) {
+                    Text(if (paired) "保存并同步电脑" else "保存到本机")
+                }
+            }
+        }
+    }
+}
+
+sealed class TimelineDetailTarget {
+    data class KbEntry(val item: MobileTimelineItem) : TimelineDetailTarget()
+    data class DesktopEvent(val title: String, val summary: String?, val timeLabel: String) : TimelineDetailTarget()
+    data class DesktopTask(val task: MobileTaskItem, val done: Boolean) : TimelineDetailTarget()
+    data class LocalAudio(
+        val sourceId: String,
+        val timeLabel: String,
+        val durationText: String,
+        val statusLabel: String,
+        val onPhone: Boolean,
+        val offlineDraftText: String? = null,
+    ) : TimelineDetailTarget()
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun TimelineDetailSheet(
+    target: TimelineDetailTarget,
+    onEditKb: (MobileTimelineItem) -> Unit,
+    onToggleTodoKb: (MobileTimelineItem, Boolean) -> Unit,
+    onToggleArchiveKb: (MobileTimelineItem, Boolean) -> Unit,
+    onDeleteKb: (MobileTimelineItem) -> Unit,
+    onToggleDesktopTask: (MobileTaskItem) -> Unit,
+    onCopyText: (String) -> Unit,
+    onAddFollowupNote: (title: String, body: String) -> Unit,
+    onDismiss: () -> Unit,
+    speakerClaims: Map<String, SpeakerClaimRecord> = emptyMap(),
+    onClaimSpeaker: (sourceId: String, personName: String, enrollVoiceprint: Boolean) -> Unit = { _, _, _ -> },
+) {
+    val colors = MemoWeaveTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var claimDialogSourceId by remember { mutableStateOf<String?>(null) }
+    var claimDialogInitialName by remember { mutableStateOf("") }
+    var claimDialogInitialEnroll by remember { mutableStateOf(true) }
+    var claimDialogIsModify by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.textPrimary,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.border) },
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+    ) {
+        SyncDialogSystemBars(darkTheme = colors.isDark)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (target) {
+                is TimelineDetailTarget.KbEntry -> {
+                    val item = target.item
+                    val isTodo = item.entry_type == "todo"
+                    val isDone = item.todo_status == "done" || item.todo_status == "completed"
+                    val isVoice = isVoiceTimelineItem(item)
+                    val localClaim = speakerClaims[item.id]
+                    val resolvedSpeaker = resolveSpeakerDisplay(localClaim, extractSpeakerTrackMeta(item))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(shape = RoundedCornerShape(99.dp), color = colors.brandSoft) {
+                            Text(
+                                timelineEntryBadgeLabel(item),
+                                style = MaterialTheme.typography.labelSmall.copy(color = colors.brandDark),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                        Text(
+                            "${item.occurred_date} ${item.occurred_time} · ${sourceTypeLabel(item.source_type)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textMuted,
+                        )
+                        resolvedSpeaker?.let { sp ->
+                            Surface(
+                                shape = RoundedCornerShape(99.dp),
+                                color = if (sp.isRemote) colors.indigoSoft else colors.brandSoft,
+                            ) {
+                                Text(
+                                    sp.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = if (sp.isRemote) colors.indigo else colors.brandDark,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            sp.claimBadge?.let { badge ->
+                                SpeakerClaimStatusBadge(badge = badge, pending = sp.isPendingSync)
+                            }
+                        }
+                    }
+                    val cleanTitle = sanitizeDisplayText(item.title).ifEmpty { item.title.trim() }
+                    val cleanBody = item.body.replace(Regex("\\[\\s*]|【\\s*】"), "").trim()
+                    Text(cleanTitle, style = MaterialTheme.typography.titleLarge.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold))
+                    if (cleanBody.isNotBlank()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.surfaceMuted,
+                            border = BorderStroke(1.dp, colors.border),
+                        ) {
+                            Text(cleanBody, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary, modifier = Modifier.padding(14.dp))
+                        }
+                    }
+                    val displayTags = visibleTimelineTags(item.tags)
+                    if (displayTags.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(displayTags) { tag ->
+                                Surface(shape = RoundedCornerShape(99.dp), color = colors.surfaceMuted) {
+                                    Text("#$tag", style = MaterialTheme.typography.labelSmall.copy(color = colors.textSecondary), modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (isVoice) {
+                        OutlinedButton(
+                            onClick = {
+                                claimDialogSourceId = item.id
+                                claimDialogInitialName = localClaim?.personName ?: resolvedSpeaker?.label.orEmpty()
+                                claimDialogInitialEnroll = localClaim?.enrollVoiceprint ?: true
+                                claimDialogIsModify = localClaim != null
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.brandBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                        ) {
+                            Icon(MemoWeaveIcons.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (localClaim != null) "修改说话人" else "认领说话人")
+                        }
+                    }
+                    if (isTodo) {
+                        Button(
+                            onClick = { onToggleTodoKb(item, !isDone); onDismiss() },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
+                        ) {
+                            Icon(MemoWeaveIcons.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isDone) "重新打开待办" else "标记为已完成")
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onDismiss(); onEditKb(item) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(MemoWeaveIcons.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("编辑")
+                        }
+                        OutlinedButton(
+                            onClick = { onToggleArchiveKb(item, !item.archived); onDismiss() },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(MemoWeaveIcons.Archive, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (item.archived) "取消归档" else "归档")
+                        }
+                        OutlinedButton(
+                            onClick = { onDeleteKb(item); onDismiss() },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.liveRed),
+                            border = BorderStroke(1.dp, colors.liveRedBorder),
+                        ) {
+                            Icon(MemoWeaveIcons.Trash, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("删除")
+                        }
+                    }
+                }
+                is TimelineDetailTarget.DesktopEvent -> {
+                    Text("电脑工作事件 · ${target.timeLabel}", style = MaterialTheme.typography.labelMedium, color = colors.cyan)
+                    Text(target.title, style = MaterialTheme.typography.titleLarge.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold))
+                    target.summary?.takeIf { it.isNotBlank() }?.let { body ->
+                        Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceMuted) {
+                            Text(body, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary, modifier = Modifier.padding(14.dp))
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onCopyText(listOfNotNull(target.title, target.summary).joinToString("\n")); onDismiss() },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("复制内容") }
+                        Button(
+                            onClick = { onDismiss(); onAddFollowupNote(target.title, target.summary.orEmpty()) },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
+                        ) { Text("补充手记") }
+                    }
+                }
+                is TimelineDetailTarget.DesktopTask -> {
+                    val parsed = parseTaskHeadline(target.task.title)
+                    Text(
+                        if (target.done) "已完成待办" else "电脑同步待办",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (target.done) colors.green else colors.amberText,
+                    )
+                    Text(parsed.headline, style = MaterialTheme.typography.titleLarge.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold))
+                    parsed.meta?.let { Text("相关人员/日期：$it", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary) }
+                    target.task.due_display?.takeIf { it.isNotBlank() }?.let { Text("截止：$it", style = MaterialTheme.typography.bodySmall, color = colors.amberText) }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onToggleDesktopTask(target.task); onDismiss() },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
+                        ) { Text(if (target.done) "标记待处理" else "确认 / 标记完成") }
+                        OutlinedButton(
+                            onClick = { onDismiss(); onAddFollowupNote(parsed.headline, "来自待办：${target.task.title}") },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("转为笔记") }
+                    }
+                }
+                is TimelineDetailTarget.LocalAudio -> {
+                    val localClaim = speakerClaims[target.sourceId]
+                    Text("本机加密录音 · ${target.statusLabel}", style = MaterialTheme.typography.labelMedium, color = colors.brand)
+                    Text("时间 ${target.timeLabel}${target.durationText}", style = MaterialTheme.typography.titleLarge.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold))
+                    localClaim?.let { claim ->
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Surface(shape = RoundedCornerShape(99.dp), color = colors.brandSoft) {
+                                Text(
+                                    claim.personName,
+                                    style = MaterialTheme.typography.labelSmall.copy(color = colors.brandDark),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                )
+                            }
+                            SpeakerClaimStatusBadge(
+                                badge = if (claim.pending) "已认领 · 待同步" else "已认领 · 已同步",
+                                pending = claim.pending,
+                            )
+                        }
+                    }
+                    target.offlineDraftText?.takeIf { it.isNotBlank() }?.let { draftBody ->
+                        Surface(shape = RoundedCornerShape(99.dp), color = colors.indigoSoft) {
+                            Text(
+                                OFFLINE_DRAFT_BADGE,
+                                style = MaterialTheme.typography.labelSmall.copy(color = colors.indigo),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.surfaceMuted,
+                            border = BorderStroke(1.dp, colors.border),
+                        ) {
+                            Text(draftBody, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary, modifier = Modifier.padding(14.dp))
+                        }
+                        OutlinedButton(
+                            onClick = { onCopyText(draftBody) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text("复制草稿文本") }
+                    }
+                    Text(
+                        if (target.onPhone) "原始加密音频已保存在本机，连接电脑后自动上传转写。" else "原音已不在本机，仅保留电脑回执记录。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textSecondary,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            claimDialogSourceId = target.sourceId
+                            claimDialogInitialName = localClaim?.personName.orEmpty()
+                            claimDialogInitialEnroll = localClaim?.enrollVoiceprint ?: true
+                            claimDialogIsModify = localClaim != null
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.brandBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                    ) {
+                        Icon(MemoWeaveIcons.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (localClaim != null) "修改说话人" else "认领说话人")
+                    }
+                    Button(
+                        onClick = { onDismiss(); onAddFollowupNote("录音笔记（${target.timeLabel}）", "") },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
+                    ) { Text("为此段录音补充文字笔记") }
+                }
+            }
+        }
+    }
+
+    claimDialogSourceId?.let { sid ->
+        SpeakerClaimDialog(
+            initialName = claimDialogInitialName,
+            initialEnrollVoiceprint = claimDialogInitialEnroll,
+            isModify = claimDialogIsModify,
+            onDismiss = { claimDialogSourceId = null },
+            onConfirm = { name, enroll ->
+                claimDialogSourceId = null
+                onClaimSpeaker(sid, name, enroll)
+            },
+        )
+    }
+}

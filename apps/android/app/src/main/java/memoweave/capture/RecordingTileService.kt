@@ -1,0 +1,182 @@
+package memoweave.capture
+
+import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import memoweave.MainActivity
+import memoweave.R
+import memoweave.sync.PhoneControls
+
+object CaptureQuickActions {
+    const val EXTRA_QUICK_ACTION = "memoweave.extra.QUICK_ACTION"
+    const val ACTION_START_RECORD = "start_record"
+    const val ACTION_VOICE_MEMO = "voice_memo"
+    const val ACTION_OPEN_CAPTURE = "open_capture"
+
+    fun buildMainActivityIntent(context: Context, quickAction: String): Intent =
+        Intent(context.applicationContext, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(EXTRA_QUICK_ACTION, quickAction)
+        }
+}
+
+data class RecordingTilePresentation(
+    val active: Boolean,
+    val tileState: Int,
+    val label: String,
+    val subtitle: String,
+)
+
+fun resolveRecordingTilePresentation(status: CaptureStatus): RecordingTilePresentation {
+    val isRecording = status.phase == CapturePhase.Recording ||
+        status.phase == CapturePhase.Quiet ||
+        status.phase == CapturePhase.AutoRecording
+    val isStandbyListening = status.phase == CapturePhase.Standby && !status.isScheduleSleeping
+    val isSleeping = status.phase == CapturePhase.Standby && status.isScheduleSleeping
+    return when {
+        status.phase == CapturePhase.AutoRecording -> RecordingTilePresentation(
+            active = true,
+            tileState = Tile.STATE_ACTIVE,
+            label = "织记录音",
+            subtitle = "正在录音",
+        )
+        isRecording -> RecordingTilePresentation(
+            active = true,
+            tileState = Tile.STATE_ACTIVE,
+            label = "织记录音",
+            subtitle = "正在录音",
+        )
+        isStandbyListening -> RecordingTilePresentation(
+            active = true,
+            tileState = Tile.STATE_ACTIVE,
+            label = "织记录音",
+            subtitle = "正在录音 · 主动监听",
+        )
+        isSleeping -> RecordingTilePresentation(
+            active = false,
+            tileState = Tile.STATE_INACTIVE,
+            label = "织记录音",
+            subtitle = "点击快速录音",
+        )
+        status.phase == CapturePhase.Paused -> RecordingTilePresentation(
+            active = false,
+            tileState = Tile.STATE_INACTIVE,
+            label = "织记录音",
+            subtitle = "已暂停 · 点击快速录音",
+        )
+        else -> RecordingTilePresentation(
+            active = false,
+            tileState = Tile.STATE_INACTIVE,
+            label = "织记录音",
+            subtitle = "点击快速录音",
+        )
+    }
+}
+
+class RecordingTileService : TileService() {
+    override fun onStartListening() {
+        super.onStartListening()
+        syncTile()
+    }
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        syncTile()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val currentlyOpen = CaptureState.captureOpen.get() ||
+            resolveRecordingTilePresentation(CaptureState.state.value).active
+        if (currentlyOpen) {
+            runCatching {
+                startService(Intent(this, CaptureService::class.java).setAction(CaptureService.PAUSE))
+            }
+            applyPresentation(
+                RecordingTilePresentation(
+                    active = false,
+                    tileState = Tile.STATE_INACTIVE,
+                    label = "织记录音",
+                    subtitle = "点击快速录音",
+                ),
+            )
+            return
+        }
+
+        val startedDirectly = if (CapturePermissions.ready(this) && PhoneControls.captureAllowed(this)) {
+            runCatching {
+                val startIntent = Intent(this, CaptureService::class.java)
+                    .setAction(CaptureService.START)
+                    .putExtra("visible-grant", StartGrant.issue())
+                startForegroundService(startIntent)
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        if (startedDirectly) {
+            applyPresentation(
+                RecordingTilePresentation(
+                    active = true,
+                    tileState = Tile.STATE_ACTIVE,
+                    label = "织记录音",
+                    subtitle = "正在录音",
+                ),
+            )
+        } else {
+            val action = if (CapturePermissions.ready(this) && PhoneControls.captureAllowed(this)) {
+                CaptureQuickActions.ACTION_START_RECORD
+            } else {
+                CaptureQuickActions.ACTION_OPEN_CAPTURE
+            }
+            launchMainActivityAndCollapse(action)
+        }
+    }
+
+    private fun syncTile() {
+        applyPresentation(resolveRecordingTilePresentation(CaptureState.state.value))
+    }
+
+    private fun applyPresentation(presentation: RecordingTilePresentation) {
+        val tile = qsTile ?: return
+        tile.state = presentation.tileState
+        tile.label = presentation.label
+        tile.subtitle = presentation.subtitle
+        runCatching {
+            tile.icon = Icon.createWithResource(this, R.drawable.ic_stat_memoweave_mic)
+        }
+        tile.updateTile()
+    }
+
+    private fun launchMainActivityAndCollapse(quickAction: String) {
+        val intent = CaptureQuickActions.buildMainActivityIntent(this, quickAction)
+        if (Build.VERSION.SDK_INT >= 34) {
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                201,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            runCatching { startActivityAndCollapse(pendingIntent) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { startActivityAndCollapse(intent) }
+        }
+    }
+
+    companion object {
+        fun requestRefresh(context: Context) {
+            val app = context.applicationContext
+            runCatching {
+                requestListeningState(app, ComponentName(app, RecordingTileService::class.java))
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AsrCapabilities",
+  "type": "object",
+  "required": [
+    "alignment",
+    "calibrated_confidence",
+    "hotwords",
+    "languages",
+    "local_only",
+    "model_identity"
+  ],
+  "properties": {
+    "alignment": {
+      "$ref": "#/definitions/AlignmentCapability"
+    },
+    "calibrated_confidence": {
+      "type": "boolean"
+    },
+    "hotwords": {
+      "type": "boolean"
+    },
+    "languages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "local_only": {
+      "type": "boolean"
+    },
+    "model_identity": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AlignmentCapability": {
+      "type": "string",
+      "enum": [
+        "chunk_bounds",
+        "word",
+        "token"
+      ]
+    }
+  }
+}

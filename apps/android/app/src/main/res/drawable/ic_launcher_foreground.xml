@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- MemoWeave (织记) crisp white woven emblem centered in adaptive safe zone -->
+    <path
+        android:pathData="M34,27L74,67M28,37L66,75M28,55L48,75M56,27L76,47M74,27L34,67M80,37L42,75M80,55L60,75M52,27L32,47"
+        android:strokeWidth="5.4"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+</vector>

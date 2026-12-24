@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "platform": "Windows 11 build 26200, tested local machine",
+  "capture": "WGC explicit foreground visible window; no desktop fallback",
+  "ordinary_frame_max_ms": 300000,
+  "ordinary_cleanup": "immediate after parse; pending/failed parse deadline atomic with encrypted source receipt",
+  "keyframe": "explicit current window retention policy only, no model salience grant; at most 30 days per MVP policy",
+  "uia_status": "no positive result in tested applications; use authorized local OCR",
+  "applications": [
+    {"name": "Visual Studio Code", "installed_version": "1.146.0", "formats": ["Markdown"], "scope": "isolated profile public fixture; four visibility states and 25 action observations"},
+    {"name": "LibreOffice Writer", "installed_version": "26.8.3.1", "formats": ["standard DOCX"], "scope": "isolated profile public derivative; four visibility states and 20 action observations"},
+    {"name": "Google Chrome", "installed_version": "149.0.7827.114", "formats": ["local HTTP form"], "scope": "five real HTTP500 submission failures only; arbitrary sites and signed-in sessions unverified"}
+  ],
+  "screen_only_never_proves": ["authorship", "editing by a particular person", "successful save", "successful submission", "delivery or acceptance"],
+  "known_limits": ["Microsoft Word not installed/tested", "UIA unavailable", "dense full viewport OCR is slow", "new explicit session per action screenshot; no continuous delta accuracy claim", "periodic physical cleanup and cache fanout require OPS assembly", "busy file deletion is pending and retried, not reported complete"]
+}

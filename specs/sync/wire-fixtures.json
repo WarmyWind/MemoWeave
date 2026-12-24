@@ -1,0 +1,2125 @@
+[
+  {
+    "id": "hello",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "hello",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "controls",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "control_snapshot",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "sources": [
+          {
+            "source_id": "phone/microphone",
+            "desired": "paused",
+            "active_until": null
+          }
+        ],
+        "purges": [
+          {
+            "operation_id": "33333333-3333-4333-8333-333333333333",
+            "scope": "binary_only",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "control-applied",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "control_applied",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "positions": [
+          {
+            "source_id": "phone/microphone",
+            "observed": "paused",
+            "stopped_at": {
+              "device_id": "11111111-1111-4111-8111-111111111111",
+              "boot_id": "33333333-3333-4333-8333-333333333333",
+              "elapsed_ms": 1234
+            },
+            "last_source": {
+              "device_id": "11111111-1111-4111-8111-111111111111",
+              "stream_id": "33333333-3333-4333-8333-333333333333",
+              "sequence": 7
+            }
+          }
+        ],
+        "purge_receipts": [
+          "33333333-3333-4333-8333-333333333333"
+        ]
+      }
+    }
+  },
+  {
+    "id": "manifest",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "manifest",
+        "manifest": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "kind": "microphone",
+          "time": {
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "captured_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "received_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "recorded_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            }
+          },
+          "use_scope": {
+            "kind": "long_term"
+          },
+          "control": {
+            "version": 1,
+            "epochs": {
+              "policy": 1,
+              "deletion": 1
+            }
+          },
+          "mime_type": "audio/wav",
+          "total_bytes": 262145,
+          "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "chunks": [
+            {
+              "index": 0,
+              "bytes": 262144,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "index": 1,
+              "bytes": 1,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "missing",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "missing_chunks",
+        "source": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "stream_id": "33333333-3333-4333-8333-333333333333",
+          "sequence": 7
+        },
+        "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "indices": [
+          1
+        ]
+      }
+    }
+  },
+  {
+    "id": "chunk",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "chunk",
+        "source": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "stream_id": "33333333-3333-4333-8333-333333333333",
+          "sequence": 7
+        },
+        "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "index": 1,
+        "bytes": 1,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  {
+    "id": "phone-saved",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "receipt",
+        "receipt": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "receipt": {
+            "kind": "saved_on_phone"
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "primary-stored",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "receipt",
+        "receipt": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "receipt": {
+            "kind": "stored_on_primary",
+            "storage_receipt": "33333333-3333-4333-8333-333333333333"
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "memory-processed",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "receipt",
+        "receipt": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "receipt": {
+            "kind": "processed_at_memory_seq",
+            "storage_receipt": "33333333-3333-4333-8333-333333333333",
+            "memory_seq": 42
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "clock-probe",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "clock_probe",
+        "probe_id": "33333333-3333-4333-8333-333333333333",
+        "sender_time": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "sender_boot": "33333333-3333-4333-8333-333333333333"
+      }
+    }
+  },
+  {
+    "id": "clock-reply",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "clock_reply",
+        "probe_id": "33333333-3333-4333-8333-333333333333",
+        "sender_time": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "receiver_received": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "receiver_sent": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "receiver_boot": "33333333-3333-4333-8333-333333333333"
+      }
+    }
+  },
+  {
+    "id": "work-query",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "sources": [
+          {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-snapshot",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "tasks": [
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "确认周会记录",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-empty",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 0,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": null,
+        "truncated": false,
+        "tasks": []
+      }
+    }
+  },
+  {
+    "id": "timeline-query",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        }
+      }
+    }
+  },
+  {
+    "id": "timeline-snapshot",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "events": [
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "stage": "saved_copy"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "timeline-empty",
+    "valid": true,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 0,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": null,
+        "truncated": false,
+        "events": []
+      }
+    }
+  },
+  {
+    "id": "old-version",
+    "valid": false,
+    "message": {
+      "schema_version": 0,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "hello",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "future-version",
+    "valid": false,
+    "message": {
+      "schema_version": 2,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "hello",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "unknown-required-feature",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "skip-control-v99"
+      ],
+      "body": {
+        "kind": "hello",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "unknown-required-action",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "ignore_deletions",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "unknown-envelope-field",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "hello",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        }
+      },
+      "path": "main.db"
+    }
+  },
+  {
+    "id": "unknown-control-field",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "control_snapshot",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "sources": [
+          {
+            "source_id": "phone/microphone",
+            "desired": "paused",
+            "active_until": null
+          }
+        ],
+        "purges": [
+          {
+            "operation_id": "33333333-3333-4333-8333-333333333333",
+            "scope": "binary_only",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ],
+        "skip_deletion": true
+      }
+    }
+  },
+  {
+    "id": "manifest-wrong-device",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "manifest",
+        "manifest": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "kind": "microphone",
+          "time": {
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "captured_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "received_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "recorded_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            }
+          },
+          "use_scope": {
+            "kind": "long_term"
+          },
+          "control": {
+            "version": 1,
+            "epochs": {
+              "policy": 1,
+              "deletion": 1
+            }
+          },
+          "mime_type": "audio/wav",
+          "total_bytes": 262145,
+          "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "chunks": [
+            {
+              "index": 0,
+              "bytes": 262144,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "index": 1,
+              "bytes": 1,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "chunk-geometry",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "manifest",
+        "manifest": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "kind": "microphone",
+          "time": {
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "captured_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "received_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "recorded_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            }
+          },
+          "use_scope": {
+            "kind": "long_term"
+          },
+          "control": {
+            "version": 1,
+            "epochs": {
+              "policy": 1,
+              "deletion": 1
+            }
+          },
+          "mime_type": "audio/wav",
+          "total_bytes": 262145,
+          "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "chunks": [
+            {
+              "index": 0,
+              "bytes": 262143,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "index": 1,
+              "bytes": 1,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "unsafe-source-sequence",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "manifest",
+        "manifest": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 9007199254740992
+          },
+          "kind": "microphone",
+          "time": {
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "captured_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "received_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "recorded_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            }
+          },
+          "use_scope": {
+            "kind": "long_term"
+          },
+          "control": {
+            "version": 1,
+            "epochs": {
+              "policy": 1,
+              "deletion": 1
+            }
+          },
+          "mime_type": "audio/wav",
+          "total_bytes": 262145,
+          "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "chunks": [
+            {
+              "index": 0,
+              "bytes": 262144,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "index": 1,
+              "bytes": 1,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "processed-zero-seq",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "receipt",
+        "receipt": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "receipt": {
+            "kind": "processed_at_memory_seq",
+            "storage_receipt": "33333333-3333-4333-8333-333333333333",
+            "memory_seq": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "missing-control",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "hello",
+        "identity": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "role": "phone",
+          "certificate_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333"
+      }
+    }
+  },
+  {
+    "id": "clock-reversed",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "clock_reply",
+        "probe_id": "33333333-3333-4333-8333-333333333333",
+        "sender_time": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "receiver_received": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "receiver_sent": {
+          "utc": "2026-11-13T00:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "receiver_boot": "33333333-3333-4333-8333-333333333333"
+      }
+    }
+  },
+  {
+    "id": "paused-without-stop-position",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "control_applied",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "boot_id": "33333333-3333-4333-8333-333333333333",
+        "positions": [
+          {
+            "source_id": "phone/microphone",
+            "observed": "paused",
+            "stopped_at": null,
+            "last_source": {
+              "device_id": "11111111-1111-4111-8111-111111111111",
+              "stream_id": "33333333-3333-4333-8333-333333333333",
+              "sequence": 7
+            }
+          }
+        ],
+        "purge_receipts": [
+          "33333333-3333-4333-8333-333333333333"
+        ]
+      }
+    }
+  },
+  {
+    "id": "zero-control-version",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "control_snapshot",
+        "control": {
+          "version": 0,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "sources": [
+          {
+            "source_id": "phone/microphone",
+            "desired": "paused",
+            "active_until": null
+          }
+        ],
+        "purges": [
+          {
+            "operation_id": "33333333-3333-4333-8333-333333333333",
+            "scope": "binary_only",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "duplicate-missing-index",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "missing_chunks",
+        "source": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "stream_id": "33333333-3333-4333-8333-333333333333",
+          "sequence": 7
+        },
+        "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "indices": [
+          1,
+          1
+        ]
+      }
+    }
+  },
+  {
+    "id": "oversize-chunk",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "chunk",
+        "source": {
+          "device_id": "11111111-1111-4111-8111-111111111111",
+          "stream_id": "33333333-3333-4333-8333-333333333333",
+          "sequence": 7
+        },
+        "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "index": 1,
+        "bytes": 262145,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  {
+    "id": "phone-cannot-forge-trusted-user-correction",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "manifest",
+        "manifest": {
+          "source": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          "kind": "user_correction",
+          "time": {
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "captured_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "received_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            },
+            "recorded_at": {
+              "utc": "2026-11-14T02:00:00Z",
+              "original_timezone": "Asia/Shanghai",
+              "uncertainty_ms": 0
+            }
+          },
+          "use_scope": {
+            "kind": "long_term"
+          },
+          "control": {
+            "version": 1,
+            "epochs": {
+              "policy": 1,
+              "deletion": 1
+            }
+          },
+          "mime_type": "audio/wav",
+          "total_bytes": 262145,
+          "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "chunks": [
+            {
+              "index": 0,
+              "bytes": 262144,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "index": 1,
+              "bytes": 1,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "work-query-missing-feature",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "work_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "sources": [
+          {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-query-wrong-device",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "sources": [
+          {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-query-duplicate-source",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "sources": [
+          {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          },
+          {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "stream_id": "33333333-3333-4333-8333-333333333333",
+            "sequence": 7
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-snapshot-no-expiry",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": null,
+        "truncated": false,
+        "tasks": [
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "确认周会记录",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-snapshot-expired-on-send",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "tasks": [
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "确认周会记录",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-snapshot-zero-seq",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 0,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "tasks": [
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "确认周会记录",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-snapshot-bad-title",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "tasks": [
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "Unsafe\nTitle",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "work-snapshot-duplicate-task",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "work-view-v1"
+      ],
+      "body": {
+        "kind": "work_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "tasks": [
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "确认周会记录",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          },
+          {
+            "revision": {
+              "entity_id": "11111111-1111-4111-8111-111111111111",
+              "revision_id": "33333333-3333-4333-8333-333333333333",
+              "number": 2
+            },
+            "title": "确认周会记录",
+            "state": "pending",
+            "sources": [
+              {
+                "device_id": "11111111-1111-4111-8111-111111111111",
+                "stream_id": "33333333-3333-4333-8333-333333333333",
+                "sequence": 7
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "timeline-query-missing-feature",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1"
+      ],
+      "body": {
+        "kind": "timeline_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        }
+      }
+    }
+  },
+  {
+    "id": "timeline-invalid-date",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-02-29",
+          "timezone": "Asia/Shanghai"
+        }
+      }
+    }
+  },
+  {
+    "id": "timeline-invalid-zone",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "11111111-1111-4111-8111-111111111111",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_query",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Invalid/Office"
+        }
+      }
+    }
+  },
+  {
+    "id": "timeline-private-field",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "events": [
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "stage": "saved_copy",
+            "path": "private.docx"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "timeline-unknown-time",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "events": [
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "unknown",
+              "reason": "not_provided"
+            },
+            "stage": "saved_copy"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "timeline-duplicate-event",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "events": [
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "stage": "saved_copy"
+          },
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "stage": "saved_copy"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "timeline-missing-expiry",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 42,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": null,
+        "truncated": false,
+        "events": [
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "stage": "saved_copy"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "timeline-zero-seq",
+    "valid": false,
+    "message": {
+      "schema_version": 1,
+      "message_id": "33333333-3333-4333-8333-333333333333",
+      "session_id": "33333333-3333-4333-8333-333333333333",
+      "device_id": "22222222-2222-4222-8222-222222222222",
+      "required_features": [
+        "source-manifest-v1",
+        "control-before-content-v1",
+        "durable-receipts-v1",
+        "timeline-view-v1"
+      ],
+      "body": {
+        "kind": "timeline_snapshot",
+        "request_id": "33333333-3333-4333-8333-333333333333",
+        "day": {
+          "date": "2026-11-14",
+          "timezone": "Asia/Shanghai"
+        },
+        "control": {
+          "version": 1,
+          "epochs": {
+            "policy": 1,
+            "deletion": 1
+          }
+        },
+        "memory_seq": 0,
+        "as_of": {
+          "utc": "2026-11-14T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "readable_until": {
+          "utc": "2026-11-21T02:00:00Z",
+          "original_timezone": "Asia/Shanghai",
+          "uncertainty_ms": 0
+        },
+        "truncated": false,
+        "events": [
+          {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "occurred": {
+              "kind": "known",
+              "at": {
+                "utc": "2026-11-14T02:00:00Z",
+                "original_timezone": "Asia/Shanghai",
+                "uncertainty_ms": 0
+              }
+            },
+            "stage": "saved_copy"
+          }
+        ]
+      }
+    }
+  }
+]

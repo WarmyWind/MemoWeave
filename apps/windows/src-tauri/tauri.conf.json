@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "织记",
+  "version": "0.1.65",
+  "identifier": "local.memoweave.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev", "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build", "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{"label":"main","title":"织记 · MemoWeave","width":1360,"height":920,"minWidth":960,"minHeight":640,"decorations":false,"devtools":false}],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {"active": false}
+}

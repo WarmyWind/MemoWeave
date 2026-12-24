@@ -1,0 +1,520 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "VoiceControlContract",
+  "type": "object",
+  "required": [
+    "command",
+    "receipt"
+  ],
+  "properties": {
+    "command": {
+      "$ref": "#/definitions/VoiceControlCommand"
+    },
+    "receipt": {
+      "$ref": "#/definitions/VoiceCleanupReceipt"
+    }
+  },
+  "definitions": {
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "DocumentUnit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "page_one_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pdf_page"
+              ]
+            },
+            "page_one_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "paragraph_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_paragraph"
+              ]
+            },
+            "paragraph_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column_zero_based",
+            "kind",
+            "row_zero_based",
+            "table_zero_based"
+          ],
+          "properties": {
+            "column_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_cell"
+              ]
+            },
+            "row_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "table_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "segment_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "transcript_segment"
+              ]
+            },
+            "segment_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "user_statement"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "line_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ocr_line"
+              ]
+            },
+            "line_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Epochs": {
+      "type": "object",
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "properties": {
+        "deletion": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "EvidenceLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "channel",
+            "end_sample",
+            "kind",
+            "sample_rate",
+            "start_sample"
+          ],
+          "properties": {
+            "channel": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "end_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            },
+            "sample_rate": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "start_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Offsets are Unicode scalar indices into this exact parsed unit, not UTF-8 bytes.",
+          "type": "object",
+          "required": [
+            "end_char",
+            "kind",
+            "start_char",
+            "unit"
+          ],
+          "properties": {
+            "end_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "start_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "unit": {
+              "$ref": "#/definitions/DocumentUnit"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "height",
+            "image_height",
+            "image_width",
+            "kind",
+            "left",
+            "top",
+            "width"
+          ],
+          "properties": {
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "screen"
+              ]
+            },
+            "left": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "top": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "required": [
+        "locator",
+        "source",
+        "source_revision"
+      ],
+      "properties": {
+        "locator": {
+          "$ref": "#/definitions/EvidenceLocator"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        },
+        "source_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "VoiceCleanupReceipt": {
+      "type": "object",
+      "required": [
+        "operation",
+        "pending_blob_removals",
+        "profile_revisions",
+        "removed_features",
+        "removed_originals"
+      ],
+      "properties": {
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        },
+        "pending_blob_removals": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "profile_revisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RevisionRef"
+          }
+        },
+        "removed_features": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "removed_originals": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "VoiceControlAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "sample_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "delete_sample_original"
+              ]
+            },
+            "sample_id": {
+              "$ref": "#/definitions/EntityId"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "profile_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "revoke_profile_features"
+              ]
+            },
+            "profile_id": {
+              "$ref": "#/definitions/EntityId"
+            }
+          }
+        }
+      ]
+    },
+    "VoiceControlCommand": {
+      "type": "object",
+      "required": [
+        "confirmation",
+        "intent"
+      ],
+      "properties": {
+        "confirmation": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "intent": {
+          "$ref": "#/definitions/VoiceControlIntent"
+        }
+      }
+    },
+    "VoiceControlIntent": {
+      "type": "object",
+      "required": [
+        "action",
+        "epochs",
+        "expected_profile",
+        "operation"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/VoiceControlAction"
+        },
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "expected_profile": {
+          "$ref": "#/definitions/RevisionRef"
+        },
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        }
+      }
+    }
+  }
+}

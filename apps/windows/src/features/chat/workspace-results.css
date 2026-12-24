@@ -1,0 +1,81 @@
+.workspace-result {
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--paper);
+  border: 1px solid var(--border-subtle, var(--line));
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+.workspace-result h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 6px;
+  color: var(--ink);
+}
+.workspace-result p {
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+}
+.workspace-result button {
+  min-height: 30px;
+  margin: 8px 6px 0 0;
+  padding: 4px 11px;
+  border: 1px solid var(--border-default, var(--control-border));
+  border-radius: var(--control-radius);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+.workspace-result button:enabled:hover {
+  background: var(--surface);
+  border-color: var(--border-hover, var(--control-border));
+}
+.workspace-result button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.workspace-result button.workspace-primary-btn {
+  background: var(--accent-fill, var(--accent));
+  border-color: var(--accent-fill, var(--accent));
+  color: var(--on-accent, #ffffff);
+  font-weight: 600;
+  padding: 5px 14px;
+}
+.workspace-result button.workspace-primary-btn:enabled:hover {
+  background: var(--accent-hover, var(--accent-fill));
+  border-color: var(--accent-hover, var(--accent-fill));
+}
+.workspace-result ul {
+  padding-inline-start: 18px;
+  margin-block: 6px;
+}
+.workspace-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin-block: 8px;
+}
+.workspace-fields label {
+  color: var(--muted);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.workspace-fields input,
+.workspace-fields select {
+  min-height: 32px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 9px;
+  border: 1px solid var(--border-default, var(--control-border));
+  border-radius: var(--control-radius);
+  background: var(--paper);
+}
+.workspace-correction {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}

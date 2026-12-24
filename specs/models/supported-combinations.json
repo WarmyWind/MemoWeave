@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "windows_candidate": {
+    "local_components": [
+      {"name": "vad", "manifest": "specs/models/deployed-candidates/vad.json", "scope": "voice activity"},
+      {"name": "asr", "manifest": "specs/models/deployed-candidates/asr.json", "scope": "local speech transcription"},
+      {"name": "ocr", "manifest": "specs/models/deployed-candidates/ocr.json", "scope": "local image and window text"},
+      {"name": "embedding", "manifest": "specs/models/deployed-candidates/embedding.json", "scope": "local semantic indexing and retrieval"},
+      {"name": "speaker", "manifest": "specs/models/deployed-candidates/speaker.json", "scope": "local identity evaluation. Native enrollment and cross-device thresholds have their own gates"}
+    ],
+    "work_generation_benchmark": {
+      "agent": "builtin_pi",
+      "provider": "openai-codex",
+      "model": "gpt-6.1-sol",
+      "runtime": "specs/models/pi-runtime.json",
+      "auth": "installed Codex login through the configured Pi connection",
+      "fallback": null
+    },
+    "excluded_from_work_generation_benchmark": ["understanding"],
+    "weight_redistribution_authorized_by_this_manifest": false,
+    "resource_gate": "first_workstation_measurements_recorded_16_gib_pending",
+    "first_workstation_resource_evidence": "evals/modules/MDL/resource-report.md"
+  }
+}

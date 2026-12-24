@@ -1,0 +1,16 @@
+import {useEffect,useRef,useState} from 'react';
+import {request,type ChatMessage,type DetailPerson} from '../../bridge';
+export function ScopeAdjust({message,onApplied,onClose}:{message:ChatMessage;onApplied:(revision:number)=>void;onClose:()=>void}){
+ const [name,setName]=useState(''),[options,setOptions]=useState<DetailPerson[]>([]),[choice,setChoice]=useState<string|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const dialog=useRef<HTMLDivElement>(null);
+ useEffect(()=>{const previous=document.activeElement as HTMLElement|null;dialog.current?.querySelector<HTMLInputElement>('input')?.focus();return()=>previous?.focus()},[]);
+ async function search(){if(!name.trim()||busy)return;setBusy(true);setError('');try{const v=await request({kind:'search_projects',name:name.trim()});if(v.kind!=='project_options')throw Error('项目查询回执无效。');setOptions(v.options);setChoice(null);if(!v.options.length)setError('没有找到这个项目，请核对完整名称。')}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
+ async function apply(){if(!choice||busy)return;const revision=message.query_revision;setBusy(true);setError('');try{const v=await request({kind:'chat_requery',id:message.id,expected_revision:revision,project:choice==='general'?null:choice});if(v.kind!=='chat_accepted'||v.run_id!==message.id)throw Error('重新查询回执无效。');onApplied(revision+1)}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
+ return <div className="chat-scope-backdrop" onClick={e=>{if(e.target===e.currentTarget&&!busy)onClose()}}><div className="chat-scope" ref={dialog} role="dialog" aria-modal="true" aria-labelledby="chat-scope-title" onKeyDown={e=>{if(e.key==='Escape'&&!busy){e.stopPropagation();onClose()}if(e.key==='Tab'){const nodes=Array.from(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled)')||[]),first=nodes[0],last=nodes.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus()}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus()}}}}>
+  <header><h2 id="chat-scope-title">调整本次关联范围</h2><button aria-label="关闭关联范围" disabled={busy} onClick={onClose}>×</button></header><p>当前：{message.scope_label}</p><p className="muted">重新查询同一问题并替换回答。原工作记录和项目历史保留。</p>
+  <label className="chat-scope-option"><input type="radio" name="chat-project" checked={choice==='general'} onChange={()=>setChoice('general')}/>仅问题与通用背景</label>
+  <label htmlFor="chat-project-name">关联项目名称</label><div className="chat-scope-search"><input id="chat-project-name" placeholder="输入项目名称搜索，如“阿波罗”" value={name} onChange={e=>{setName(e.target.value);setOptions([]);setChoice(null)}} maxLength={256} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();void search()}}}/><button disabled={busy||!name.trim()} onClick={()=>void search()}>查找项目</button></div>
+  <div className="chat-scope-options">{options.map(p=><label className="chat-scope-option" key={p.id}><input type="radio" name="chat-project" checked={choice===p.id} onChange={()=>setChoice(p.id)}/>{p.name}</label>)}</div>{error&&<p role="alert" className="chat-error">{error}</p>}
+  <footer><button disabled={busy} onClick={onClose}>取消</button><button disabled={busy||!choice} onClick={()=>void apply()}>{busy?'正在处理':'按此范围重新查询'}</button></footer>
+ </div></div>
+}

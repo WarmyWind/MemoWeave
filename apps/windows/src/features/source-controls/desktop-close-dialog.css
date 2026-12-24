@@ -1,0 +1,69 @@
+.desktop-close-dialog {
+  width: min(460px, calc(100vw - 40px));
+  padding: 22px 24px 20px;
+}
+
+.desktop-close-dialog header {
+  margin-bottom: 10px;
+}
+
+.desktop-close-dialog h3 {
+  font-size: 16.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.desktop-close-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.desktop-close-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+
+.desktop-close-remember input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent-fill);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.desktop-close-remember small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.desktop-close-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+  flex-wrap: wrap;
+}
+
+.desktop-close-dialog footer button {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: var(--control-radius);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.desktop-close-dialog footer .btn-ghost {
+  margin-right: auto;
+}

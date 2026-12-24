@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://memoweave.local/specs/sync/mobile-schedule-v1.schema.json",
+  "title": "MobileScheduleV1",
+  "description": "Authenticated LAN perception schedule sync payloads (Desktop -> Android, audio/both scopes only). Draft-07 compatible with WireSchemaValidator.",
+  "definitions": {
+    "MobileScheduleRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "enabled", "days_of_week", "start_hm", "end_hm", "scope"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "days_of_week": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 7,
+          "items": { "type": "integer", "minimum": 1, "maximum": 7 }
+        },
+        "start_hm": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "end_hm": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "scope": { "type": "string", "enum": ["audio", "both"] }
+      }
+    },
+    "MobileScheduleQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "request_id"],
+      "properties": {
+        "kind": { "const": "mobile_schedule_query" },
+        "request_id": { "type": "string", "format": "uuid" }
+      }
+    },
+    "MobileScheduleSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "request_id", "as_of", "schedule_enabled", "schedules", "revision", "updated_at_ms"],
+      "properties": {
+        "kind": { "const": "mobile_schedule_snapshot" },
+        "request_id": { "type": "string", "format": "uuid" },
+        "as_of": { "type": "object" },
+        "schedule_enabled": { "type": "boolean" },
+        "snooze_until_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "schedules": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/definitions/MobileScheduleRule" }
+        },
+        "revision": { "type": "integer", "minimum": 0 },
+        "updated_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/definitions/MobileScheduleQuery" },
+    { "$ref": "#/definitions/MobileScheduleSnapshot" }
+  ]
+}

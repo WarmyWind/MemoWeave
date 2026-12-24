@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "url": "https://openslr.elda.org/resources/111/test.tar.gz",
+  "publisher": "Beijing Shell Shell Technology Co.,Ltd / OpenSLR111",
+  "downloaded_at": "2026-11-12T23:19:57.646292+00:00",
+  "bytes": 5241010904,
+  "sha256": "7e5d306b5f18ab66fcd7e0380c90979b47fd9576bfa8e67e6353bdec7c14a35a",
+  "publisher_digest": null,
+  "license": "CC-BY-SA-4.0 per OpenSLR; publisher page previously described CC-BY-NC-SA-4.0; use noncommercial local evaluation only, no raw redistribution",
+  "original_occurred_at": null,
+  "entries": 63
+}

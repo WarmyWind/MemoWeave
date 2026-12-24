@@ -1,0 +1,104 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EnrollmentReview",
+  "description": "UI-safe metadata only: no voice vector, PCM, raw path or inferred real name.",
+  "type": "object",
+  "required": [
+    "advice",
+    "independent_recordings_lower_bound",
+    "person",
+    "profile",
+    "sample_count",
+    "suggested_sample_target_met",
+    "voiced_ms"
+  ],
+  "properties": {
+    "advice": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/EnrollmentAdvice"
+      }
+    },
+    "independent_recordings_lower_bound": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "person": {
+      "$ref": "#/definitions/PersonRef"
+    },
+    "profile": {
+      "$ref": "#/definitions/RevisionRef"
+    },
+    "sample_count": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "suggested_sample_target_met": {
+      "type": "boolean"
+    },
+    "voiced_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "EnrollmentAdvice": {
+      "type": "string",
+      "enum": [
+        "add_another_sample",
+        "use_another_recording",
+        "collect_more_voiced_speech"
+      ]
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "PersonRef": {
+      "type": "object",
+      "required": [
+        "entity_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        }
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    }
+  }
+}

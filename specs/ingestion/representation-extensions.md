@@ -1,0 +1,7 @@
+# 表示扩展与依赖
+
+RepresentationView新增可选extensions，旧JSON缺省为空。每个扩展有唯一namespace、schema_version、Transcript/Excerpt类型、生产方payload和EvidenceRef依赖。最多16个扩展、合计4 MiB、每扩展128个依赖；payload保存在已有加密ing_revisions.view_json，不改历史迁移，不另存STO回执。
+
+ING只验证通用边界；消费者验证其payload的具体Schema，不从payload推导权限或工具验证级别。文本可用性变化同时过滤其扩展，避免只隐藏正文、仍从metadata读出已过期文字。依赖遍历有1024条上限并去重，所有引用须是今天仍获准且版本匹配的精确证据；失败阻断派生表示。屏幕/音频原始证据不会因为文字扩展依赖而额外获得读取权。
+
+publish_representation_checked增加消费者的纯来源状态守卫，在同一来源写锁内核对独立输入可用性。原有publish_representation调用保持兼容。来源状态、依赖与策略在提交前复检；依赖内容不复制到基础设施收据。物理清理仍需LIF按ING所有的历史及blob执行。

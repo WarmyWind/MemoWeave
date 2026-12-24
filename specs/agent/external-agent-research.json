@@ -1,0 +1,27 @@
+{
+  "read_date": "2026-11-15",
+  "references": [
+    {
+      "file": "claude-headless.html",
+      "url": "https://code.claude.com/docs/en/headless",
+      "sha256": "f74a99c7f6a29ca0a39c3c6f9cabdef5c5e8ac03b5a0e10d45e0f93e13e5c047",
+      "bytes": 453288
+    },
+    {
+      "file": "opencode-cli.html",
+      "url": "https://opencode.ai/docs/cli/",
+      "sha256": "c8e3e93ab10bf01d6972e9cde055b5849d0038aecd1de0e51620794ba0607f44",
+      "bytes": 48463
+    },
+    {
+      "file": "deepseek-harness-cli.md",
+      "url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/39163dd30f703a79079e2d2446545cff3c453738/docs/cli-help.md",
+      "sha256": "3b56aa5e478da58a9439639d18144dcb7c201edd37683c4bd729b1a124b45907",
+      "bytes": 7607
+    }
+  ],
+  "deepseek_harness_commit": "39163dd30f703a79079e2d2446545cff3c453738",
+  "DSH_identity": "Vendor DeepSeek Harness is the documented candidate; matching the dsh command name alone does not verify vendor identity.",
+  "installed_probe": "Actual local executable and generated public Codex protocol hashes are separately recorded in the delivery evidence.",
+  "limits": "Metadata discovery only. No upstream code installed/copied into the product; no Claude/DSH/OpenCode adapter or three-mode execution support inferred from documentation."
+}

@@ -1,0 +1,13 @@
+# 反馈影响分析与提交
+
+MEM提供八类反馈分类：转写、身份、项目关联、事实纠错、真实业务变更、术语、未来偏好、方法。每类只路由到所属模块公开命令，不跨模块写表。长期术语/偏好必须提供作用域，通用范围须明确选择；偶然表达不能隐式成为长期偏好。
+
+Root通过FeedbackReader读取真实目标修订、依赖与受影响对象，通过FeedbackGate绑定真实用户操作、命令SHA、选定上下文、epochs及运行资格。预览排序规范化，PreparedFeedback不可反序列化为许可。提交重读相关依赖，不把无关全库写入误判为目标冲突；取消、修订变化、改换命令均拒绝。最终门须纯读取、限时，不能重入当前写事务或R1仓储锁。
+
+MEM规则与事实通过guarded公开写端口提交。事实纠错保留known_at与valid_from的区别；真实业务变更使用新的有效期，不能抹掉过去事实。反馈撤销沿规则既有修订API恢复前一有效值，另一项目同词不受影响。R1最终许可由Root控制，须先关闭运行再清理各参与模块；单独MemoryRepository.end_run移除当前RAM内容不代表全局关闭令牌。
+
+外部命令通过FeedbackCommandHandler由Root安装不可变的类型适配器。当前Root实现IdentityFeedbackHandler和TaskFeedbackHandler，实际调用IDN.correct_guarded和TSK.command。回执使用所属模块实际提交修订；提交后取消返回真实已提交回执并标记context_current=false，不伪造回滚。ING/UND/PRC提供方及完整桌面交互的装配继续由Root/UI后续卡验证，本模块分类端口不代表这些交互已经上线。
+
+身份影响消费者经实际UND验证器及TSK仓储验证：未确认归属可更新，人工确认字段保持并产生冲突候选。模型识别质量由IDN-003独立验收；本回归中的初始错认/角色为受控契约输入。
+
+JSON Schema由memory-schema feedback编译生成，冻结脚本为tools/build/freeze-feedback-contracts.py；Schema描述传输数据，不授予执行资格。

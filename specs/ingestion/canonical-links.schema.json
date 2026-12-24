@@ -1,0 +1,847 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CanonicalContract",
+  "type": "object",
+  "required": [
+    "assessment",
+    "byte_references",
+    "group_status",
+    "operation",
+    "receipt"
+  ],
+  "properties": {
+    "assessment": {
+      "$ref": "#/definitions/DuplicateAssessment"
+    },
+    "byte_references": {
+      "$ref": "#/definitions/ByteReferencePage"
+    },
+    "group_status": {
+      "$ref": "#/definitions/CanonicalGroupStatus"
+    },
+    "operation": {
+      "$ref": "#/definitions/CanonicalOperation"
+    },
+    "receipt": {
+      "$ref": "#/definitions/CanonicalReceipt"
+    }
+  },
+  "definitions": {
+    "Availability": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "available"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "reason",
+            "state"
+          ],
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/UnavailableReason"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "unavailable"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "reason",
+            "state"
+          ],
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/UnavailableReason"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "partial"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ByteReference": {
+      "type": "object",
+      "required": [
+        "availability",
+        "revision",
+        "source"
+      ],
+      "properties": {
+        "availability": {
+          "$ref": "#/definitions/SourceAvailability"
+        },
+        "revision": {
+          "$ref": "#/definitions/RevisionRef"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        }
+      }
+    },
+    "ByteReferencePage": {
+      "type": "object",
+      "required": [
+        "references",
+        "truncated"
+      ],
+      "properties": {
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ByteReference"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CanonicalAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "probe"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "auto_link"
+              ]
+            },
+            "probe": {
+              "$ref": "#/definitions/DuplicateProbe"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "anchor",
+            "confirmation",
+            "kind",
+            "members"
+          ],
+          "properties": {
+            "anchor": {
+              "$ref": "#/definitions/EvidenceRef"
+            },
+            "confirmation": {
+              "$ref": "#/definitions/EvidenceRef"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "detach"
+              ]
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SourceRef"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CanonicalGroupStatus": {
+      "type": "object",
+      "required": [
+        "checked_edges",
+        "current_verified",
+        "generation",
+        "group",
+        "needs_review"
+      ],
+      "properties": {
+        "checked_edges": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "current_verified": {
+          "type": "boolean"
+        },
+        "generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "group": {
+          "type": "string"
+        },
+        "needs_review": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CanonicalMember": {
+      "type": "object",
+      "required": [
+        "current_group",
+        "previous_group",
+        "source"
+      ],
+      "properties": {
+        "current_group": {
+          "type": "string"
+        },
+        "previous_group": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        }
+      }
+    },
+    "CanonicalOperation": {
+      "type": "object",
+      "required": [
+        "action",
+        "operation",
+        "processing_epochs",
+        "use_scope"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/CanonicalAction"
+        },
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        },
+        "processing_epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "CanonicalReceipt": {
+      "type": "object",
+      "required": [
+        "creates_business_event",
+        "generation",
+        "members",
+        "operation"
+      ],
+      "properties": {
+        "creates_business_event": {
+          "description": "Every association change requires downstream dependency invalidation; it never authorizes a fresh task, execution, or notification.",
+          "type": "boolean"
+        },
+        "generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CanonicalMember"
+          }
+        },
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        }
+      }
+    },
+    "CaptureOrigin": {
+      "type": "string",
+      "enum": [
+        "original",
+        "own_replay",
+        "agent_output",
+        "unknown"
+      ]
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "DocumentUnit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "page_one_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pdf_page"
+              ]
+            },
+            "page_one_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "paragraph_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_paragraph"
+              ]
+            },
+            "paragraph_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column_zero_based",
+            "kind",
+            "row_zero_based",
+            "table_zero_based"
+          ],
+          "properties": {
+            "column_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_cell"
+              ]
+            },
+            "row_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "table_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "segment_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "transcript_segment"
+              ]
+            },
+            "segment_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "user_statement"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "line_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ocr_line"
+              ]
+            },
+            "line_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "DuplicateAssessment": {
+      "type": "object",
+      "required": [
+        "aligned_coverage",
+        "decision",
+        "identical_bytes",
+        "left_characters",
+        "reasons",
+        "right_characters",
+        "shared_fivegrams"
+      ],
+      "properties": {
+        "aligned_coverage": {
+          "type": "number",
+          "format": "double"
+        },
+        "decision": {
+          "$ref": "#/definitions/DuplicateDecision"
+        },
+        "identical_bytes": {
+          "description": "Same bytes support sharing/referencing a copy, not the same business event.",
+          "type": "boolean"
+        },
+        "left_characters": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "overlap_fraction": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "right_characters": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "shared_fivegrams": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DuplicateDecision": {
+      "type": "string",
+      "enum": [
+        "transport_retry",
+        "same_event",
+        "possible",
+        "distinct"
+      ]
+    },
+    "DuplicateProbe": {
+      "type": "object",
+      "required": [
+        "left",
+        "left_origin",
+        "operation",
+        "right",
+        "right_origin",
+        "use_scope"
+      ],
+      "properties": {
+        "left": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "left_origin": {
+          "$ref": "#/definitions/CaptureOrigin"
+        },
+        "operation": {
+          "$ref": "#/definitions/JobId"
+        },
+        "right": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "right_origin": {
+          "$ref": "#/definitions/CaptureOrigin"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Epochs": {
+      "type": "object",
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "properties": {
+        "deletion": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "EvidenceLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "channel",
+            "end_sample",
+            "kind",
+            "sample_rate",
+            "start_sample"
+          ],
+          "properties": {
+            "channel": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "end_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            },
+            "sample_rate": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "start_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Offsets are Unicode scalar indices into this exact parsed unit, not UTF-8 bytes.",
+          "type": "object",
+          "required": [
+            "end_char",
+            "kind",
+            "start_char",
+            "unit"
+          ],
+          "properties": {
+            "end_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "start_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "unit": {
+              "$ref": "#/definitions/DocumentUnit"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "height",
+            "image_height",
+            "image_width",
+            "kind",
+            "left",
+            "top",
+            "width"
+          ],
+          "properties": {
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "screen"
+              ]
+            },
+            "left": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "top": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "required": [
+        "locator",
+        "source",
+        "source_revision"
+      ],
+      "properties": {
+        "locator": {
+          "$ref": "#/definitions/EvidenceLocator"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        },
+        "source_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "JobId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceAvailability": {
+      "type": "object",
+      "required": [
+        "excerpt",
+        "image",
+        "raw",
+        "transcript"
+      ],
+      "properties": {
+        "excerpt": {
+          "$ref": "#/definitions/Availability"
+        },
+        "image": {
+          "$ref": "#/definitions/Availability"
+        },
+        "raw": {
+          "$ref": "#/definitions/Availability"
+        },
+        "transcript": {
+          "$ref": "#/definitions/Availability"
+        }
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "UnavailableReason": {
+      "type": "string",
+      "enum": [
+        "not_collected",
+        "pending",
+        "parse_failed",
+        "expired",
+        "excluded",
+        "deleted",
+        "file_missing",
+        "corrupt",
+        "permission_denied",
+        "occluded",
+        "paused",
+        "unsupported"
+      ]
+    },
+    "UseScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "long_term"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "run_only"
+              ]
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

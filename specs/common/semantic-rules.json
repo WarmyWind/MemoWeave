@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "ordered_ranges": ["time.valid", "time.occurred.range"],
+  "range_start": "start.utc",
+  "range_end": "end.utc",
+  "rule": "When a range exists, start UTC must be less than or equal to end UTC. Missing occurrence remains unknown. Never compare monotonic stamps across device or boot."
+}

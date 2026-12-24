@@ -1,0 +1,385 @@
+package memoweave.update
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import memoweave.BuildConfig
+import memoweave.MainActivity
+import memoweave.R
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class AppUpdateUiState(
+    val autoCheckEnabled: Boolean = true,
+    val checking: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadProgress: Int = 0,
+    val info: AppUpdateInfo? = null,
+    val downloadedApkPath: String? = null,
+    val dismissedVersion: String? = null,
+    val lastCheckedAtMs: Long = 0L,
+    val error: String? = null,
+    val statusNotice: String? = null,
+) {
+    val hasPendingUpdate: Boolean
+        get() = info?.updateAvailable == true && !info.latestVersion.isBlank()
+
+    val bannerVisible: Boolean
+        get() {
+            val latest = normalizeVersionTag(info?.latestVersion)
+            if (!hasPendingUpdate || latest.isEmpty()) return false
+            val dismissed = normalizeVersionTag(dismissedVersion)
+            return dismissed.isEmpty() || latest != dismissed
+        }
+}
+
+object AppUpdateManager {
+    private const val PREFS_NAME = "memoweave-app-update"
+    private const val KEY_AUTO_CHECK = "auto_check_enabled"
+    private const val KEY_DISMISSED_VER = "dismissed_version"
+    private const val KEY_LAST_CHECKED_MS = "last_checked_at_ms"
+    private const val KEY_NOTIFIED_VER = "notified_version"
+    private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+    private const val NOTIF_CHANNEL_ID = "memoweave_app_updates"
+    private const val NOTIF_ID = 4409
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initialized = AtomicBoolean(false)
+    private val checkInFlight = AtomicBoolean(false)
+    private val downloadInFlight = AtomicBoolean(false)
+
+    private val mutableState = MutableStateFlow(AppUpdateUiState())
+    val state = mutableState.asStateFlow()
+
+    fun ensureLoaded(context: Context) {
+        if (!initialized.compareAndSet(false, true)) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        mutableState.update {
+            it.copy(
+                autoCheckEnabled = prefs.getBoolean(KEY_AUTO_CHECK, true),
+                dismissedVersion = prefs.getString(KEY_DISMISSED_VER, null),
+                lastCheckedAtMs = prefs.getLong(KEY_LAST_CHECKED_MS, 0L),
+            )
+        }
+    }
+
+    fun setAutoCheckEnabled(context: Context, enabled: Boolean) {
+        ensureLoaded(context)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_CHECK, enabled)
+            .apply()
+        mutableState.update {
+            it.copy(
+                autoCheckEnabled = enabled,
+                statusNotice = if (enabled) "已开启自动检查并推送新版本" else "已关闭自动检查，仍可随时手动检查",
+            )
+        }
+    }
+
+    fun dismissCurrentVersion(context: Context) {
+        ensureLoaded(context)
+        val latest = normalizeVersionTag(mutableState.value.info?.latestVersion)
+        if (latest.isEmpty()) return
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DISMISSED_VER, latest)
+            .apply()
+        mutableState.update { it.copy(dismissedVersion = latest) }
+    }
+
+    fun checkIfDueInBackground(context: Context) {
+        ensureLoaded(context)
+        val snap = mutableState.value
+        if (!snap.autoCheckEnabled) return
+        val now = System.currentTimeMillis()
+        if (snap.lastCheckedAtMs > 0L && now - snap.lastCheckedAtMs < AUTO_CHECK_INTERVAL_MS) return
+        checkForUpdates(context, silent = true)
+    }
+
+    fun checkForUpdates(context: Context, silent: Boolean = false) {
+        ensureLoaded(context)
+        if (!checkInFlight.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        mutableState.update {
+            it.copy(
+                checking = true,
+                error = if (silent) it.error else null,
+                statusNotice = if (silent) it.statusNotice else null,
+            )
+        }
+        scope.launch {
+            try {
+                val info = fetchLatestUpdateInfo(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                )
+                val now = System.currentTimeMillis()
+                val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit().putLong(KEY_LAST_CHECKED_MS, now).apply()
+                mutableState.update {
+                    it.copy(
+                        checking = false,
+                        info = info,
+                        lastCheckedAtMs = now,
+                        error = null,
+                        statusNotice = if (!silent) info.message else it.statusNotice,
+                    )
+                }
+                if (info.updateAvailable) {
+                    val ver = normalizeVersionTag(info.latestVersion)
+                    val alreadyNotified = prefs.getString(KEY_NOTIFIED_VER, null)
+                    if (ver.isNotEmpty() && ver != alreadyNotified) {
+                        prefs.edit().putString(KEY_NOTIFIED_VER, ver).apply()
+                        postUpdatePushNotification(appCtx, info)
+                    }
+                }
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        checking = false,
+                        error = if (silent) it.error else "检查更新失败：${e.message ?: "请检查网络连接"}",
+                    )
+                }
+            } finally {
+                checkInFlight.set(false)
+            }
+        }
+    }
+
+    fun downloadAndInstall(context: Context) {
+        ensureLoaded(context)
+        val info = mutableState.value.info ?: return
+        val apkUrl = info.apkDownloadUrl
+        if (!isSafeHttpsUrl(apkUrl)) {
+            openReleasePage(context)
+            return
+        }
+        if (!downloadInFlight.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        mutableState.update {
+            it.copy(
+                downloading = true,
+                downloadProgress = 0,
+                error = null,
+                statusNotice = "正在从 GitHub 下载更新包…",
+            )
+        }
+        scope.launch {
+            try {
+                val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
+                val partFile = File(updatesDir, "memoweave-update.apk.part")
+                val finalFile = File(updatesDir, "memoweave-update.apk")
+                if (partFile.exists()) partFile.delete()
+
+                val conn = openSecureConnection(apkUrl!!)
+                val status = conn.responseCode
+                if (status !in 200..299) {
+                    conn.disconnect()
+                    throw IllegalStateException("HTTP $status")
+                }
+                val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: info.apkSizeBytes ?: -1L
+                val digest = MessageDigest.getInstance("SHA-256")
+                var readTotal = 0L
+                conn.inputStream.use { input ->
+                    partFile.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                            readTotal += n
+                            if (totalBytes > 0L) {
+                                val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                mutableState.update { it.copy(downloadProgress = pct) }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                val expectedSha = info.expectedSha256?.lowercase()
+                if (expectedSha != null && actualSha != expectedSha) {
+                    partFile.delete()
+                    throw IllegalStateException("安装包 SHA-256 校验不匹配，已取消安装")
+                }
+                if (finalFile.exists()) finalFile.delete()
+                check(partFile.renameTo(finalFile)) { "无法保存已下载的 APK" }
+
+                mutableState.update {
+                    it.copy(
+                        downloading = false,
+                        downloadProgress = 100,
+                        downloadedApkPath = finalFile.absolutePath,
+                        statusNotice = "更新包已下载并校验完成，正在拉起安装程序…",
+                    )
+                }
+                launchApkInstaller(appCtx, finalFile)
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        downloading = false,
+                        error = "下载或安装失败：${e.message ?: "请尝试打开 GitHub 页面下载"}",
+                    )
+                }
+            } finally {
+                downloadInFlight.set(false)
+            }
+        }
+    }
+
+    fun openReleasePage(context: Context) {
+        val url = mutableState.value.info?.releasePageUrl?.takeIf(::isSafeHttpsUrl)
+            ?: OfficialUpdateChannel.DEFAULT_RELEASES_PAGE_URL
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    private fun launchApkInstaller(appCtx: Context, apkFile: File) {
+        if (!appCtx.packageManager.canRequestPackageInstalls()) {
+            mutableState.update {
+                it.copy(statusNotice = "请在系统设置中允许织记安装更新包，授权后再次点击安装。")
+            }
+            runCatching {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${appCtx.packageName}"),
+                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                appCtx.startActivity(permIntent)
+            }
+            return
+        }
+        val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", apkFile)
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        appCtx.startActivity(installIntent)
+    }
+
+    private fun fetchLatestUpdateInfo(currentVersion: String, currentVersionCode: Int): AppUpdateInfo {
+        val primary = httpGetJson(OfficialUpdateChannel.DEFAULT_FEED_URL)
+        if (primary.first in 200..299 && primary.second != null) {
+            return parseAndroidUpdatePayload(primary.second!!, currentVersion, currentVersionCode)
+        }
+        val fallback = httpGetJson(OfficialUpdateChannel.DEFAULT_RELEASES_API_URL)
+        if (fallback.first == 404) {
+            return buildUpToDateInfo(currentVersion, currentVersionCode)
+        }
+        if (fallback.first in 200..299 && fallback.second != null) {
+            return parseAndroidUpdatePayload(fallback.second!!, currentVersion, currentVersionCode)
+        }
+        throw IllegalStateException("HTTP ${fallback.first}")
+    }
+
+    private fun httpGetJson(url: String): Pair<Int, String?> {
+        val conn = openSecureConnection(
+            url,
+            mapOf(
+                "Accept" to "application/vnd.github+json, application/json",
+                "X-GitHub-Api-Version" to "2022-11-28",
+            ),
+        )
+        return try {
+            val code = conn.responseCode
+            val body = if (code in 200..299) {
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                null
+            }
+            code to body
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun openSecureConnection(
+        urlStr: String,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpURLConnection {
+        var current = urlStr
+        repeat(5) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 12_000
+                readTimeout = 25_000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "MemoWeave-Android/${BuildConfig.VERSION_NAME}")
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank() || !loc.startsWith("https://")) {
+                    throw IllegalStateException("不安全的重定向地址")
+                }
+                current = loc
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("重定向次数过多")
+    }
+
+    private fun postUpdatePushNotification(appCtx: Context, info: AppUpdateInfo) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            NOTIF_CHANNEL_ID,
+            "软件更新推送",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "发现织记手机端新版本时自动推送通知"
+        }
+        nm.createNotificationChannel(channel)
+        val tapIntent = Intent(appCtx, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pi = PendingIntent.getActivity(
+            appCtx,
+            NOTIF_ID,
+            tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(appCtx, NOTIF_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_memoweave_mic)
+            .setContentTitle("发现织记新版本 v${info.latestVersion}")
+            .setContentText("点击打开织记查看更新说明并一键升级")
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        nm.notify(NOTIF_ID, notif)
+    }
+}

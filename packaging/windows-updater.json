@@ -1,0 +1,34 @@
+{
+  "_comment": "Tauri v2 updater configuration template for MemoWeave Windows builds. In CI, inject the real signing public key into plugins.updater.pubkey (and supply TAURI_SIGNING_PRIVATE_KEY + TAURI_SIGNING_PRIVATE_KEY_PASSWORD in the release environment) before passing --config packaging/windows-updater.json to tauri bundle.",
+  "_release_feed_schema": {
+    "version": "0.1.65",
+    "notes": "Release notes in Markdown",
+    "pub_date": "2026-12-24T00:00:00Z",
+    "platforms": {
+      "windows-x86_64": {
+        "signature": "<optional ed25519 signature>",
+        "url": "https://github.com/WarmyWind/MemoWeave/releases/latest/download/MemoWeave_0.1.65_x64-setup.exe"
+      },
+      "android-arm64-v8a": {
+        "version": "0.1.29",
+        "version_code": 29,
+        "url": "https://github.com/WarmyWind/MemoWeave/releases/latest/download/app-arm64-v8a-release.apk"
+      }
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "active": true,
+      "pubkey": "REPLACE_IN_CI_WITH_TAURI_SIGNING_PUBLIC_KEY",
+      "endpoints": [
+        "https://github.com/WarmyWind/MemoWeave/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

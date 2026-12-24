@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AndroidCaptureStatus",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["phase", "sample_frames", "route", "saved_on_phone", "stored_on_primary", "processed_on_primary"],
+  "properties": {
+    "phase": {"enum": ["stopped", "recording", "quiet", "paused", "unavailable", "interrupted"]},
+    "sample_frames": {"type": "integer", "minimum": 0},
+    "route": {"type": "string", "maxLength": 128},
+    "saved_on_phone": {"type": "integer", "minimum": 0},
+    "stored_on_primary": {"type": "integer", "minimum": 0},
+    "processed_on_primary": {"type": "integer", "minimum": 0}
+  }
+}

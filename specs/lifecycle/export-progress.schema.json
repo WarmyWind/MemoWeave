@@ -1,0 +1,99 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ExportItemResult": {
+      "properties": {
+        "relative_path": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/ExportItemState"
+        }
+      },
+      "required": [
+        "relative_path",
+        "state"
+      ],
+      "type": "object"
+    },
+    "ExportItemState": {
+      "oneOf": [
+        {
+          "enum": [
+            "written",
+            "verified_existing"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "failed": {
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "failed"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Independent": {
+      "enum": [
+        "outside_managed_deletion_boundary"
+      ],
+      "type": "string"
+    },
+    "RunId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    }
+  },
+  "properties": {
+    "complete": {
+      "type": "boolean"
+    },
+    "directory": {
+      "type": "string"
+    },
+    "independently_copied": {
+      "$ref": "#/definitions/Independent"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/definitions/ExportItemResult"
+      },
+      "type": "array"
+    },
+    "manifest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "operation": {
+      "$ref": "#/definitions/RunId"
+    }
+  },
+  "required": [
+    "complete",
+    "directory",
+    "independently_copied",
+    "items",
+    "operation"
+  ],
+  "title": "ExportProgress",
+  "type": "object"
+}

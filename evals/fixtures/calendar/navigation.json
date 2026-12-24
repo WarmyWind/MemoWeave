@@ -1,0 +1,31 @@
+{
+  "schema_version":1,
+  "scope":"Independently authored Gregorian month-grid truth shared by desktop and Android; Monday first. No capture-coverage claim.",
+  "months":[
+    {"year":1900,"month":2,"days":28,"leading":3,"weeks":5},
+    {"year":2000,"month":2,"days":29,"leading":1,"weeks":5},
+    {"year":2024,"month":2,"days":29,"leading":3,"weeks":5},
+    {"year":2026,"month":1,"days":31,"leading":3,"weeks":5},
+    {"year":2026,"month":2,"days":28,"leading":6,"weeks":5},
+    {"year":2026,"month":4,"days":30,"leading":2,"weeks":5},
+    {"year":2026,"month":8,"days":31,"leading":5,"weeks":6},
+    {"year":2026,"month":9,"days":30,"leading":1,"weeks":5},
+    {"year":2026,"month":11,"days":30,"leading":6,"weeks":6},
+    {"year":2028,"month":2,"days":29,"leading":1,"weeks":5},
+    {"year":2100,"month":2,"days":28,"leading":0,"weeks":4}
+  ],
+  "shifts":[
+    {"from":"2024-02-28","days":1,"expected":"2024-02-29"},
+    {"from":"2024-02-29","days":1,"expected":"2024-03-01"},
+    {"from":"2026-12-31","days":1,"expected":"2027-01-01"},
+    {"from":"2000-03-01","days":-1,"expected":"2000-02-29"}
+  ],
+  "selectable":[
+    {"date":"1899-12-31","today":"2026-11-14","expected":false},
+    {"date":"1900-01-01","today":"2026-11-14","expected":true},
+    {"date":"2026-11-13","today":"2026-11-14","expected":true},
+    {"date":"2026-11-14","today":"2026-11-14","expected":true},
+    {"date":"2026-11-15","today":"2026-11-14","expected":false},
+    {"date":"2027-01-01","today":"2026-11-14","expected":false}
+  ]
+}

@@ -1,0 +1,574 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RepresentationView",
+  "type": "object",
+  "required": [
+    "revision",
+    "source",
+    "units"
+  ],
+  "properties": {
+    "audio_layout": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AudioLayout"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "extensions": {
+      "description": "Producer-owned metadata, encrypted and versioned with this view. Consumers validate their schema; metadata grants no authority.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RepresentationExtension"
+      }
+    },
+    "gaps": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ParseGap"
+      }
+    },
+    "image_layout": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ImageLayout"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revision": {
+      "$ref": "#/definitions/RevisionRef"
+    },
+    "source": {
+      "$ref": "#/definitions/SourceRef"
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ParsedUnit"
+      }
+    }
+  },
+  "definitions": {
+    "AudioLayout": {
+      "type": "object",
+      "required": [
+        "channels",
+        "sample_rate",
+        "samples_per_channel"
+      ],
+      "properties": {
+        "channels": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "sample_rate": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "samples_per_channel": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "DocumentUnit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "page_one_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pdf_page"
+              ]
+            },
+            "page_one_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "paragraph_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_paragraph"
+              ]
+            },
+            "paragraph_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column_zero_based",
+            "kind",
+            "row_zero_based",
+            "table_zero_based"
+          ],
+          "properties": {
+            "column_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_cell"
+              ]
+            },
+            "row_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "table_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "segment_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "transcript_segment"
+              ]
+            },
+            "segment_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "user_statement"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "line_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ocr_line"
+              ]
+            },
+            "line_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "EvidenceLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "channel",
+            "end_sample",
+            "kind",
+            "sample_rate",
+            "start_sample"
+          ],
+          "properties": {
+            "channel": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "end_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            },
+            "sample_rate": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "start_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Offsets are Unicode scalar indices into this exact parsed unit, not UTF-8 bytes.",
+          "type": "object",
+          "required": [
+            "end_char",
+            "kind",
+            "start_char",
+            "unit"
+          ],
+          "properties": {
+            "end_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "start_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "unit": {
+              "$ref": "#/definitions/DocumentUnit"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "height",
+            "image_height",
+            "image_width",
+            "kind",
+            "left",
+            "top",
+            "width"
+          ],
+          "properties": {
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "screen"
+              ]
+            },
+            "left": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "top": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "required": [
+        "locator",
+        "source",
+        "source_revision"
+      ],
+      "properties": {
+        "locator": {
+          "$ref": "#/definitions/EvidenceLocator"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        },
+        "source_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "ImageLayout": {
+      "type": "object",
+      "required": [
+        "height",
+        "width"
+      ],
+      "properties": {
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ParseGap": {
+      "type": "object",
+      "required": [
+        "reason"
+      ],
+      "properties": {
+        "audio_range": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EvidenceLocator"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/definitions/UnavailableReason"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentUnit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ParsedUnit": {
+      "type": "object",
+      "required": [
+        "text",
+        "unit"
+      ],
+      "properties": {
+        "audio_range": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EvidenceLocator"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "unit": {
+          "$ref": "#/definitions/DocumentUnit"
+        }
+      }
+    },
+    "RepresentationExtension": {
+      "type": "object",
+      "required": [
+        "artifact",
+        "namespace",
+        "payload",
+        "schema_version"
+      ],
+      "properties": {
+        "artifact": {
+          "$ref": "#/definitions/TextArtifact"
+        },
+        "dependencies": {
+          "description": "Every text copied from an explicit correction keeps its source witness.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EvidenceRef"
+          }
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "payload": true,
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "TextArtifact": {
+      "type": "string",
+      "enum": [
+        "transcript",
+        "excerpt"
+      ]
+    },
+    "UnavailableReason": {
+      "type": "string",
+      "enum": [
+        "not_collected",
+        "pending",
+        "parse_failed",
+        "expired",
+        "excluded",
+        "deleted",
+        "file_missing",
+        "corrupt",
+        "permission_denied",
+        "occluded",
+        "paused",
+        "unsupported"
+      ]
+    }
+  }
+}

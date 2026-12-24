@@ -1,0 +1,3 @@
+# Explicit first-party IANA database for deterministic Windows/Linux periods.
+# https://pypi.org/project/tzdata/2026.6/
+tzdata==2026.6

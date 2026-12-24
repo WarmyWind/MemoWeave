@@ -1,0 +1,11 @@
+CREATE TABLE und_observations(observation_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,episode_id TEXT NOT NULL,record_json TEXT NOT NULL);
+CREATE INDEX und_observations_episode ON und_observations(episode_id);
+CREATE TABLE und_observation_history(observation_key TEXT NOT NULL,revision INTEGER NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(observation_key,revision));
+CREATE TABLE und_episodes(episode_id TEXT PRIMARY KEY,track_key TEXT NOT NULL,start_ms INTEGER,end_ms INTEGER,record_json TEXT NOT NULL);
+CREATE INDEX und_episodes_recent ON und_episodes(track_key,end_ms);
+CREATE TABLE und_threads(thread_id TEXT PRIMARY KEY,topic_key TEXT UNIQUE,record_json TEXT NOT NULL);
+CREATE TABLE und_thread_episodes(thread_id TEXT NOT NULL,episode_id TEXT NOT NULL,PRIMARY KEY(thread_id,episode_id));
+CREATE INDEX und_thread_episodes_episode ON und_thread_episodes(episode_id);
+CREATE TABLE und_summaries(episode_id TEXT PRIMARY KEY,record_json TEXT NOT NULL);
+CREATE TABLE und_summary_history(operation_id TEXT NOT NULL,episode_id TEXT NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(operation_id,episode_id));
+CREATE TABLE und_group_history(operation_id TEXT PRIMARY KEY,record_json TEXT NOT NULL);

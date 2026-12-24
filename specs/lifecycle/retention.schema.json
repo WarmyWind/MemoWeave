@@ -1,0 +1,298 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "CopyDisposition": {
+      "enum": [
+        "pending_local_cleanup",
+        "pending_device_acknowledgement",
+        "pending_backup_rewrite_or_invalidation",
+        "outside_managed_boundary",
+        "read_only_export"
+      ],
+      "type": "string"
+    },
+    "CopyImpact": {
+      "properties": {
+        "copy_id": {
+          "$ref": "#/definitions/RunId"
+        },
+        "disposition": {
+          "$ref": "#/definitions/CopyDisposition"
+        }
+      },
+      "required": [
+        "copy_id",
+        "disposition"
+      ],
+      "type": "object"
+    },
+    "DeviceId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "Epochs": {
+      "properties": {
+        "deletion": {
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "policy": {
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "type": "object"
+    },
+    "RetentionClass": {
+      "enum": [
+        "original_audio",
+        "ordinary_frame",
+        "authorized_keyframe",
+        "work_text",
+        "work_record",
+        "fixed_original",
+        "execution",
+        "diagnostic",
+        "authorized_voice_feature",
+        "voice_sample",
+        "scoped_rule"
+      ],
+      "type": "string"
+    },
+    "RetentionEntry": {
+      "properties": {
+        "cleaned": {
+          "type": "boolean"
+        },
+        "deadline_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "registration": {
+          "$ref": "#/definitions/RetentionRegistration"
+        }
+      },
+      "required": [
+        "cleaned",
+        "deadline_ms",
+        "registration"
+      ],
+      "type": "object"
+    },
+    "RetentionImpact": {
+      "properties": {
+        "copies": {
+          "items": {
+            "$ref": "#/definitions/CopyImpact"
+          },
+          "type": "array"
+        },
+        "derived_keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/definitions/RetentionEntry"
+          },
+          "type": "array"
+        },
+        "exclusive_sources": {
+          "items": {
+            "$ref": "#/definitions/SourceRef"
+          },
+          "type": "array"
+        },
+        "shared_sources": {
+          "items": {
+            "$ref": "#/definitions/SourceRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "copies",
+        "derived_keys",
+        "entries",
+        "exclusive_sources",
+        "shared_sources"
+      ],
+      "type": "object"
+    },
+    "RetentionPolicy": {
+      "properties": {
+        "audio_days": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "diagnostic_days": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "execution_days": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "work_days": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "audio_days",
+        "diagnostic_days",
+        "execution_days",
+        "revision",
+        "work_days"
+      ],
+      "type": "object"
+    },
+    "RetentionRegistration": {
+      "properties": {
+        "anchor_ms": {
+          "description": "Root supplies the actual capture/adoption anchor, never a date parsed from document prose. Late-import occurrence time remains separate.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "class": {
+          "$ref": "#/definitions/RetentionClass"
+        },
+        "derived_keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "explicit_until_ms": {
+          "description": "Mandatory for keyframes, fixed originals, samples, features and rules. A finite permission deadline, not model importance or an infinite pin.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/definitions/SourceRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "anchor_ms",
+        "class",
+        "derived_keys",
+        "key",
+        "owner",
+        "sources"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "SourceRef": {
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      },
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "type": "object"
+    },
+    "StreamId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    }
+  },
+  "properties": {
+    "catalog_sha256": {
+      "type": "string"
+    },
+    "epochs": {
+      "$ref": "#/definitions/Epochs"
+    },
+    "evaluated_ms": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "expected_policy": {
+      "$ref": "#/definitions/RetentionPolicy"
+    },
+    "impact": {
+      "$ref": "#/definitions/RetentionImpact"
+    },
+    "inventory_revision": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "next_policy": {
+      "$ref": "#/definitions/RetentionPolicy"
+    },
+    "operation": {
+      "$ref": "#/definitions/RunId"
+    }
+  },
+  "required": [
+    "catalog_sha256",
+    "epochs",
+    "evaluated_ms",
+    "expected_policy",
+    "impact",
+    "inventory_revision",
+    "next_policy",
+    "operation"
+  ],
+  "title": "RetentionPreview",
+  "type": "object"
+}

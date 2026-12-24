@@ -1,0 +1,20 @@
+[package]
+name = "memoweave-desktop-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-ingestion = { path = "../ingestion" }
+memoweave-understanding = { path = "../understanding" }
+memoweave-model-gateway = { path = "../model-gateway" }
+memoweave-memory-graph = { path = "../memory-graph" }
+memoweave-notifications = { path = "../notifications" }
+memoweave-memory = { path = "../memory" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+url = "2.5"

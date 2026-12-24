@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BootId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "RunId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "TemporaryState": {
+      "enum": [
+        "active",
+        "closing",
+        "closed"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "boot": {
+      "$ref": "#/definitions/BootId"
+    },
+    "cleaned_modules": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "created_ms": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "deadline_ms": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "required_modules": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "run": {
+      "$ref": "#/definitions/RunId"
+    },
+    "state": {
+      "$ref": "#/definitions/TemporaryState"
+    }
+  },
+  "required": [
+    "boot",
+    "cleaned_modules",
+    "created_ms",
+    "deadline_ms",
+    "required_modules",
+    "run",
+    "state"
+  ],
+  "title": "TemporaryRun",
+  "type": "object"
+}

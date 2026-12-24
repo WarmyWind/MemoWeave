@@ -1,0 +1,7 @@
+# TSK-004：UND核验范围的提供方与消费者变更
+
+TSK必须区分FileBytesMatch和DocumentReadBack；两者在UND均为SavedCopy，不能只根据该阶段推断初稿正文已核验。为此UND公共WorkEventRecord增量携带verification_scope（可空），在原有可信authority和来源门禁内派生，并纳入不可变指纹/读取重核。旧原始WorkEventProposal接口与迁移不变；旧记录缺省为空，不能凭缺字段授予正文核验。
+
+TSK通过OutcomeStore读取当前记录，不接受调用方传入的WorkEventRecord。消费结果保留event ID、阶段、证据级别及具体范围，来源/角色变化重新拒读；用户明确完成标准与任务范围另外绑定。该提供方扩展由UND测试核对范围，消费者测试核对初稿/保存/用户交付/工具交付/验收边界。模块依赖方向仍为TSK→UND，无新增生产环。
+
+指纹明确版本化：新记录使用版本2并绑定scope；缺版本的历史记录按版本1的四元组指纹核对，仍可读取其历史阶段，scope强制为空，不自动扩张为DocumentReadBack。真实文件回执消费者测试同时核对该兼容/不升级行为。

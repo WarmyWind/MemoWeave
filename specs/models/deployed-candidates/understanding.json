@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "name": "understanding",
+  "capability": "structured_generation",
+  "source_url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b",
+  "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+  "files": [
+    {
+      "path": "params",
+      "sha256": "52610851456960402dc4ce4966dbea0eb83bb1d72c3eeeaefaafe09b4690ad9c",
+      "bytes": 270
+    },
+    {
+      "path": "Qwen3-4B-Q4_K_M.gguf",
+      "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+      "bytes": 2497280256
+    }
+  ],
+  "license": {
+    "identifier": "Apache-2.0",
+    "source_url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF",
+    "attribution": "Qwen Team; Qwen3-4B GGUF Q4_K_M",
+    "notice_files": [
+      {
+        "path": "PUBLISHER_LICENSE.txt",
+        "sha256": "5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd",
+        "bytes": 11544
+      }
+    ]
+  },
+  "runtime": "llama.cpp-b12320",
+  "conversion_revision": "publisher-graph-artifact-sha256:7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+  "preprocessing_revision": "local-worker-v1-sha256:539f5c3fb0b8984eb51f3dc7f5f152dc0d97616eb071ddf722d32f38ec838ed6",
+  "tokenizer_revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+  "sample_rate": null,
+  "output_dimension": null,
+  "max_input_tokens": 16384,
+  "local_only": true
+}

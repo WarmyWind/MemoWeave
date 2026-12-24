@@ -1,0 +1,372 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PolicyContract",
+  "type": "object",
+  "required": [
+    "decision",
+    "query",
+    "snapshot"
+  ],
+  "properties": {
+    "decision": {
+      "$ref": "#/definitions/Decision"
+    },
+    "query": {
+      "$ref": "#/definitions/ScopeQuery"
+    },
+    "snapshot": {
+      "$ref": "#/definitions/PolicySnapshot"
+    }
+  },
+  "definitions": {
+    "Channel": {
+      "type": "string",
+      "enum": [
+        "microphone",
+        "system_audio",
+        "window",
+        "file",
+        "imported_audio",
+        "imported_image",
+        "text_input",
+        "memory_source",
+        "output_directory",
+        "agent"
+      ]
+    },
+    "DataRoute": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "local_process"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "device_id",
+            "kind"
+          ],
+          "properties": {
+            "device_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "paired_device"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "provider_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "external"
+              ]
+            },
+            "provider_id": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "unknown"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Decision": {
+      "type": "object",
+      "required": [
+        "allowed",
+        "epochs",
+        "grants",
+        "missing",
+        "use_scope"
+      ],
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GrantId"
+          }
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Permission"
+          }
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Denial"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "Denial": {
+      "type": "string",
+      "enum": [
+        "stale_epoch",
+        "unknown_route",
+        "unknown_resource",
+        "missing_grant",
+        "expired_grant",
+        "revoked_grant",
+        "wrong_run",
+        "wrong_purpose",
+        "wrong_provider"
+      ]
+    },
+    "Epochs": {
+      "type": "object",
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "properties": {
+        "deletion": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "Grant": {
+      "type": "object",
+      "required": [
+        "external_providers",
+        "id",
+        "permission",
+        "purposes",
+        "resources",
+        "revoked",
+        "use_scope"
+      ],
+      "properties": {
+        "expires_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "external_providers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "id": {
+          "$ref": "#/definitions/GrantId"
+        },
+        "permission": {
+          "$ref": "#/definitions/Permission"
+        },
+        "purposes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Resource"
+          },
+          "uniqueItems": true
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "GrantId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Permission": {
+      "type": "string",
+      "enum": [
+        "perception",
+        "memory",
+        "execution",
+        "cloud"
+      ]
+    },
+    "PolicySnapshot": {
+      "type": "object",
+      "required": [
+        "epochs",
+        "grants"
+      ],
+      "properties": {
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Grant"
+          }
+        }
+      }
+    },
+    "Resource": {
+      "type": "object",
+      "required": [
+        "channel",
+        "id"
+      ],
+      "properties": {
+        "channel": {
+          "$ref": "#/definitions/Channel"
+        },
+        "id": {
+          "description": "Opaque identity issued by a trusted source/file grant adapter; never a substring path match.",
+          "type": "string"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "ScopeQuery": {
+      "type": "object",
+      "required": [
+        "epochs",
+        "purpose",
+        "resource",
+        "route",
+        "stage",
+        "use_scope"
+      ],
+      "properties": {
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "resource": {
+          "$ref": "#/definitions/Resource"
+        },
+        "route": {
+          "$ref": "#/definitions/DataRoute"
+        },
+        "stage": {
+          "$ref": "#/definitions/Stage"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "Stage": {
+      "type": "string",
+      "enum": [
+        "capture",
+        "persist",
+        "parse",
+        "query_display",
+        "external_execute"
+      ]
+    },
+    "UseScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "long_term"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "run_only"
+              ]
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

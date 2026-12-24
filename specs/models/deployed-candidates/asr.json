@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "name": "asr",
+  "capability": "asr",
+  "source_url": "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07",
+  "revision": "2365baeacb507f821a0c8120fcee3d484dba7a07",
+  "files": [
+    {
+      "path": "model.int8.onnx",
+      "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+      "bytes": 239233841
+    },
+    {
+      "path": "tokens.txt",
+      "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+      "bytes": 315894
+    }
+  ],
+  "license": {
+    "identifier": "LicenseRef-FunASR-1.1",
+    "source_url": "https://github.com/modelscope/FunASR/blob/0cdf87def7b7e87a29b2b7ff057dd7c6a402ed84/MODEL_LICENSE",
+    "attribution": "FunAudioLLM / Alibaba; SenseVoiceSmall; k2-fsa sherpa-onnx conversion",
+    "notice_files": [
+      {
+        "path": "PUBLISHER_LICENSE.txt",
+        "sha256": "7dba975a2069691db4992b0592d70828b330d2f8a30a71450f4e152a554e84f8",
+        "bytes": 5306
+      }
+    ]
+  },
+  "runtime": "sherpa-onnx-2.0.1-cpu",
+  "conversion_revision": "publisher-graph-artifact-sha256:c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+  "preprocessing_revision": "local-worker-v1-sha256:539f5c3fb0b8984eb51f3dc7f5f152dc0d97616eb071ddf722d32f38ec838ed6",
+  "tokenizer_revision": null,
+  "sample_rate": 16000,
+  "output_dimension": null,
+  "max_input_tokens": null,
+  "local_only": true
+}

@@ -1,0 +1,16 @@
+# 事件项目归属的显式修订
+
+UND迁移3保存项目反馈修订、幂等操作和撤回后的技术缺口。原始WorkEventRecord/观察/工具回执不改，事件ID保持；project_review和project_review_confirmation为可空兼容字段。OutcomeStore须显式安装ProjectReviewStore；未安装时能力关闭，不接受项目反馈命令。
+
+ProjectReviewIntent绑定具体事件、原始fingerprint、期望人工修订、项目选择（含明确解除关联）、scope、epochs、known_at和operation。确认来源必须为当前获准UserCorrection，其精确内容等于规范化意图。Root即时门与实际原始事件/来源验证分别在提交前复核，数据库CAS防止旧反馈覆盖。模型WorkEventProposal不能构造此权力；旧producer重放原事件时返回当前人工投影，不删除修正。项目修正不改变原行为阶段、贡献、人物目录或其他事件，也不自动改任务字段。
+
+original fingerprint负责同一观察的幂等性；current_token另含真实project_review修订，提供给RET/RPT/Root缓存与媒体句柄校验。两种token不可混用。当前事件投影返回新项目，event_as_known及期间枚举按明确known_at选择当时人工修订，业务发生时间不改变。当前Hybrid/ContextBuilder在修订后拒绝旧包；显式过去知识截点仍可读取当时归属，前提是今天证据仍合法。期间扫描与ReportEngine均按同一knowledge_as_of复核，避免枚举按过去、读取按现在造成错配。
+
+当前人工归属的确认来源加入supporting_evidence，供上下文与报告底稿保留依据，而非仅展示原文件。RPT旧底稿不被后来的项目选择改写；新知识截点可得到不同项目的候选数。该行为不表示已发布报告正文自动更新。
+
+删除/撤回任一历史反馈时清理对应事件的人工修订历史与操作正文，保存仅含修订号和时间边界的缺口，当前归属回待核对，不恢复旧推断。仅撤回反馈不会删除仍合法的原始工作观察。新明确反馈可使用真实保留CAS头重新确认。缺口保持：新反馈提交后，过去已擦除的修订区间仍不可读，不因缺少历史行误判为原始项目；早于首次修正的原始知识截点可按其真实状态解释。整段来源删除则沿已有UND生命周期清理原工作观察与人工关联。
+
+R1修订/历史只在RAM，幂等重放不写SQL；结束先关闭并清除本模块运行，Root仍负责全参与者运行门。64个运行与4096条运行内修订为明确上限，达到上限拒绝，不能降级持久化。新接口由Root的ProjectFeedbackHandler通过MEM统一反馈服务派发，实际回执为UND写入修订，不伪造FND版本。
+
+本增量是UIW-003所需提供方与RET/RPT消费者变更；Windows项目选择/预览/提交交互、任务待复核候选与默认生产Root仍未装配，不据此接受UIW-003。测试使用真实SQLCipher/ING/MEM/UND/RET/RPT与Root处理器，语义/许可/时钟明确为受控真值，不宣称自然语言理解质量或现场用户验证。
+默认 Root 的仅本次项目纠正由 LIF 的当前运行授权控制读写。LIF 关闭授权并等待在途作业退出后，UND 清除该运行的内存修订。关闭证明保留在 LIF 账本中，UND 依据同一授权拒绝重放。并发暂存仍受上限约束，顺序完成的运行会释放对应容量。

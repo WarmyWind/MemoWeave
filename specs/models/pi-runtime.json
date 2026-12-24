@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "pi_version": "1.10.0",
+  "node_version": "22.23.5",
+  "node_sha256": "247e9693d316da9857e44990e5e11709f596f18112251b8026ec6eed80bdf38a",
+  "files": {
+    "workers/agent/package-lock.json": "1b2c995bc20a4d33b9f2ca32a6119459a6b9311d7298812159ff67f19252664f",
+    "workers/agent/probe.mjs": "d789435fd9d5d06261448c549e297808fec932a0ed4011c826dcdf028986ae0d",
+    "workers/agent/host.mjs": "1374984267806e364d7a8921011166b9965ddf34aefa8a07b219e6a62cd53291",
+    "workers/agent/protocol.mjs": "835bee6f8b88e350b725aef226c2edb60a980906a7e4a23bfe7b1e0c64ca750e",
+    "workers/agent/model-routing.mjs": "ffb94533e69602a255fc69f988433e2ca858a56c6a800910a1912b94ce7e5039",
+    "workers/agent/catalog.mjs": "f91e5601f99c29e35c0e49305d1d09e5ee42124ec19e13e0f431b2b7377c7f6a",
+    "workers/agent/proxy.mjs": "e099ccf49af90c1e313bdb9a9b2cfce3fb7f389b849a8fe654d6d2e410b9e5cd",
+    "workers/agent/oauth.mjs": "71cf51127535ddac5bf0528e203af75bf75c5fe93628fd9bad564b5c7b8f876b",
+    "workers/agent/failure-diagnostics.mjs": "e90a5e17ea8d996613c30d2785a6877d3e697595da17a81887d3cb92e7dced16",
+    "workers/agent/text-buffer.mjs": "33701c9a1935e461a86735faf377fcd532e654c3325ab072a256e248d8415791",
+    "workers/agent/node_modules/@earendil-works/pi-ai/package.json": "16c94908ebbea894905ce77a44ed8883ec45ca698200627a278342efc774c900",
+    "workers/agent/node_modules/@earendil-works/pi-agent-core/package.json": "13fc71961c20a84ad75465f1accd007dbbf02465018bce87e5abb12e0f261116",
+    "workers/agent/node_modules/undici/package.json": "df5d9c505f8db601e62bf67eb835117985e549cfbbb61c4c1a84c55d57ab3532"
+  }
+}

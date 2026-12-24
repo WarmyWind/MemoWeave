@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "host": "Windows11 build26200",
+  "tested": [
+    "wasapi_shared_virtual_microphone_muted",
+    "wasapi_process_tree_loopback",
+    "desktop_root_public_process_to_ing_and_local_asr",
+    "desktop_root_short_physical_atr_usb_microphone_capture",
+    "desktop_root_ten_minute_physical_atr_usb_microphone_capture",
+    "wasapi_exclusive_atr_usb_microphone_busy_and_shared_reinitialization",
+    "simultaneous_separate_tracks",
+    "process_creation_pin",
+    "deny_before_copy",
+    "whole_endpoint_scope_denial",
+    "test_owned_input_desktop_switch_stops_wasapi",
+    "wts_registration_with_injected_session_messages",
+    "actual_workstation_lock_unlock_process_loopback",
+    "physical_atr_usb_microphone_unplug_new_route_and_reconnect",
+    "release_process_loopback_two_hour_encrypted_cold_readback"
+  ],
+  "unverified": [
+    "natural_physical_microphone",
+    "headphone_bluetooth",
+    "exclusive_owner_on_other_endpoints",
+    "windows_global_privacy_toggle",
+    "protected_content"
+  ],
+  "system_mix_window_only_grant": "denied",
+  "virtual_microphone_discontinuities_observed": true,
+  "root_wiring_ready": true,
+  "continuous_release_validation": {
+    "duration_seconds": 7200.048373,
+    "cold_verified_sources": 1767,
+    "cold_verified_raw_bytes": 2536434446,
+    "source": "controlled public process playback",
+    "scope": "WASAPI, local ingestion, local VAD and ASR, independent encrypted readback",
+    "evidence": "evals/modules/WAC/evidence-progress/release-continuous/two-hour-actual/summary.json"
+  },
+  "acceptance_notes": "Default Root completed the authorized public phone-speaker to ATR USB microphone replay lasting 605.707 seconds. The original-level fixture produced transcriptions for 37 of 60 speech slots with CER 84.17%. The same endpoint reported unavailable during an actual exclusive WASAPI hold and allowed shared initialization after release. Ten operator-driven Windows locks stopped the authorized test process streams. Unplugging the ATR USB input produced native loss and a stop receipt. During disconnection, an independent process stream received frames. Reconnecting the same microphone reopened capture only after explicit selection."
+}

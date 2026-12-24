@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "python_version": "3.11.11",
+  "visual_cpp_runtime": {
+    "version": "14.44.35211.0",
+    "source_package": ".tools/portable-toolchain/downloads/Microsoft.VC.14.44.17.14.CRT.Redist.X64.base.vsix",
+    "source_sha256": "4aaf54db0bfc9435f7c3660e1a00237a4b556042bfeea64bde44c2e0194e6ee5",
+    "package_directory": "Contents/VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT",
+    "license_url": "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution",
+    "files": {
+      "msvcp140.dll": {"bytes": 557728, "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"},
+      "msvcp140_1.dll": {"bytes": 35952, "sha256": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d"},
+      "vcruntime140.dll": {"bytes": 124544, "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"},
+      "vcruntime140_1.dll": {"bytes": 49792, "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"}
+    }
+  },
+  "token_meter": {
+    "llama_version": "b12320",
+    "llama_license": {
+      "path": "packaging/licenses/llama.cpp-b12320.txt",
+      "bytes": 1078,
+      "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+    },
+    "native_files": {
+      "llama-tokenize.exe": {"bytes": 59904, "sha256": "be1babdae931e12514219552c278143492899778f0b38cb747ce864620b3a9ad"},
+      "llama.dll": {"bytes": 3876352, "sha256": "b42bc9f1cebe133e1ec3f852a80c8ef09198f0b4326e6b5db2322ba360849255"},
+      "llama-common.dll": {"bytes": 8471552, "sha256": "52613af3220bbc4142d6a3d4331272113c9b406056af7fd21ea44b51e1bb3e68"},
+      "ggml.dll": {"bytes": 78848, "sha256": "0a7bb8312725c74d852c830d43a923e014217a17481c7389ae98ed275b46cd3a"},
+      "ggml-base.dll": {"bytes": 834560, "sha256": "b696548c8ebdbc11f85b98031acc466eb28529a74826bacfa958d63107b50a1e"},
+      "ggml-cpu-x64.dll": {"bytes": 930816, "sha256": "704e77e6b48f6677f015c793bcf6465795679b36b16ddeba87ba4964e1177da0"},
+      "libomp.dll": {"bytes": 768000, "sha256": "a12116ba72d1d6820407cf30be23da04ce79d6bb8a71a5ee71759c5a1faa6f1c"},
+      "LICENSE-LLVM-OpenMP": {"bytes": 19741, "sha256": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4"}
+    },
+    "publisher_manifest": "specs/models/deployed-candidates/understanding.json",
+    "vocabulary": {
+      "path": "Qwen3-4B-vocab.gguf",
+      "bytes": 5932859,
+      "sha256": "68c30b222dea49b65da336413a7211748a35b89294a60e243408f168d05176d5"
+    }
+  },
+  "packages": {
+    "attrs": "26.1.0",
+    "av": "16.1.0",
+    "certifi": "2026.10.23",
+    "charset-normalizer": "3.5.2",
+    "colorama": "0.4.6",
+    "filelock": "4.2.10",
+    "flatbuffers": "25.12.19",
+    "fsspec": "2026.9.0",
+    "huggingface-hub": "0.36.2",
+    "idna": "3.20",
+    "jsonschema": "4.26.0",
+    "jsonschema-specifications": "2025.9.1",
+    "lxml": "6.1.3",
+    "numpy": "2.4.6",
+    "onnxruntime": "1.31.1",
+    "opencv-python": "5.0.0.93",
+    "packaging": "26.3",
+    "pillow": "13.0.0",
+    "protobuf": "7.36.2",
+    "pyclipper": "1.4.0",
+    "pypdfium2": "5.15.2",
+    "pyyaml": "6.0.3",
+    "rapidocr-onnxruntime": "1.4.4",
+    "referencing": "0.37.0",
+    "requests": "2.34.2",
+    "rpds-py": "2026.9.1",
+    "shapely": "2.2.0",
+    "sherpa-onnx": "2.0.1",
+    "sherpa-onnx-core": "2.0.1",
+    "six": "1.17.0",
+    "tokenizers": "0.22.2",
+    "tqdm": "4.70.1",
+    "typing-extensions": "4.16.0",
+    "urllib3": "2.8.0"
+  }
+}

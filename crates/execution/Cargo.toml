@@ -1,0 +1,37 @@
+[package]
+name = "memoweave-execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+fault-injection = []
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-policy = { path = "../policy" }
+memoweave-retrieval = { path = "../retrieval" }
+memoweave-reporting = { path = "../reporting" }
+memoweave-storage = { path = "../storage" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+memoweave-capture-screen-windows = { path = "../capture-screen-windows" }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Wdk_Foundation", "Wdk_Storage_FileSystem"] }
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+memoweave-model-gateway = { path = "../model-gateway" }
+memoweave-ingestion = { path = "../ingestion" }
+memoweave-memory = { path = "../memory" }
+

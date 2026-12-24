@@ -1,0 +1,863 @@
+//! SQLite-backed Knowledge Base CRUD, Smart Curation, Smart Archiving & Export contracts.
+use memoweave_domain::{EntityId, SourceRef};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KbArchiveMode {
+    #[default]
+    Active,
+    Archived,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbGraphNode {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_label: Option<String>,
+    #[serde(default)]
+    pub availability: String,
+    #[serde(default)]
+    pub evidence_count: u32,
+    #[serde(default)]
+    pub matched: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbGraphEdge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub relation_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub status: String,
+    pub evidence_key: String,
+    #[serde(default)]
+    pub count: u32,
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbGraphSnapshot {
+    pub nodes: Vec<KbGraphNode>,
+    pub edges: Vec<KbGraphEdge>,
+    #[serde(default)]
+    pub matched_ids: Vec<String>,
+    pub total_active_nodes: u32,
+    pub total_archived_nodes: u32,
+    pub duplicate_groups_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbGraphQuery {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub archive_mode: KbArchiveMode,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub person_id: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub include_unverified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbCreateNodeInput {
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbUpdateNodeInput {
+    pub node_id: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub aliases: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_id: Option<Option<String>>,
+    #[serde(default)]
+    pub role: Option<Option<String>>,
+    #[serde(default)]
+    pub identity: Option<Option<String>>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbCreateEdgeInput {
+    pub source_id: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub relation: Option<String>,
+    pub relation_label: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbUpdateEdgeInput {
+    pub edge_id: String,
+    #[serde(default)]
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub relation_label: Option<String>,
+    #[serde(default)]
+    pub note: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbDeleteResult {
+    pub deleted_id: String,
+    pub restore_token: String,
+    #[serde(default)]
+    pub cascaded_edges: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbTimelineEntry {
+    pub id: EntityId,
+    pub entry_type: String,
+    pub source_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub occurred_date: String,
+    #[serde(default)]
+    pub occurred_time: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_label: Option<String>,
+    #[serde(default)]
+    pub person_ids: Vec<String>,
+    #[serde(default)]
+    pub person_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_status: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<SourceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub deletable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyframe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbTimelineQuery {
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub date_start: Option<String>,
+    #[serde(default)]
+    pub date_end: Option<String>,
+    #[serde(default)]
+    pub month: Option<String>,
+    #[serde(default)]
+    pub source_types: Vec<String>,
+    #[serde(default)]
+    pub entry_types: Vec<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub person_id: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub archive_mode: KbArchiveMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbFacetOption {
+    pub id: String,
+    pub label: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbTimelineSnapshot {
+    pub items: Vec<KbTimelineEntry>,
+    pub active_dates: Vec<String>,
+    pub projects: Vec<KbFacetOption>,
+    pub people: Vec<KbFacetOption>,
+    pub tags: Vec<KbFacetOption>,
+    pub total_active: u32,
+    pub total_archived: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_active: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_archived: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbCreateTimelineEntryInput {
+    pub entry_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub occurred_date: String,
+    #[serde(default)]
+    pub occurred_time: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub person_ids: Vec<String>,
+    #[serde(default)]
+    pub todo_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbUpdateTimelineEntryInput {
+    pub entry_id: EntityId,
+    #[serde(default)]
+    pub entry_type: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub occurred_date: Option<String>,
+    #[serde(default)]
+    pub occurred_time: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_id: Option<Option<String>>,
+    #[serde(default)]
+    pub person_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub todo_status: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbDuplicateGroup {
+    pub suggested_keep_id: String,
+    pub suggested_keep_label: String,
+    pub member_ids: Vec<String>,
+    pub member_labels: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbCurateGraphResult {
+    pub created_nodes: Vec<KbGraphNode>,
+    pub created_edges: u32,
+    pub linked_islands: u32,
+    pub duplicate_groups: Vec<KbDuplicateGroup>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbMergeNodesResult {
+    pub kept_node: KbGraphNode,
+    pub merged_ids: Vec<String>,
+    pub rewired_edges: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbCurateTimelineResult {
+    pub digest_entry: KbTimelineEntry,
+    pub clustered_count: u32,
+    pub extracted_decisions: u32,
+    pub extracted_todos: u32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KbArchiveTarget {
+    pub target_kind: String,
+    pub target_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbArchiveSuggestion {
+    pub target_kind: String,
+    pub target_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_date: Option<String>,
+    pub reason: String,
+    pub archive_bucket: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbArchiveMutationResult {
+    pub archived: bool,
+    pub affected: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_bucket: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbExportResult {
+    pub format: String,
+    pub filename: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    pub node_count: u32,
+    pub timeline_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickSearchEntity {
+    pub id: String,
+    pub node_id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
+    pub target_view: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbGroomProposal {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub title: String,
+    pub summary: String,
+    pub payload: serde_json::Value,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbGroomSnapshot {
+    pub pending_count: u32,
+    pub total_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_model_hint: Option<String>,
+    pub proposals: Vec<KbGroomProposal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbGroomRunResult {
+    pub created_count: u32,
+    pub pending_count: u32,
+    pub skipped_by_watermark: bool,
+    pub used_deep_model: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_note: Option<String>,
+    pub summary: String,
+    pub proposals: Vec<KbGroomProposal>,
+}
+
+fn default_true_kb() -> bool {
+    true
+}
+fn default_daily_hm() -> String {
+    "18:30".into()
+}
+fn default_weekly_weekday() -> u8 {
+    1
+}
+fn default_weekly_hm() -> String {
+    "09:00".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserMemoryProfile {
+    #[serde(default = "default_true_kb")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub display_role: String,
+    #[serde(default)]
+    pub reporting_style: String,
+    #[serde(default)]
+    pub focus_projects: Vec<String>,
+    #[serde(default)]
+    pub domain_glossary: Vec<String>,
+    #[serde(default)]
+    pub custom_preferences: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl Default for UserMemoryProfile {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            display_role: String::new(),
+            reporting_style: String::new(),
+            focus_projects: Vec::new(),
+            domain_glossary: Vec::new(),
+            custom_preferences: String::new(),
+            updated_at_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefingSettings {
+    #[serde(default)]
+    pub daily_enabled: bool,
+    #[serde(default = "default_daily_hm")]
+    pub daily_hm: String,
+    #[serde(default)]
+    pub weekly_enabled: bool,
+    #[serde(default = "default_weekly_weekday")]
+    pub weekly_weekday: u8,
+    #[serde(default = "default_weekly_hm")]
+    pub weekly_hm: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl Default for BriefingSettings {
+    fn default() -> Self {
+        Self {
+            daily_enabled: false,
+            daily_hm: default_daily_hm(),
+            weekly_enabled: false,
+            weekly_weekday: default_weekly_weekday(),
+            weekly_hm: default_weekly_hm(),
+            updated_at_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkBriefing {
+    pub id: String,
+    pub kind: String,
+    pub period_label: String,
+    pub title: String,
+    pub summary_md: String,
+    #[serde(default)]
+    pub progress_items: Vec<String>,
+    #[serde(default)]
+    pub open_todos: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub deadlines: Vec<String>,
+    #[serde(default)]
+    pub refined_by_ai: bool,
+    #[serde(default)]
+    pub dismissed: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KbUndoState {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_label: Option<String>,
+    pub undo_depth: u32,
+    pub redo_depth: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioAttributionOption {
+    pub id: String,
+    pub label: String,
+    /// `"link_project" | "standalone" | "create_project"`.
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingAudioAttribution {
+    pub id: String,
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_entry_id: Option<String>,
+    pub transcript_excerpt: String,
+    pub recorded_at: String,
+    /// `"auto_linked" | "standalone_archived" | "pending_confirm" | "user_confirmed"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_project_title: Option<String>,
+    pub confidence: f32,
+    pub options: Vec<AudioAttributionOption>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioAttributionResolution {
+    pub id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_project_title: Option<String>,
+    pub pending_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderImportOption {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportClarificationQuestion {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    pub options: Vec<FolderImportOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderLargeFileItem {
+    pub rel_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub ext: String,
+    pub parent_group: String,
+    #[serde(default)]
+    pub is_data_dump: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderClusterGroup {
+    pub id: String,
+    pub canonical_name: String,
+    /// `"project" | "knowledge" | "unrelated" | "ambiguous" | "noise"`.
+    pub category: String,
+    /// `"high" | "medium" | "low"`.
+    pub importance: String,
+    pub file_count: u32,
+    pub parseable_count: u32,
+    pub total_bytes: u64,
+    pub large_file_count: u32,
+    #[serde(default)]
+    pub merged_from: Vec<String>,
+    #[serde(default)]
+    pub sub_topics: Vec<String>,
+    #[serde(default)]
+    pub sample_files: Vec<String>,
+    pub rationale: String,
+    #[serde(default)]
+    pub default_include: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_modified_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_modified_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dominant_period: Option<String>,
+    #[serde(default)]
+    pub is_historical: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderImportPlan {
+    pub plan_id: String,
+    pub root_path: String,
+    pub root_name: String,
+    pub large_file_threshold_mb: u64,
+    pub scan_elapsed_ms: u64,
+    pub total_dirs: u32,
+    pub total_files: u32,
+    pub total_bytes: u64,
+    pub parseable_files: u32,
+    pub noise_files: u32,
+    pub noise_bytes: u64,
+    #[serde(default)]
+    pub large_files: Vec<FolderLargeFileItem>,
+    #[serde(default)]
+    pub groups: Vec<FolderClusterGroup>,
+    pub merged_group_count: u32,
+    #[serde(default)]
+    pub questions: Vec<ImportClarificationQuestion>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderGroupOverride {
+    pub group_id: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub include: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderHierarchyNodePreview {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub importance: String,
+    pub file_count: u32,
+    #[serde(default)]
+    pub merged_from: Vec<String>,
+    #[serde(default)]
+    pub children: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderImportExecutionResult {
+    pub plan_id: String,
+    pub root_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<memoweave_domain::RunId>,
+    pub projects_created: u32,
+    pub knowledge_created: u32,
+    pub documents_linked: u32,
+    pub edges_created: u32,
+    pub indexed_large_files: u32,
+    pub skipped_files: u32,
+    pub queued_for_parse: u32,
+    #[serde(default)]
+    pub queue_capped: bool,
+    #[serde(default)]
+    pub hierarchy_preview: Vec<FolderHierarchyNodePreview>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbChatContextNodeSummary {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbNodesChatContextPayload {
+    pub title: String,
+    pub node_count: u32,
+    pub edge_count: u32,
+    pub items: Vec<KbChatContextNodeSummary>,
+    pub context_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbBacklinkItem {
+    /// `"node" | "timeline"`.
+    pub source_kind: String,
+    pub id: String,
+    pub title: String,
+    pub relation_label: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbUnlinkedMentionItem {
+    /// `"node" | "timeline"`.
+    pub target_kind: String,
+    pub target_id: String,
+    pub title: String,
+    pub matched_term: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbHealthNodeBrief {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbHealthHubBrief {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub degree: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbHealthDuplicateGroup {
+    pub normalized_title: String,
+    pub node_ids: Vec<String>,
+    pub titles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KbHealthReport {
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub total_projects: usize,
+    pub total_documents: usize,
+    pub total_people: usize,
+    pub total_audio_records: usize,
+    pub orphan_count: usize,
+    pub orphan_rate: f32,
+    pub orphan_nodes: Vec<KbHealthNodeBrief>,
+    pub top_hubs: Vec<KbHealthHubBrief>,
+    pub unlinked_mention_opportunities: usize,
+    pub duplicate_title_groups: Vec<KbHealthDuplicateGroup>,
+    pub pending_audio_attributions: usize,
+    pub watched_folder_count: usize,
+    pub health_score: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedFolderItem {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub auto_parse_new: bool,
+    pub large_file_threshold_mb: u64,
+    pub last_scan_ms: i64,
+    pub last_added: u32,
+    pub last_modified: u32,
+    pub last_removed: u32,
+    pub total_tracked_files: u32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedFolderScanSummary {
+    pub folder_id: String,
+    pub name: String,
+    pub path: String,
+    pub added: u32,
+    pub modified: u32,
+    pub removed: u32,
+    pub unchanged: u32,
+    pub total_tracked_files: u32,
+    pub kg_nodes_updated: u32,
+    pub kg_edges_updated: u32,
+    pub queued_for_parse: u32,
+    pub scanned_at_ms: i64,
+    #[serde(default)]
+    pub added_paths: Vec<String>,
+    #[serde(default)]
+    pub modified_paths: Vec<String>,
+    #[serde(default)]
+    pub removed_paths: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceBookmarkItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_entry_id: Option<String>,
+    pub offset_ms: u64,
+    pub label: String,
+    /// `"highlight" | "decision" | "action" | "question"`.
+    pub category: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at: i64,
+}

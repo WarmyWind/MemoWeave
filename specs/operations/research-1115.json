@@ -1,0 +1,59 @@
+{
+  "read_date": "2026-11-15",
+  "upstream": [
+    {
+      "repository": "screenpipe/screenpipe",
+      "commit": "a9742080bdd2970b73c7e2728e1901b8d0d6584f",
+      "files": [
+        {
+          "path": "docs/TESTING.md",
+          "url": "https://raw.githubusercontent.com/screenpipe/screenpipe/a9742080bdd2970b73c7e2728e1901b8d0d6584f/docs/TESTING.md",
+          "sha256": "0fb9a3a7cace6e76eea21c759dbcb55a3dc34bb830fcce020331a237975e0cce",
+          "bytes": 130512
+        },
+        {
+          "path": "crates/screenpipe-capture/src/paired_capture.rs",
+          "url": "https://raw.githubusercontent.com/screenpipe/screenpipe/a9742080bdd2970b73c7e2728e1901b8d0d6584f/crates/screenpipe-capture/src/paired_capture.rs",
+          "sha256": "f65bc36216aeb107cbc986c1b1660611c211a1301d0ea225702227bd2e9deb36",
+          "bytes": 103065
+        },
+        {
+          "path": "LICENSE.md",
+          "url": "https://raw.githubusercontent.com/screenpipe/screenpipe/a9742080bdd2970b73c7e2728e1901b8d0d6584f/LICENSE.md",
+          "sha256": "17e39cd5eb995ea4b41afc66d1e8b5ee7f4c7a67383dc24b2ddecca33230d5c7",
+          "bytes": 3973
+        }
+      ]
+    },
+    {
+      "repository": "0xCoach/TaoSheng",
+      "commit": "c03d8e75d396b16b1edf49a2656682bc20183a7c",
+      "files": [
+        {
+          "path": "app/src/main/java/app/resound/voiceprint/LocalVoiceprintRepository.kt",
+          "url": "https://raw.githubusercontent.com/0xCoach/TaoSheng/c03d8e75d396b16b1edf49a2656682bc20183a7c/app/src/main/java/app/resound/voiceprint/LocalVoiceprintRepository.kt",
+          "sha256": "0c7fd91c32788d412869c6e3246a7c830878f375f51acf6b4dd464940f155236",
+          "bytes": 33406
+        },
+        {
+          "path": "app/src/test/java/app/resound/voiceprint/VoiceprintRepositoryTest.kt",
+          "url": "https://raw.githubusercontent.com/0xCoach/TaoSheng/c03d8e75d396b16b1edf49a2656682bc20183a7c/app/src/test/java/app/resound/voiceprint/VoiceprintRepositoryTest.kt",
+          "sha256": "160daa1c84f6f831e4603c0e6fdde392a8e33b7a0f8495a0a6962996c0733e78",
+          "bytes": 31190
+        },
+        {
+          "path": "LICENSE.md",
+          "url": "https://raw.githubusercontent.com/0xCoach/TaoSheng/c03d8e75d396b16b1edf49a2656682bc20183a7c/LICENSE.md",
+          "sha256": "ffc333a42680b51fbd34084e1216bc36ebecf0d63527be7034bbd792a1e18eb2",
+          "bytes": 4207
+        }
+      ]
+    }
+  ],
+  "pi": {
+    "package_version": "1.5.2",
+    "lockfile": "workers/agent/package-lock.json",
+    "docs": "https://github.com/earendil-works/pi"
+  },
+  "limits": "Reference code only, no upstream performance or quality claim. Source copies in ignored .local; implementation and license decisions documented separately."
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "candidate": "Whisper small multilingual INT8 ONNX",
+  "capability": "asr",
+  "source_url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/tree/8f3c18b358db4d1f2fc1eae49d75cd20989e4309",
+  "revision": "8f3c18b358db4d1f2fc1eae49d75cd20989e4309",
+  "files": [
+    {
+      "path": "small-decoder.int8.onnx",
+      "sha256": "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee",
+      "bytes": 262226114
+    },
+    {
+      "path": "small-encoder.int8.onnx",
+      "sha256": "4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9",
+      "bytes": 112442483
+    },
+    {
+      "path": "small-tokens.txt",
+      "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+      "bytes": 816730
+    }
+  ],
+  "license": {
+    "identifier": "MIT",
+    "source": "https://raw.githubusercontent.com/openai/whisper/6e3be77e1a105e59086e3e21ff5f609fd6fa89a5/LICENSE",
+    "notice_sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"
+  },
+  "status": "SPC-001 comparison only; not selected for production",
+  "local_only": true
+}

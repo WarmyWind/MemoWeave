@@ -1,0 +1,8 @@
+MemoWeave private project resources — UNLICENSED
+
+These skill instructions are original resources authored for the MemoWeave
+project. They are used and modified as part of this project under the project
+owner's authority. No separate public redistribution license is granted.
+Referenced upstream projects are reviewed separately; their code, scripts and
+skill text are not incorporated into this package. Their licenses do not grant
+permissions to access the user's data or operate their computer.

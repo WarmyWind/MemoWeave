@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "assessment_card": "SPC-004",
+  "assessment_status": "in_progress",
+  "product_runtime": "sherpa-onnx-2.0.1-cpu",
+  "product_platform": "windows-appcontainer",
+  "sample_rate_hz": 16000,
+  "channels": 1,
+  "local_only": true,
+  "components": {
+    "vad": {
+      "model": "Silero VAD",
+      "deployment_manifest": "../models/deployed-candidates/vad.json",
+      "frame_samples": 512,
+      "start_probability": 0.5,
+      "continue_probability": 0.35,
+      "natural_stop_silence_ms": 640
+    },
+    "asr": {
+      "model": "SenseVoiceSmall int8",
+      "deployment_manifest": "../models/deployed-candidates/asr.json",
+      "cpu_threads": 4,
+      "inverse_text_normalization": false,
+      "model_languages": ["zh", "en", "ja", "ko", "yue"],
+      "timestamp_granularity": "input_audio_range",
+      "word_alignment": false,
+      "calibrated_confidence": false,
+      "hotwords": false
+    }
+  },
+  "evidence": {
+    "default_root_file_import": "../../evals/modules/OPS/default-speech-progress.md",
+    "independent_mandarin_probe": "../../evals/modules/SPC/quality-latency.md",
+    "windows_process_audio_one_hour": "../../evals/modules/SPC/evidence-progress/native-loopback/leading-silence-hour-score.json",
+    "annotated_work_fields": "../../evals/modules/SPC/evidence-progress/ami-work-fields/metrics.json",
+    "native_uncertain_work_negatives": "../../evals/modules/SPC/evidence-progress/ami-work-fields/configured-model-negatives.json",
+    "independent_probe_runtime": "sherpa-onnx-1.12.39-cpu"
+  },
+  "pending_assessment": [
+    "device_and_work_assignment_field_accuracy"
+  ]
+}

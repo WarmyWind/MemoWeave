@@ -1,0 +1,573 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "WorkEventProposal",
+  "type": "object",
+  "required": [
+    "contribution",
+    "episode_id",
+    "evidence",
+    "level",
+    "model_generated",
+    "origin",
+    "proposal_id",
+    "schema_version",
+    "stage",
+    "use_scope"
+  ],
+  "properties": {
+    "actor": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/EntityId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "claimed_receipt": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "contribution": {
+      "$ref": "#/definitions/Contribution"
+    },
+    "episode_id": {
+      "$ref": "#/definitions/EntityId"
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/FieldEvidence"
+      }
+    },
+    "level": {
+      "$ref": "#/definitions/EvidenceLevel"
+    },
+    "model_generated": {
+      "type": "boolean"
+    },
+    "origin": {
+      "$ref": "#/definitions/ObservationOrigin"
+    },
+    "project": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/EntityId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "proposal_id": {
+      "$ref": "#/definitions/RunId"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 1.0,
+      "minimum": 1.0
+    },
+    "stage": {
+      "$ref": "#/definitions/WorkStage"
+    },
+    "thread_id": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/EntityId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "use_scope": {
+      "$ref": "#/definitions/UseScope"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Contribution": {
+      "type": "string",
+      "enum": [
+        "self_authored",
+        "agent_assisted",
+        "collaborative",
+        "reviewed_others",
+        "team_outcome",
+        "unknown"
+      ]
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "DocumentUnit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "page_one_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pdf_page"
+              ]
+            },
+            "page_one_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "paragraph_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_paragraph"
+              ]
+            },
+            "paragraph_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column_zero_based",
+            "kind",
+            "row_zero_based",
+            "table_zero_based"
+          ],
+          "properties": {
+            "column_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_cell"
+              ]
+            },
+            "row_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "table_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "segment_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "transcript_segment"
+              ]
+            },
+            "segment_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "user_statement"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "line_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ocr_line"
+              ]
+            },
+            "line_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "EvidenceLevel": {
+      "type": "string",
+      "enum": [
+        "reported",
+        "observed",
+        "user_confirmed",
+        "tool_verified"
+      ]
+    },
+    "EvidenceLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "channel",
+            "end_sample",
+            "kind",
+            "sample_rate",
+            "start_sample"
+          ],
+          "properties": {
+            "channel": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "end_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            },
+            "sample_rate": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "start_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Offsets are Unicode scalar indices into this exact parsed unit, not UTF-8 bytes.",
+          "type": "object",
+          "required": [
+            "end_char",
+            "kind",
+            "start_char",
+            "unit"
+          ],
+          "properties": {
+            "end_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "start_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "unit": {
+              "$ref": "#/definitions/DocumentUnit"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "height",
+            "image_height",
+            "image_width",
+            "kind",
+            "left",
+            "top",
+            "width"
+          ],
+          "properties": {
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "screen"
+              ]
+            },
+            "left": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "top": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "required": [
+        "locator",
+        "source",
+        "source_revision"
+      ],
+      "properties": {
+        "locator": {
+          "$ref": "#/definitions/EvidenceLocator"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        },
+        "source_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "FieldEvidence": {
+      "type": "object",
+      "required": [
+        "field",
+        "reference"
+      ],
+      "properties": {
+        "exact_quote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "field": {
+          "type": "string"
+        },
+        "reference": {
+          "$ref": "#/definitions/EvidenceRef"
+        }
+      }
+    },
+    "ObservationOrigin": {
+      "type": "string",
+      "enum": [
+        "utterance",
+        "visible_state",
+        "user_confirmation",
+        "tool_receipt",
+        "model_inference",
+        "self_replay",
+        "imported_material"
+      ]
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "UseScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "long_term"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "run_only"
+              ]
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          }
+        }
+      ]
+    },
+    "WorkStage": {
+      "type": "string",
+      "enum": [
+        "mentioned",
+        "assigned",
+        "planned",
+        "viewed",
+        "editing",
+        "contents_changed",
+        "artifact_available",
+        "draft_created",
+        "saved_copy",
+        "submission_attempted",
+        "submission_failed",
+        "delivered",
+        "accepted",
+        "unknown_result",
+        "cancelled"
+      ]
+    }
+  }
+}

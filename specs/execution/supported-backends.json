@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "backends": [
+    {
+      "id": "installed-codex-app-server-v1",
+      "harness_version": "0.169.0",
+      "protocol_sha256": "2e34d83c42ed8b8672d44255501c9198ff4000f48a59d23457620c5d05b53fcd",
+      "status": "actual_root_preparation_slice_validated_full_composition_pending",
+      "actual_model_provider": "openai",
+      "actual_model": "gpt-6.1-sol",
+      "model_route": "external",
+      "planned_mvp_path": "structured_ReportAST_to_host_verified_new_files",
+      "native_tools_supported": false,
+      "arbitrary_file_edits_supported": false,
+      "external_delivery_supported": false,
+      "provider_hard_output_token_limit_verified": false,
+      "external_retention_erasure_verified": false,
+      "agent_selection": "native_persisted_choice_with_executable_protocol_and_configuration_binding",
+      "local_model_validation": {
+        "model": "Qwen3-4B-Q4_K_M",
+        "isolated_CODEX_HOME": true,
+        "model_endpoint": "loopback Responses",
+        "actual_installed_Codex_copy_in_Unicode_space_path": true,
+        "nonempty_visible_answer_verified": true,
+        "global_user_configuration_modified": false,
+        "evidence": "evals/modules/MDL/evidence/agent-selection/native.json"
+      }
+    },
+    {
+      "id": "builtin-pi-jsonl-v1",
+      "pi_version": "1.10.0",
+      "runtime_manifest": "specs/models/pi-runtime.json",
+      "status": "default_core_retrieval_and_scoped_new_documents_validated",
+      "work_model_route": "configured_llm_api_or_codex_login",
+      "codex_model_source": "signed_in_app_server_catalog_with_follow_and_fixed_modes",
+      "actual_model_provider": "openai-codex",
+      "actual_model": "gpt-6.1-sol",
+      "settings_contract": "specs/models/llm-settings.md",
+      "tools": [
+        "memory_search",
+        "write_markdown",
+        "write_docx"
+      ],
+      "computer_browser_tools_complete": false,
+      "skills_complete": false,
+      "saved_copy_verified_scopes": ["explicit_session_document", "authorized_long_term_document"],
+      "external_retention_erasure_verified": false
+    },
+    {
+      "id": "installed-pi-rpc-v1",
+      "min_harness_version": "0.50.0",
+      "status": "external_rpc_readonly_and_work_validated",
+      "model_route": "external",
+      "bundled": false,
+      "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh"],
+      "agent_selection": "native_persisted_choice_with_executable_protocol_and_configuration_binding"
+    },
+    {
+      "id": "installed-hermes-cli-v1",
+      "min_harness_version": "1.0.0",
+      "status": "external_stream_json_readonly_and_work_validated",
+      "model_route": "external",
+      "bundled": false,
+      "reasoning_levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+      "agent_selection": "native_persisted_choice_with_executable_protocol_and_configuration_binding"
+    }
+  ],
+  "unadapted": [
+    {
+      "name": "Claude Code",
+      "settings_entries": ["model_connection", "conversation_agent"],
+      "status": "not_implemented"
+    },
+    {
+      "name": "OpenCode",
+      "settings_entries": ["model_connection", "conversation_agent"],
+      "status": "not_implemented"
+    },
+    {
+      "name": "DSH",
+      "settings_entries": ["model_connection", "conversation_agent"],
+      "status": "DeepSeek_Harness_documented_candidate_no_verified_adapter"
+    }
+  ],
+  "additional_readonly_versions": [
+    {
+      "harness_version": "0.171.0",
+      "protocol_sha256": "00dc65fc40de06f1bc5a0c1a7eba5de7547fd0c6839d0154287720721b3a77b5",
+      "model": "gpt-6.2-sol",
+      "verification": "Windows 0.1.3 isolated installation, discovery, explicit selection and a real read-only answer",
+      "evidence": "evals/modules/OPS/evidence/codex-onboarding-013/native.json"
+    }
+  ],
+  "previously_validated": [
+    {
+      "harness_version": "0.167.0",
+      "protocol_sha256": "b1e5d17224b9d9732b5976012438ba78e2cf7e418b67f8f8a5f5cffe301b875d",
+      "evidence": "docs/交付记录/EXE-001、002 historical local checkpoints"
+    }
+  ]
+}

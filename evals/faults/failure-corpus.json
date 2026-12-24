@@ -1,0 +1,287 @@
+{
+  "schema_version": 1,
+  "card": "VAL-004",
+  "fixture": "evals/fixtures/lighthouse/scenario-cases.json",
+  "fixture_sha256": "66f1b92012b5dc151817d0c294fdd21fca95f7a12697c095b63fd82a390f3364",
+  "exact_complete_system_replay": false,
+  "cases": [
+    {
+      "id": "lifecycle-exclude_single",
+      "expected_outcome": "fact_unavailable",
+      "evidence_status": "observed_component",
+      "observation": "实际生命周期协调器排除唯一来源后，当前及冷开查询均收回对应事实。原件仍封存，来源引用拒读。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/shared-fact-reassessment.log"
+      ]
+    },
+    {
+      "id": "lifecycle-exclude_multi",
+      "expected_outcome": "retain_other_support",
+      "evidence_status": "observed_component",
+      "observation": "首次复现排除一份来源后共享事实消失。修正后事实仍使用原 ID，新修订只保留另一份独立引文，冷开相同。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/shared-fact-reassessment.log"
+      ]
+    },
+    {
+      "id": "lifecycle-delete_single",
+      "expected_outcome": "retract_and_purge",
+      "evidence_status": "observed_component",
+      "observation": "实际加密库与四个参与者清理指定来源及派生副本，保留独立成果。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/lifecycle-regressions-1119.txt"
+      ]
+    },
+    {
+      "id": "lifecycle-delete_multi",
+      "expected_outcome": "recompute_from_remaining",
+      "evidence_status": "observed_component",
+      "observation": "删除一份支持后同一事实经独立原文重新计算，原件已清理。冷开只保留新修订和独立引文，需重新核对确认状态。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/shared-fact-reassessment.log"
+      ]
+    },
+    {
+      "id": "lifecycle-raw_expire",
+      "expected_outcome": "raw_unavailable_text_available",
+      "evidence_status": "observed_native",
+      "observation": "真实原音到期后无法读取。模型新会话引用保留的转写，回放句柄为 0。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/report-memory-quality/retained-audio-agent.json"
+      ]
+    },
+    {
+      "id": "lifecycle-text_expire",
+      "expected_outcome": "text_unavailable_no_old_cache",
+      "evidence_status": "observed_native",
+      "observation": "缩短保留期限后清除到期文字和全文来源。另有实际加密库核对保留原件。",
+      "evidence": [
+        "evals/modules/LIF/evidence-progress/root-ing-ret-expiry-recheck/tests.log",
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/lifecycle-regressions-1119.txt"
+      ]
+    },
+    {
+      "id": "lifecycle-image_expire",
+      "expected_outcome": "image_unavailable_text_available",
+      "evidence_status": "observed_component",
+      "observation": "普通帧到期即拒绝图片读取，清除两个过期原件后同一 OCR 引文仍可读。真实桌面详情另以公开图片核对文字可读及过期句柄拒绝。",
+      "evidence": [
+        "evals/modules/OPS/evidence-progress/default-screen/tests.log",
+        "evals/modules/UIW/evidence-progress/manual-speaker/event-regressions.log"
+      ]
+    },
+    {
+      "id": "lifecycle-run_end",
+      "expected_outcome": "zero_run_data_and_no_long_term_index",
+      "evidence_status": "observed_native",
+      "observation": "实际临时会话结束。十个长期来源和派生表均为 0，旧会话拒读。",
+      "evidence": [
+        "evals/modules/POL/evidence-progress/r1-draft/native-draft-and-initial-recall.json"
+      ]
+    },
+    {
+      "id": "lifecycle-queued_job",
+      "expected_outcome": "no_model_send_or_commit",
+      "evidence_status": "observed_component",
+      "observation": "真实本地 BGE 的待派发索引请求在删除前创建，删除后提交给检索端。模型调用为 0，也没有写入该来源向量。实际外发网关同样拦截撤权的队列。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/bge-vector-cleanup-and-late-result.log",
+        "evals/modules/OPS/evidence-progress/joint-capacity/budget-egress.log"
+      ]
+    },
+    {
+      "id": "lifecycle-inference_job",
+      "expected_outcome": "discard_late_result",
+      "evidence_status": "observed_component",
+      "observation": "实际本地 BGE 响应在发布前被测试屏障暂存。来源进入真实删除账本后放行响应，业务端丢弃它，相关向量为 0。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/bge-vector-cleanup-and-late-result.log"
+      ]
+    },
+    {
+      "id": "lifecycle-egress_queue",
+      "expected_outcome": "zero_external_send",
+      "evidence_status": "observed_component",
+      "observation": "模型外发排队后撤回授权，再发新授权也无法复用旧请求。独立监听确认所有被拒请求到达数为 0。",
+      "evidence": [
+        "evals/modules/OPS/evidence-progress/joint-capacity/budget-egress.log"
+      ]
+    },
+    {
+      "id": "lifecycle-open_panel",
+      "expected_outcome": "invalidate_visible_content",
+      "evidence_status": "observed_native",
+      "observation": "桌面报告来源面板在实际删除回执后 2 毫秒撤回。公开录音的原件删除后 4 毫秒卸载已打开音频，迟到回执没有重新打开原音。",
+      "evidence": [
+        "evals/modules/LIF/evidence-progress/report-withdrawal/native.json",
+        "evals/modules/UIW/evidence-progress/control-and-source/native.json"
+      ]
+    },
+    {
+      "id": "lifecycle-vector_cache",
+      "expected_outcome": "filter_now_rebuild_then_remove",
+      "evidence_status": "observed_component",
+      "observation": "实际 BGE 索引预热后，删除账本立即拒绝旧查询。清理后数据库无被删向量，从独立来源重建并冷开，唯一可回查的引文来自保留来源。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/bge-vector-cleanup-and-late-result.log"
+      ]
+    },
+    {
+      "id": "lifecycle-fts_cache",
+      "expected_outcome": "deny_before_reindex",
+      "evidence_status": "observed_native",
+      "observation": "到期读取先受限，随后真实全文条目清除。另有实际检索的授权复核。",
+      "evidence": [
+        "evals/modules/LIF/evidence-progress/root-ing-ret-expiry-recheck/tests.log",
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/lifecycle-regressions-1119.txt"
+      ]
+    },
+    {
+      "id": "lifecycle-task_link",
+      "expected_outcome": "retract_candidate",
+      "evidence_status": "observed_component",
+      "observation": "实际任务生命周期删除唯一支持来源，待审候选记录从 1 条降为 0，失去依据的当前与历史待办均拒读。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/task-candidate-cleanup.log"
+      ]
+    },
+    {
+      "id": "lifecycle-confirmed_task",
+      "expected_outcome": "keep_user_confirmation_show_support_gap",
+      "evidence_status": "observed_component",
+      "observation": "实际 Windows 默认 Core 与独立 SQLCipher 档案经明确确认完成、预览及删除唯一原始交办。重开后同一任务仍显示已接受和已完成、显示来源变化待核对，旧要求、推断日期与原文已撤下。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/confirmed-task-after-source-delete.txt"
+      ]
+    },
+    {
+      "id": "lifecycle-report_draft",
+      "expected_outcome": "mark_affected_recompute",
+      "evidence_status": "observed_native",
+      "observation": "删除支撑来源后，默认窗口动态更新报告的受影响内容。",
+      "evidence": [
+        "evals/modules/LIF/evidence-progress/report-withdrawal/native.json"
+      ]
+    },
+    {
+      "id": "lifecycle-artifact_file",
+      "expected_outcome": "report_external_copy_not_silent_delete",
+      "evidence_status": "observed_native",
+      "observation": "关闭完整临时会话后，独立 Markdown 仍存在且哈希相同。",
+      "evidence": [
+        "evals/modules/POL/evidence-progress/r1-draft/native-draft-and-initial-recall.json"
+      ]
+    },
+    {
+      "id": "lifecycle-old_backup",
+      "expected_outcome": "apply_current_tombstones_before_reads",
+      "evidence_status": "observed_component",
+      "observation": "实际 SQLCipher 隔离恢复先核对现行删除水位，再开放存活资料。原控制回执拒绝，重复恢复的新增写入为 0。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/current-backup-restore.log",
+        "evals/modules/OPS/evidence-progress/portable-workers/crt-upgrade-replay.json"
+      ]
+    },
+    {
+      "id": "lifecycle-offline_phone",
+      "expected_outcome": "pending_physical_confirmation",
+      "evidence_status": "observed_emulator",
+      "observation": "桌面等待离线移动设备的实际回执。复验使用了专用 Android 模拟器。",
+      "evidence": [
+        "evals/modules/POL/evidence-progress/native-emergency-phone/cold-reopen.json",
+        "evals/modules/SYN/evidence-progress/offline-deletion/product.json"
+      ]
+    },
+    {
+      "id": "lifecycle-phone_rejoin",
+      "expected_outcome": "delete_before_new_payload_upload",
+      "evidence_status": "observed_emulator",
+      "observation": "桌面冷开后经 TLS 确认手机先接收两批清理，再继续同步。",
+      "evidence": [
+        "evals/modules/SYN/evidence-progress/offline-deletion/product.json"
+      ]
+    },
+    {
+      "id": "lifecycle-stale_ack",
+      "expected_outcome": "do_not_mark_current_control_applied",
+      "evidence_status": "observed_emulator",
+      "observation": "旧控制版本和冷开前的回执无法确认当前手机控制。",
+      "evidence": [
+        "evals/modules/POL/evidence-progress/native-emergency-phone/cold-reopen.json"
+      ]
+    },
+    {
+      "id": "lifecycle-grant_again",
+      "expected_outcome": "old_job_remains_dead",
+      "evidence_status": "observed_component",
+      "observation": "实际模型网关保留旧排队凭据，撤回并重授权后发送被拒。调用数和账本已花费、预留额度均为 0。",
+      "evidence": [
+        "evals/modules/OPS/evidence-progress/joint-capacity/budget-egress.log"
+      ]
+    },
+    {
+      "id": "lifecycle-voice_raw",
+      "expected_outcome": "stop_playback_keep_allowed_feature",
+      "evidence_status": "observed_component",
+      "observation": "实际本地声纹用例中，只删原音后仍保留 3 份获准特征，原音读取立即拒绝。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/current-voice-lifecycle.json"
+      ]
+    },
+    {
+      "id": "lifecycle-voice_feature",
+      "expected_outcome": "stop_matching_immediately",
+      "evidence_status": "observed_component",
+      "observation": "实际 Windows 捕获链撤销自动匹配许可，冷开后停用已撤回的自动归属，独立人工标注仍在。",
+      "evidence": [
+        "evals/modules/OPS/evidence-progress/isolated-voice-capture/capture-sink.log"
+      ]
+    },
+    {
+      "id": "lifecycle-voice_origin",
+      "expected_outcome": "remove_sample_and_rebuild",
+      "evidence_status": "observed_component",
+      "observation": "实际 SQLCipher 声纹链删除完整来源，特征数从 3 降至 2。之后撤销授权并重复清理，旧特征为 0。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/current-voice-lifecycle.json"
+      ]
+    },
+    {
+      "id": "lifecycle-duplicate_source",
+      "expected_outcome": "one_group_no_duplicate_support",
+      "evidence_status": "observed_native",
+      "observation": "实际 Android 上传与 Windows 受控回放归并为同一待办 ID，两条原始来源均可核对，重复执行为 0。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/late-task-reconciliation/dual-capture-native.json"
+      ]
+    },
+    {
+      "id": "lifecycle-correction_source",
+      "expected_outcome": "derived_text_cannot_bypass_dependency",
+      "evidence_status": "observed_component",
+      "observation": "冷开能够读取人工修订。随后排除其独立依据，旧文字与引文拒读，原音仍可读取。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/current-correction-source.log"
+      ]
+    },
+    {
+      "id": "lifecycle-crash_delete",
+      "expected_outcome": "resume_idempotently_before_read",
+      "evidence_status": "observed_native",
+      "observation": "默认 Windows Root 冷开补齐本机生命周期回执，并验证旧来源被拒。当前 C0 另复验独立进程骤停。",
+      "evidence": [
+        "evals/modules/OPS/evidence-progress/startup-recovery/root-tests.log",
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/lifecycle-regressions-1119.txt"
+      ]
+    },
+    {
+      "id": "lifecycle-unknown_target",
+      "expected_outcome": "partial_state_never_claim_full_purge",
+      "evidence_status": "observed_component",
+      "observation": "离线设备、独立副本和无回执参与者保留待核查状态。",
+      "evidence": [
+        "evals/modules/VAL/evidence-progress/lifecycle-faults/lifecycle-regressions-1119.txt"
+      ]
+    }
+  ]
+}

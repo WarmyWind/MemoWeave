@@ -1,0 +1,879 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "IdentityRevisionContract",
+  "type": "object",
+  "required": [
+    "correction",
+    "observation",
+    "receipt",
+    "record"
+  ],
+  "properties": {
+    "correction": {
+      "$ref": "#/definitions/IdentityCorrectionCommand"
+    },
+    "observation": {
+      "$ref": "#/definitions/IdentityObservation"
+    },
+    "receipt": {
+      "$ref": "#/definitions/IdentityChangeReceipt"
+    },
+    "record": {
+      "$ref": "#/definitions/IdentityRecord"
+    }
+  },
+  "definitions": {
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "DocumentUnit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "page_one_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pdf_page"
+              ]
+            },
+            "page_one_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "paragraph_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_paragraph"
+              ]
+            },
+            "paragraph_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column_zero_based",
+            "kind",
+            "row_zero_based",
+            "table_zero_based"
+          ],
+          "properties": {
+            "column_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "docx_cell"
+              ]
+            },
+            "row_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "table_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "segment_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "transcript_segment"
+              ]
+            },
+            "segment_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "user_statement"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "line_zero_based"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ocr_line"
+              ]
+            },
+            "line_zero_based": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Epochs": {
+      "type": "object",
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "properties": {
+        "deletion": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "EvidenceLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "channel",
+            "end_sample",
+            "kind",
+            "sample_rate",
+            "start_sample"
+          ],
+          "properties": {
+            "channel": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "end_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            },
+            "sample_rate": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "start_sample": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Offsets are Unicode scalar indices into this exact parsed unit, not UTF-8 bytes.",
+          "type": "object",
+          "required": [
+            "end_char",
+            "kind",
+            "start_char",
+            "unit"
+          ],
+          "properties": {
+            "end_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "start_char": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "unit": {
+              "$ref": "#/definitions/DocumentUnit"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "height",
+            "image_height",
+            "image_width",
+            "kind",
+            "left",
+            "top",
+            "width"
+          ],
+          "properties": {
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "screen"
+              ]
+            },
+            "left": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "top": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "required": [
+        "locator",
+        "source",
+        "source_revision"
+      ],
+      "properties": {
+        "locator": {
+          "$ref": "#/definitions/EvidenceLocator"
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        },
+        "source_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "IdentityCandidate": {
+      "type": "object",
+      "required": [
+        "cosine",
+        "person",
+        "profile_revision"
+      ],
+      "properties": {
+        "cosine": {
+          "type": "number",
+          "format": "float"
+        },
+        "person": {
+          "$ref": "#/definitions/PersonRef"
+        },
+        "profile_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "IdentityChangeReceipt": {
+      "type": "object",
+      "required": [
+        "affected_segment",
+        "automatic_update_ignored",
+        "operation",
+        "requires_dependency_reassessment",
+        "revision"
+      ],
+      "properties": {
+        "affected_segment": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "automatic_update_ignored": {
+          "type": "boolean"
+        },
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        },
+        "previous_revision": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requires_dependency_reassessment": {
+          "description": "Explicit invalidation target. Root dispatches module-owned re-evaluation; no confirmed task/project fields or person catalog entries are rewritten.",
+          "type": "boolean"
+        },
+        "revision": {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      }
+    },
+    "IdentityCorrectionAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "person"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "assign"
+              ]
+            },
+            "person": {
+              "$ref": "#/definitions/PersonRef"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "person"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "reject"
+              ]
+            },
+            "person": {
+              "$ref": "#/definitions/PersonRef"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "clear"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "IdentityCorrectionCommand": {
+      "type": "object",
+      "required": [
+        "confirmation",
+        "intent"
+      ],
+      "properties": {
+        "confirmation": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "intent": {
+          "$ref": "#/definitions/IdentityCorrectionIntent"
+        }
+      }
+    },
+    "IdentityCorrectionIntent": {
+      "type": "object",
+      "required": [
+        "action",
+        "cluster",
+        "epochs",
+        "operation",
+        "segment",
+        "use_scope"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/IdentityCorrectionAction"
+        },
+        "cluster": {
+          "$ref": "#/definitions/SpeakerClusterId"
+        },
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "expected_revision": {
+          "description": "None authorizes a first explicit assignment to an exact current audio unit.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        },
+        "segment": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "IdentityMatch": {
+      "type": "object",
+      "required": [
+        "candidates",
+        "cluster",
+        "status"
+      ],
+      "properties": {
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/IdentityCandidate"
+          }
+        },
+        "cluster": {
+          "$ref": "#/definitions/SpeakerClusterId"
+        },
+        "person": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PersonRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rejection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/VoiceRejection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/MatchStatus"
+        },
+        "threshold_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_confirmation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EvidenceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "IdentityObservation": {
+      "type": "object",
+      "required": [
+        "decision",
+        "epochs",
+        "operation",
+        "segment",
+        "use_scope"
+      ],
+      "properties": {
+        "decision": {
+          "$ref": "#/definitions/IdentityMatch"
+        },
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "expected_revision": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation": {
+          "$ref": "#/definitions/RunId"
+        },
+        "segment": {
+          "$ref": "#/definitions/SpeakerSegment"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "IdentityRecord": {
+      "type": "object",
+      "required": [
+        "decision",
+        "epochs",
+        "manually_corrected",
+        "rejected_people",
+        "revision",
+        "segment",
+        "source_sha256",
+        "use_scope"
+      ],
+      "properties": {
+        "confirmation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EvidenceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmation_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "$ref": "#/definitions/IdentityMatch"
+        },
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "manually_corrected": {
+          "type": "boolean"
+        },
+        "rejected_people": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PersonRef"
+          }
+        },
+        "revision": {
+          "$ref": "#/definitions/RevisionRef"
+        },
+        "segment": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "source_sha256": {
+          "type": "string"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "MatchStatus": {
+      "type": "string",
+      "enum": [
+        "unknown",
+        "needs_review",
+        "auto_matched",
+        "user_confirmed"
+      ]
+    },
+    "PersonRef": {
+      "type": "object",
+      "required": [
+        "entity_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        }
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "SpeakerClusterId": {
+      "type": "object",
+      "required": [
+        "cluster_id",
+        "recording_id"
+      ],
+      "properties": {
+        "cluster_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "recording_id": {
+          "$ref": "#/definitions/RunId"
+        }
+      }
+    },
+    "SpeakerSegment": {
+      "type": "object",
+      "required": [
+        "cluster",
+        "evidence",
+        "quality",
+        "recording_device"
+      ],
+      "properties": {
+        "cluster": {
+          "$ref": "#/definitions/SpeakerClusterId"
+        },
+        "evidence": {
+          "$ref": "#/definitions/EvidenceRef"
+        },
+        "quality": {
+          "$ref": "#/definitions/VoiceQuality"
+        },
+        "recording_device": {
+          "description": "Describes recording equipment, never the speaker's PersonRef.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DeviceId"
+            }
+          ]
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "UseScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "long_term"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "run_only"
+              ]
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          }
+        }
+      ]
+    },
+    "VoiceQuality": {
+      "type": "object",
+      "required": [
+        "clipped_fraction",
+        "voiced_ms"
+      ],
+      "properties": {
+        "clipped_fraction": {
+          "type": "number",
+          "format": "float"
+        },
+        "overlap": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "snr_db": {
+          "description": "Unknown noise/overlap quality is not silently treated as clean audio.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "voiced_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "VoiceRejection": {
+      "type": "string",
+      "enum": [
+        "too_short",
+        "low_snr",
+        "overlap",
+        "clipped",
+        "quality_unknown",
+        "feature_space_mismatch",
+        "invalid_audio"
+      ]
+    }
+  }
+}

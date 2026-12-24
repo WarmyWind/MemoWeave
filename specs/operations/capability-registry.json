@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "provider": "default_desktop_root",
+  "read_action": "get_capability_snapshot",
+  "snapshot_can_authorize_work": false,
+  "states": ["ready", "inactive", "checking", "needs_setup", "needs_permission", "paused", "unavailable"],
+  "capabilities": [
+    {"id": "local_profile", "owner": "OPS", "binding": "Actual local protected profile and SQLCipher opened"},
+    {"id": "startup_cleanup", "owner": "OPS", "binding": "Durable local recovery work resolved before transfer listener admission"},
+    {"id": "managed_lifecycle", "owner": "LIF", "binding": "Nine native participants and matching deletion epochs"},
+    {"id": "work_memory_read", "owner": "POL", "binding": "Current query-display permission and deletion epoch"},
+    {"id": "work_memory_write", "owner": "POL", "binding": "Current durable write and display permission without local recovery or emergency pause"},
+    {"id": "report_export", "owner": "RPT", "binding": "Authorized report access. Export still needs native directory selection and a current body"},
+    {"id": "document_parser", "owner": "ING", "binding": "Installed parser verified by the import coordinator"},
+    {"id": "local_ocr", "owner": "SCR", "binding": "Actual model component verification. Not capture state"},
+    {"id": "local_speech_model", "owner": "SPC", "binding": "Actual VAD and speech inference component verification. Not capture state"},
+    {"id": "active_windows_audio", "owner": "WAC", "binding": "Current audio input state, including waiting for acknowledgement"},
+    {"id": "active_window_observation", "owner": "SCR", "binding": "Current window input state, independent of text-model setup"},
+    {"id": "phone_listener", "owner": "SYN", "binding": "Current verified TLS listener presence. Not handset enrollment, capture or network reachability"},
+    {"id": "semantic_search", "owner": "RET", "binding": "Current embedding setup, authorization and available index"},
+    {"id": "selected_agent", "owner": "MDL", "binding": "Current selected backend, model setup and auth. Connection probing is separate"},
+    {"id": "local_assignment_analysis", "owner": "UND", "binding": "Assignment analysis readiness for the configured Pi model or an explicit native local component, including model and source permissions"}
+  ]
+}

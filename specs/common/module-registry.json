@@ -1,0 +1,420 @@
+{
+  "schema_version": 1,
+  "modules": {
+    "FND": {
+      "name": "工程基础与公共契约",
+      "paths": [
+        "crates/core-domain/",
+        "specs/common/",
+        "tools/contracts/",
+        "evals/contracts/",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "tools/build/",
+        ".github/workflows/",
+        ".gitignore",
+        ".vscode/"
+      ],
+      "consumes": [],
+      "api": "C-FND-v1"
+    },
+    "POL": {
+      "name": "授权、来源状态与控制",
+      "paths": [
+        "crates/policy/",
+        "specs/policy/"
+      ],
+      "consumes": [
+        "FND",
+        "STO"
+      ],
+      "api": "C-POL-v1"
+    },
+    "STO": {
+      "name": "加密存储、事务与可靠作业",
+      "paths": [
+        "crates/storage/",
+        "crates/job-runtime/",
+        "specs/storage/"
+      ],
+      "consumes": [
+        "FND"
+      ],
+      "api": "C-STO-v1"
+    },
+    "MDL": {
+      "name": "模型运行时与数据出口",
+      "paths": [
+        "crates/model-gateway/",
+        "workers/inference/host/",
+        "specs/models/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO"
+      ],
+      "api": "C-MDL-v1"
+    },
+    "WAC": {
+      "name": "Windows音频采集",
+      "paths": [
+        "crates/capture-audio-windows/",
+        "specs/windows-audio/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "ING"
+      ],
+      "api": "C-WAC-v1"
+    },
+    "AND": {
+      "name": "Android感知与缓存客户端",
+      "paths": [
+        "apps/android/",
+        "specs/android/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "SYN"
+      ],
+      "api": "C-AND-v1"
+    },
+    "SYN": {
+      "name": "配对、校时与端间同步",
+      "paths": [
+        "crates/sync/",
+        "specs/sync/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO",
+        "ING"
+      ],
+      "api": "C-SYN-v1"
+    },
+    "SPC": {
+      "name": "语音活动、转写与校订",
+      "paths": [
+        "crates/speech/",
+        "workers/inference/speech/",
+        "specs/speech/"
+      ],
+      "consumes": [
+        "FND",
+        "MDL",
+        "ING"
+      ],
+      "api": "C-SPC-v1"
+    },
+    "IDN": {
+      "name": "熟人登记、匹配与身份修订",
+      "paths": [
+        "crates/identity/",
+        "workers/inference/speaker/",
+        "specs/identity/"
+      ],
+      "consumes": [
+        "FND",
+        "MDL",
+        "ING",
+        "MEM",
+        "POL",
+        "STO"
+      ],
+      "api": "C-IDN-v1"
+    },
+    "SCR": {
+      "name": "窗口观察、OCR与关键帧",
+      "paths": [
+        "crates/capture-screen-windows/",
+        "workers/inference/ocr/",
+        "specs/screen/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "MDL",
+        "ING"
+      ],
+      "api": "C-SCR-v1"
+    },
+    "ING": {
+      "name": "来源、证据、导入与重复关联",
+      "paths": [
+        "crates/ingestion/",
+        "workers/import/",
+        "specs/ingestion/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO",
+        "MDL"
+      ],
+      "api": "C-ING-v1"
+    },
+    "UND": {
+      "name": "片段、对象与工作理解",
+      "paths": [
+        "crates/understanding/",
+        "specs/understanding/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "ING",
+        "MEM",
+        "IDN",
+        "MDL",
+        "STO"
+      ],
+      "api": "C-UND-v1"
+    },
+    "MEM": {
+      "name": "时态记忆、术语与反馈",
+      "paths": [
+        "crates/memory/",
+        "specs/memory/"
+      ],
+      "consumes": [
+        "FND",
+        "STO",
+        "POL",
+        "ING"
+      ],
+      "api": "C-MEM-v1"
+    },
+    "TSK": {
+      "name": "基础待办、变更与提醒",
+      "paths": [
+        "crates/tasks/",
+        "specs/tasks/"
+      ],
+      "consumes": [
+        "FND",
+        "STO",
+        "MEM",
+        "UND",
+        "ING",
+        "POL"
+      ],
+      "api": "C-TSK-v1"
+    },
+    "RET": {
+      "name": "检索、证据选择与上下文",
+      "paths": [
+        "crates/retrieval/",
+        "workers/inference/embedding/",
+        "specs/retrieval/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO",
+        "ING",
+        "MEM",
+        "UND",
+        "TSK",
+        "MDL"
+      ],
+      "api": "C-RET-v1"
+    },
+    "PRC": {
+      "name": "流程实例、候选方法与复用",
+      "paths": [
+        "crates/procedures/",
+        "specs/procedures/"
+      ],
+      "consumes": [
+        "FND",
+        "STO",
+        "MEM",
+        "UND",
+        "RET",
+        "ING",
+        "POL",
+        "MDL"
+      ],
+      "api": "C-PRC-v1"
+    },
+    "RPT": {
+      "name": "工作汇报、事实底稿与文稿渲染",
+      "paths": [
+        "crates/reporting/",
+        "specs/reporting/"
+      ],
+      "consumes": [
+        "FND",
+        "RET",
+        "UND",
+        "TSK",
+        "MEM",
+        "MDL",
+        "ING",
+        "POL",
+        "STO"
+      ],
+      "api": "C-RPT-v1"
+    },
+    "EXE": {
+      "name": "执行后端、文件交付与独立核验",
+      "paths": [
+        "crates/execution/",
+        "workers/execution/",
+        "specs/execution/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO",
+        "RET",
+        "RPT",
+        "SCR"
+      ],
+      "api": "C-EXE-v1"
+    },
+    "LIF": {
+      "name": "保留、删除、导出与恢复",
+      "paths": [
+        "crates/lifecycle/",
+        "specs/lifecycle/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO",
+        "SYN"
+      ],
+      "api": "C-LIF-v1"
+    },
+    "UIW": {
+      "name": "Windows时间线、对话与控制界面",
+      "paths": [
+        "apps/windows/src/",
+        "apps/windows/public/",
+        "apps/windows/package.json",
+        "apps/windows/package-lock.json",
+        "apps/windows/index.html",
+        "apps/windows/tsconfig.json",
+        "crates/desktop-api/",
+        "specs/desktop-ui/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "ING",
+        "UND",
+        "MEM",
+        "TSK",
+        "RET",
+        "PRC",
+        "RPT",
+        "EXE",
+        "LIF",
+        "SYN",
+        "GRA",
+        "NTF",
+        "AGT",
+        "MDL"
+      ],
+      "api": "C-UIW-v1"
+    },
+    "OPS": {
+      "name": "装配、可观测性、性能与发行",
+      "paths": [
+        "crates/app-runtime/",
+        "crates/observability/",
+        "packaging/",
+        "tools/release/",
+        "specs/operations/",
+        "apps/windows/src-tauri/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "STO",
+        "MDL",
+        "WAC",
+        "AND",
+        "SYN",
+        "SPC",
+        "IDN",
+        "SCR",
+        "ING",
+        "UND",
+        "MEM",
+        "TSK",
+        "RET",
+        "PRC",
+        "RPT",
+        "EXE",
+        "LIF",
+        "UIW",
+        "GRA",
+        "NTF",
+        "AGT"
+      ],
+      "api": "C-OPS-v1"
+    },
+    "VAL": {
+      "name": "集成验证、评测与真实试用",
+      "paths": [
+        "evals/fixtures/",
+        "evals/integration/",
+        "evals/quality/",
+        "evals/faults/",
+        "evals/field-trial/"
+      ],
+      "consumes": [],
+      "api": "C-VAL-v1"
+    },
+    "GRA": {
+      "name": "个人记忆图谱",
+      "paths": [
+        "crates/memory-graph/",
+        "specs/graph/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "ING",
+        "UND",
+        "MEM"
+      ],
+      "api": "C-GRA-v1"
+    },
+    "NTF": {
+      "name": "通知与后台进度",
+      "paths": [
+        "crates/notifications/",
+        "specs/notifications/"
+      ],
+      "consumes": [
+        "FND"
+      ],
+      "api": "C-NTF-v1"
+    },
+    "AGT": {
+      "name": "内置Pi与工具技能宿主",
+      "paths": [
+        "crates/agent-host/",
+        "workers/agent/",
+        "specs/agent/",
+        "resources/agent-skills/"
+      ],
+      "consumes": [
+        "FND",
+        "POL",
+        "MDL",
+        "RET",
+        "EXE"
+      ],
+      "api": "C-AGT-v1"
+    }
+  }
+}

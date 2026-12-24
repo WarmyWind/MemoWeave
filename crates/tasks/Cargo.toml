@@ -1,0 +1,34 @@
+[package]
+name = "memoweave-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-policy = { path = "../policy" }
+memoweave-ingestion = { path = "../ingestion" }
+memoweave-memory = { path = "../memory" }
+memoweave-understanding = { path = "../understanding" }
+memoweave-storage = { path = "../storage" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+
+[dev-dependencies]
+memoweave-lifecycle={path="../lifecycle"}
+memoweave-identity={path="../identity"}
+memoweave-model-gateway={path="../model-gateway"}
+tempfile.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+memoweave-execution = { path="../execution" }
+memoweave-reporting = { path="../reporting" }
+memoweave-retrieval = { path="../retrieval" }

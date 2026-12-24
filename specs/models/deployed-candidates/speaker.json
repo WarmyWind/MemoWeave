@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "name": "speaker",
+  "capability": "speaker",
+  "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+  "revision": "published-artifact-sha256:f682b514c05d947ee3fa91cd6ec6c5c7543479a128373fa29b1faedccd21fd11",
+  "files": [
+    {
+      "path": "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+      "sha256": "f682b514c05d947ee3fa91cd6ec6c5c7543479a128373fa29b1faedccd21fd11",
+      "bytes": 28281138
+    }
+  ],
+  "license": {
+    "identifier": "Apache-2.0",
+    "source_url": "https://modelscope.cn/api/v1/models/iic/speech_campplus_sv_zh-cn_16k-common",
+    "attribution": "Alibaba 3D-Speaker / CAM++; k2-fsa conversion",
+    "notice_files": [
+      {
+        "path": "PUBLISHER_LICENSE.txt",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "bytes": 11357
+      },
+      {
+        "path": "publisher-model-metadata.json",
+        "sha256": "152733978165bc7dd5c22d52d6dbee80168bb4f201302754b3b369e87aab881a",
+        "bytes": 11628
+      }
+    ]
+  },
+  "runtime": "sherpa-onnx-2.0.1-cpu",
+  "conversion_revision": "publisher-graph-artifact-sha256:f682b514c05d947ee3fa91cd6ec6c5c7543479a128373fa29b1faedccd21fd11",
+  "preprocessing_revision": "local-worker-v1-sha256:539f5c3fb0b8984eb51f3dc7f5f152dc0d97616eb071ddf722d32f38ec838ed6",
+  "tokenizer_revision": null,
+  "sample_rate": 16000,
+  "output_dimension": 192,
+  "max_input_tokens": null,
+  "local_only": true
+}

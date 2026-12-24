@@ -1,0 +1,418 @@
+package memoweave.sync
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+const val LAN_DISCOVERY_UDP_PORT = 43918
+const val LAN_DISCOVERY_PROBE_KIND = "memoweave_discover_v1"
+const val LAN_DISCOVERY_ANNOUNCE_KIND = "memoweave_announce_v1"
+const val LAN_DISCOVERY_MAX_PROBE_BYTES = 512
+const val LAN_DISCOVERY_MAX_ANNOUNCE_BYTES = 4096
+const val LAN_NSD_SERVICE_TYPE = "_memoweave._tcp."
+
+@Serializable
+data class LanDiscoverProbe(
+    val kind: String = LAN_DISCOVERY_PROBE_KIND,
+    val nonce: String,
+)
+
+@Serializable
+data class LanAnnouncePayload(
+    val kind: String,
+    val nonce: String,
+    val host_device_id: String,
+    val host_name: String = "",
+    val sync_port: Int,
+    val protocol_version: Int = 1,
+    val features: List<String> = emptyList(),
+    val certificate_der: String? = null,
+    val certificate_sha256: String? = null,
+    val pairing_active: Boolean = false,
+)
+
+data class DiscoveredDesktop(
+    val hostAddress: String,
+    val syncPort: Int,
+    val hostDeviceId: String,
+    val hostName: String,
+    val protocolVersion: Int = 1,
+    val features: List<String> = emptyList(),
+    val viaNsd: Boolean = false,
+    val certificateDer: String? = null,
+    val certificateSha256: String? = null,
+    val pairingActive: Boolean = false,
+) {
+    val endpoint: String
+        get() = formatLanEndpoint(hostAddress, syncPort)
+
+    val hasValidCertPin: Boolean
+        get() = !certificateDer.isNullOrBlank() && !certificateSha256.isNullOrBlank()
+}
+
+data class EndpointRelocationResult(
+    val matched: Boolean,
+    val changed: Boolean,
+    val host: PairedHost,
+)
+
+fun formatLanEndpoint(hostAddress: String, syncPort: Int): String {
+    val clean = hostAddress.trim().removePrefix("[").removeSuffix("]")
+    return if (clean.contains(':')) "[$clean]:$syncPort" else "$clean:$syncPort"
+}
+
+object LanDesktopDiscovery {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val random = SecureRandom()
+    private val nonceRegex = Regex("^[0-9a-fA-F]{8,64}$")
+
+    fun generateNonce(): String {
+        val bytes = ByteArray(8)
+        random.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun encodeDiscoverProbe(nonce: String = generateNonce()): ByteArray {
+        val clean = nonce.trim()
+        require(nonceRegex.matches(clean)) { "Invalid discovery nonce" }
+        val payload = json.encodeToString(LanDiscoverProbe(kind = LAN_DISCOVERY_PROBE_KIND, nonce = clean))
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= LAN_DISCOVERY_MAX_PROBE_BYTES) { "Discovery probe exceeds $LAN_DISCOVERY_MAX_PROBE_BYTES bytes" }
+        return bytes
+    }
+
+    fun decodeAnnouncePacket(
+        rawBytes: ByteArray,
+        length: Int = rawBytes.size,
+        expectedNonce: String? = null,
+    ): LanAnnouncePayload? {
+        if (length <= 0 || length > LAN_DISCOVERY_MAX_ANNOUNCE_BYTES || length > rawBytes.size) return null
+        val text = runCatching { String(rawBytes, 0, length, Charsets.UTF_8).trim() }.getOrNull() ?: return null
+        if (text.isEmpty() || !text.startsWith("{")) return null
+        val decoded = runCatching { json.decodeFromString<LanAnnouncePayload>(text) }.getOrNull() ?: return null
+        if (decoded.kind != LAN_DISCOVERY_ANNOUNCE_KIND) return null
+        if (decoded.protocol_version != 1) return null
+        if (decoded.sync_port !in 1..65535) return null
+        if (decoded.host_device_id.isBlank()) return null
+        if (expectedNonce != null && decoded.nonce != expectedNonce) return null
+        return decoded
+    }
+
+    fun isMatchingPairedHost(announce: LanAnnouncePayload, expectedDeviceId: String?): Boolean {
+        val expected = expectedDeviceId?.trim().orEmpty()
+        if (expected.isEmpty()) return false
+        return announce.host_device_id.trim() == expected
+    }
+
+    fun isLanReachableAddress(address: InetAddress?): Boolean {
+        if (address == null) return false
+        val raw = address.address
+        val localIpv6 = raw.size == 16 && (raw[0].toInt() and 0xfe) == 0xfc
+        return address.isSiteLocalAddress || address.isLinkLocalAddress || address.isLoopbackAddress || localIpv6
+    }
+
+    fun applyEndpointRelocation(
+        current: PairedHost,
+        discovered: DiscoveredDesktop,
+    ): EndpointRelocationResult {
+        val expected = current.primaryDeviceId?.trim().orEmpty()
+        if (expected.isEmpty() || expected != discovered.hostDeviceId.trim() || discovered.syncPort !in 1..65535) {
+            return EndpointRelocationResult(matched = false, changed = false, host = current)
+        }
+        val cleanAddr = discovered.hostAddress.trim()
+        if (cleanAddr.isEmpty()) {
+            return EndpointRelocationResult(matched = false, changed = false, host = current)
+        }
+        val nextEndpoint = formatLanEndpoint(cleanAddr, discovered.syncPort)
+        val changed = nextEndpoint != current.endpoint
+        return EndpointRelocationResult(
+            matched = true,
+            changed = changed,
+            host = if (changed) current.copy(endpoint = nextEndpoint) else current,
+        )
+    }
+
+    fun collectBroadcastTargets(): List<InetAddress> {
+        val out = linkedMapOf<String, InetAddress>()
+        runCatching {
+            val global = InetAddress.getByName("255.255.255.255")
+            out[global.hostAddress ?: "255.255.255.255"] = global
+        }
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.interfaceAddresses) {
+                    val bcast = addr.broadcast ?: continue
+                    if (bcast is Inet4Address) {
+                        out.putIfAbsent(bcast.hostAddress ?: continue, bcast)
+                    }
+                }
+            }
+        }
+        return out.values.toList()
+    }
+
+    fun discoverDesktopsUdp(
+        expectedDeviceId: String? = null,
+        timeoutMs: Long = 1800L,
+        udpPort: Int = LAN_DISCOVERY_UDP_PORT,
+        targets: List<InetAddress>? = null,
+        stopOnPairingActive: Boolean = false,
+    ): List<DiscoveredDesktop> {
+        val boundedTimeout = timeoutMs.coerceIn(200L, 10_000L)
+        val nonce = generateNonce()
+        val probeBytes = encodeDiscoverProbe(nonce)
+        val sendTargets = targets?.takeIf { it.isNotEmpty() } ?: collectBroadcastTargets()
+        if (sendTargets.isEmpty()) return emptyList()
+        val found = linkedMapOf<String, DiscoveredDesktop>()
+        val socket = runCatching {
+            DatagramSocket().apply {
+                broadcast = true
+                reuseAddress = true
+            }
+        }.getOrNull() ?: return emptyList()
+        try {
+            fun broadcastOnce() {
+                for (target in sendTargets) {
+                    runCatching {
+                        socket.send(DatagramPacket(probeBytes, probeBytes.size, target, udpPort))
+                    }
+                }
+            }
+            val started = System.currentTimeMillis()
+            val deadline = started + boundedTimeout
+            val retryAt = started + (boundedTimeout / 3L).coerceAtLeast(250L)
+            var retried = false
+            broadcastOnce()
+            val buf = ByteArray(LAN_DISCOVERY_MAX_ANNOUNCE_BYTES)
+            while (true) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                if (!retried && System.currentTimeMillis() >= retryAt && found.isEmpty()) {
+                    retried = true
+                    broadcastOnce()
+                }
+                socket.soTimeout = remaining.coerceAtMost(300L).toInt().coerceAtLeast(50)
+                val packet = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: Exception) {
+                    break
+                }
+                val sender = packet.address ?: continue
+                if (!isLanReachableAddress(sender)) continue
+                val announce = decodeAnnouncePacket(packet.data, packet.length, expectedNonce = nonce) ?: continue
+                val hostIp = sender.hostAddress?.substringBefore('%') ?: continue
+                val desktop = DiscoveredDesktop(
+                    hostAddress = hostIp,
+                    syncPort = announce.sync_port,
+                    hostDeviceId = announce.host_device_id.trim(),
+                    hostName = announce.host_name.trim().ifEmpty { hostIp },
+                    protocolVersion = announce.protocol_version,
+                    features = announce.features,
+                    viaNsd = false,
+                    certificateDer = announce.certificate_der?.trim()?.takeIf { it.isNotEmpty() },
+                    certificateSha256 = announce.certificate_sha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+                    pairingActive = announce.pairing_active,
+                )
+                found[desktop.hostDeviceId] = desktop
+                if (!expectedDeviceId.isNullOrBlank() && isMatchingPairedHost(announce, expectedDeviceId)) {
+                    break
+                }
+                if (stopOnPairingActive && desktop.pairingActive && desktop.hasValidCertPin) {
+                    break
+                }
+            }
+        } finally {
+            runCatching { socket.close() }
+        }
+        return found.values.toList()
+    }
+
+    @Suppress("DEPRECATION")
+    fun discoverDesktopsNsd(
+        context: Context,
+        expectedDeviceId: String? = null,
+        timeoutMs: Long = 1200L,
+    ): List<DiscoveredDesktop> {
+        val manager = runCatching {
+            context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        }.getOrNull() ?: return emptyList()
+        val bounded = timeoutMs.coerceIn(250L, 5_000L)
+        val collected = CopyOnWriteArrayList<DiscoveredDesktop>()
+        val matchedLatch = CountDownLatch(1)
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onDiscoveryStarted(serviceType: String?) {}
+            override fun onDiscoveryStopped(serviceType: String?) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
+                val info = serviceInfo ?: return
+                runCatching {
+                    manager.resolveService(info, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(si: NsdServiceInfo?, errorCode: Int) {}
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            val host = resolved.host ?: return
+                            if (!isLanReachableAddress(host)) return
+                            val port = resolved.port
+                            if (port !in 1..65535) return
+                            val attrs = resolved.attributes
+                            val devId = (attrs["host_device_id"] ?: attrs["device_id"])
+                                ?.toString(Charsets.UTF_8)?.trim().orEmpty()
+                            if (devId.isEmpty()) return
+                            val hostName = attrs["host_name"]?.toString(Charsets.UTF_8)?.trim()
+                                ?.takeIf { it.isNotEmpty() } ?: resolved.serviceName.orEmpty().ifBlank { host.hostAddress ?: "" }
+                            val featuresRaw = attrs["features"]?.toString(Charsets.UTF_8).orEmpty()
+                            val features = featuresRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                            val certDer = attrs["certificate_der"]?.toString(Charsets.UTF_8)?.trim()?.takeIf { it.isNotEmpty() }
+                            val certSha256 = attrs["certificate_sha256"]?.toString(Charsets.UTF_8)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                            val pairingActive = attrs["pairing_active"]?.toString(Charsets.UTF_8)?.trim()?.equals("true", ignoreCase = true) == true
+                            val ip = host.hostAddress?.substringBefore('%') ?: return
+                            val desktop = DiscoveredDesktop(
+                                hostAddress = ip,
+                                syncPort = port,
+                                hostDeviceId = devId,
+                                hostName = hostName,
+                                protocolVersion = 1,
+                                features = features,
+                                viaNsd = true,
+                                certificateDer = certDer,
+                                certificateSha256 = certSha256,
+                                pairingActive = pairingActive,
+                            )
+                            if (collected.none { it.hostDeviceId == devId }) {
+                                collected.add(desktop)
+                            }
+                            if (!expectedDeviceId.isNullOrBlank() && devId == expectedDeviceId.trim()) {
+                                matchedLatch.countDown()
+                            }
+                        }
+                    })
+                }
+            }
+        }
+        val started = runCatching {
+            manager.discoverServices(LAN_NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            true
+        }.getOrDefault(false)
+        if (!started) return emptyList()
+        try {
+            matchedLatch.await(bounded, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            runCatching { manager.stopServiceDiscovery(listener) }
+        }
+        return collected.toList()
+    }
+
+    fun discoverDesktopOnLan(
+        expectedDeviceId: String?,
+        timeoutMs: Long = 1800L,
+        context: Context? = null,
+    ): DiscoveredDesktop? {
+        val lock = acquireMulticastLock(context)
+        try {
+            val udpResults = discoverDesktopsUdp(expectedDeviceId = expectedDeviceId, timeoutMs = timeoutMs)
+            val udpPick = selectCandidate(udpResults, expectedDeviceId)
+            if (udpPick != null) return udpPick
+            if (context != null) {
+                val nsdResults = discoverDesktopsNsd(
+                    context = context,
+                    expectedDeviceId = expectedDeviceId,
+                    timeoutMs = minOf(timeoutMs, 1200L),
+                )
+                return selectCandidate(nsdResults, expectedDeviceId)
+            }
+            return null
+        } finally {
+            releaseMulticastLock(lock)
+        }
+    }
+
+    fun discoverAllDesktopsOnLan(
+        context: Context? = null,
+        timeoutMs: Long = 1800L,
+    ): List<DiscoveredDesktop> {
+        val lock = acquireMulticastLock(context)
+        try {
+            val merged = linkedMapOf<String, DiscoveredDesktop>()
+            discoverDesktopsUdp(expectedDeviceId = null, timeoutMs = timeoutMs).forEach {
+                merged[it.hostDeviceId] = it
+            }
+            if (merged.isEmpty() && context != null) {
+                discoverDesktopsNsd(context = context, expectedDeviceId = null, timeoutMs = minOf(timeoutMs, 1200L)).forEach {
+                    merged.putIfAbsent(it.hostDeviceId, it)
+                }
+            }
+            return merged.values.toList()
+        } finally {
+            releaseMulticastLock(lock)
+        }
+    }
+
+    fun selectPairingCandidate(candidates: List<DiscoveredDesktop>): DiscoveredDesktop? {
+        val withCert = candidates.filter { it.hasValidCertPin }
+        return withCert.firstOrNull { it.pairingActive } ?: withCert.firstOrNull()
+    }
+
+    fun discoverPairingDesktopsOnLan(
+        context: Context? = null,
+        timeoutMs: Long = 2400L,
+    ): List<DiscoveredDesktop> {
+        val lock = acquireMulticastLock(context)
+        return try {
+            discoverDesktopsUdp(
+                expectedDeviceId = null,
+                timeoutMs = timeoutMs,
+                stopOnPairingActive = true,
+            )
+        } finally {
+            releaseMulticastLock(lock)
+        }
+    }
+
+    private fun selectCandidate(candidates: List<DiscoveredDesktop>, expectedDeviceId: String?): DiscoveredDesktop? {
+        val expected = expectedDeviceId?.trim().orEmpty()
+        return if (expected.isNotEmpty()) {
+            candidates.firstOrNull { it.hostDeviceId == expected }
+        } else {
+            candidates.firstOrNull()
+        }
+    }
+
+    private fun acquireMulticastLock(context: Context?): WifiManager.MulticastLock? {
+        if (context == null) return null
+        return runCatching {
+            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifi?.createMulticastLock("memoweave-lan-discover")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+    }
+
+    private fun releaseMulticastLock(lock: WifiManager.MulticastLock?) {
+        runCatching { if (lock?.isHeld == true) lock.release() }
+    }
+}

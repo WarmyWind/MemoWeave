@@ -1,0 +1,13 @@
+# AND-003提供方补充：语音核心与回执状态查询
+
+端口仍为schema1；增加可协商必需能力audio-core-v1/receipt-state-v1。旧28份消息往返保持不变；旧端拒绝未知必需能力，不能静默忽略新语义。
+
+SourceManifest可选audio_layout包含16k样本时间基、输入起止、语音核心起止及normal/too_short/source_unavailable质量。input_start≤core_start<core_end≤input_end，单输入不超过480000点；坐标是原始捕获流，不是压缩容器字节。新Android客户端必须提供布局和能力标记，Root按核心范围解释原话，不能把0.16秒上下文垫片变成另一条独立语音。旧manifest缺布局仅保留旧能力层级，不猜测核心。
+
+manifest不可变SHA256由其完整JSON值递归按key排序、紧凑UTF8编码计算。日期字符串在跨端按相同ISO表示传输；Root入库可保存自己的received/recorded时间，但存储ACK绑定上传方原manifest哈希。捕获时的控制版本保存在缓存，上传不得改成当前版本；当前连接先应用/确认最新控制，之后再判断旧片段是否仍可接纳。旧缓存缺捕获控制版本不自动补当前授权，保留待核对。
+
+SyncBody.Manifest新增可选known_storage_receipt，缺省不编码，保持旧JSON。客户端未拿到本来源/本manifest的Stored ACK时不得填写。Root先验证自然键/manifest hash和自己持久账本；没有已知收据或不匹配不能直接发Processed冒充客户端已存。已知收据匹配且真实解析/提交完成后可回复Processed，未完成回复同一Stored。新来源完整校验并持久化后回复Stored，整理晚些完成，客户端后续再查询。每个请求只有一个对应响应，不依赖不确定的双回执连发或网络成功推断。
+
+Chunk元数据JSON帧后紧接一个原始字节帧；原始帧最多256KiB，descriptor的bytes/SHA及manifest分块必须一致。TLS frame总上限320KiB。接收端确认缺块/落盘与最终源发布是不同阶段，MissingChunks空集合也不代表Stored；客户端保留等待并退避重试。SYN-003必须将这些回执连接实际存储，本补充及AND测试端的编写回执不提供主机持久化成绩。
+
+配对确认等待窗口：合法TLS/令牌/签名后手机可等待最多60秒供主机确认，普通数据读写仍5秒超时。取消连接关闭正在握手/等待的socket，不能让迟到确认自动继续上传。QR令牌300秒单次规则不改变，实际Root确认仍是必需参数。

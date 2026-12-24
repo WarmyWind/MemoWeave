@@ -1,0 +1,553 @@
+//! Track 10B: Pure-Rust Ed25519 signed update checker & NSIS passive installer launcher.
+use crate::{
+    backup_recovery::current_app_version,
+    desktop_root::DesktopRoot,
+    runtime_distribution::{default_install_dir, default_runtimes_dir},
+    winhttp_client,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use memoweave_desktop::*;
+use memoweave_storage::zip_extract::sha256_file;
+use memoweave_sync::ed25519_dalek::{Signature, VerifyingKey};
+use serde::Deserialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub const OFFICIAL_GITHUB_REPO: &str = "WarmyWind/MemoWeave";
+pub const DEFAULT_GITHUB_FEED_URL: &str =
+    "https://github.com/WarmyWind/MemoWeave/releases/latest/download/latest.json";
+pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/WarmyWind/MemoWeave/releases/latest";
+pub const DEFAULT_GITHUB_RELEASES_PAGE_URL: &str =
+    "https://github.com/WarmyWind/MemoWeave/releases/latest";
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UpdaterConfig {
+    pub pubkey_bytes: Option<[u8; 32]>,
+    pub feed_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UpdateManifest {
+    version: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    pub_date: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    platforms: Option<std::collections::BTreeMap<String, PlatformEntry>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PlatformEntry {
+    url: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubReleasePayload {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+fn is_placeholder_feed_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.is_empty() || lower.contains("releases.memoweave.local")
+}
+
+fn extract_sha256_digest(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return String::new();
+    };
+    let candidate = s
+        .strip_prefix("sha256:")
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .unwrap_or(s)
+        .trim();
+    if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        candidate.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_update_payload(body: &[u8]) -> Result<UpdateManifest, UiError> {
+    if let Ok(manifest) = serde_json::from_slice::<UpdateManifest>(body) {
+        return Ok(manifest);
+    }
+    if let Ok(gh) = serde_json::from_slice::<GitHubReleasePayload>(body) {
+        let version = gh
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
+        if version.is_empty() {
+            return Err(error("invalid_update_manifest", "GitHub Release 标签版本号无效。"));
+        }
+        let chosen_asset = gh
+            .assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with("x64-setup.exe") && !n.contains("slim")
+            })
+            .or_else(|| {
+                gh.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("x64-slim-setup.exe"))
+            })
+            .or_else(|| {
+                gh.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            });
+        let dl_url = chosen_asset
+            .map(|a| a.browser_download_url.clone())
+            .or(gh.html_url)
+            .unwrap_or_else(|| DEFAULT_GITHUB_RELEASES_PAGE_URL.to_owned());
+        let sha256 = chosen_asset
+            .map(|a| extract_sha256_digest(a.digest.as_deref()))
+            .filter(|s| !s.is_empty());
+        return Ok(UpdateManifest {
+            version,
+            notes: gh.body,
+            pub_date: gh.published_at,
+            url: Some(dl_url),
+            sha256,
+            signature: None,
+            platforms: None,
+        });
+    }
+    Err(error("invalid_update_manifest", "更新清单 JSON 格式无效。"))
+}
+
+fn clean_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn decode_hex_bytes(raw: &str) -> Option<Vec<u8>> {
+    let s = raw.trim();
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        out.push(u8::from_str_radix(&s[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_ed25519_pubkey(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("REPLACE_IN_CI")
+        || trimmed.contains("PLACEHOLDER")
+    {
+        return None;
+    }
+    if trimmed.len() == 64
+        && let Some(bytes) = decode_hex_bytes(trimmed)
+        && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        return Some(arr);
+    }
+    let decoded = STANDARD.decode(trimmed).ok()?;
+    <[u8; 32]>::try_from(decoded.as_slice()).ok()
+}
+
+fn decode_ed25519_signature(raw: &str) -> Option<[u8; 64]> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 128
+        && let Some(bytes) = decode_hex_bytes(trimmed)
+        && let Ok(arr) = <[u8; 64]>::try_from(bytes.as_slice())
+    {
+        return Some(arr);
+    }
+    let decoded = STANDARD.decode(trimmed).ok()?;
+    <[u8; 64]>::try_from(decoded.as_slice()).ok()
+}
+
+pub(crate) fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let main = clean.split(['-', '+']).next()?.trim();
+    let mut parts = main.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+pub(crate) fn canonical_manifest_payload(version: &str, sha256: &str, url: &str) -> String {
+    format!("{}\n{}\n{}", version.trim(), sha256.trim(), url.trim())
+}
+
+pub(crate) fn verify_manifest_ed25519(
+    pubkey: &[u8; 32],
+    version: &str,
+    sha256: &str,
+    url: &str,
+    sig_str: &str,
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
+        return false;
+    };
+    let Some(sig_bytes) = decode_ed25519_signature(sig_str) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = canonical_manifest_payload(version, sha256, url);
+    vk.verify_strict(msg.as_bytes(), &sig).is_ok()
+}
+
+pub(crate) fn load_updater_config(install_dir: &Path, explicit: Option<&Path>) -> UpdaterConfig {
+    let candidates: Vec<PathBuf> = explicit
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain([
+            install_dir.join("updater-config.json"),
+            install_dir.join("windows-updater.json"),
+            install_dir.join("packaging/windows-updater.json"),
+        ])
+        .collect();
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let pubkey_raw = val
+            .pointer("/plugins/updater/pubkey")
+            .or_else(|| val.get("pubkey"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let feed_raw = val
+            .get("feed_url")
+            .or_else(|| val.pointer("/plugins/updater/endpoints/0"))
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                s.trim()
+                    .replace("{{target}}", "windows")
+                    .replace("{{arch}}", "x86_64")
+            })
+            .filter(|s| !s.is_empty());
+        return UpdaterConfig {
+            pubkey_bytes: decode_ed25519_pubkey(pubkey_raw),
+            feed_url: feed_raw,
+        };
+    }
+    UpdaterConfig::default()
+}
+
+pub(crate) fn check_app_update_with_config(
+    current_version: &str,
+    cfg: &UpdaterConfig,
+    explicit_feed_url: Option<&str>,
+) -> Result<AppUpdateCheckResult, UiError> {
+    let updater_configured = cfg.pubkey_bytes.is_some();
+    let explicit = explicit_feed_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let configured_feed = cfg
+        .feed_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_placeholder_feed_url(s))
+        .map(str::to_owned);
+
+    let (primary_feed, fallback_github_api) = if let Some(url) = explicit {
+        (url, None)
+    } else if let Some(url) = configured_feed {
+        let fb = if !updater_configured && url == DEFAULT_GITHUB_FEED_URL {
+            Some(DEFAULT_GITHUB_RELEASES_API_URL.to_owned())
+        } else {
+            None
+        };
+        (url, fb)
+    } else if !updater_configured {
+        (
+            DEFAULT_GITHUB_FEED_URL.to_owned(),
+            Some(DEFAULT_GITHUB_RELEASES_API_URL.to_owned()),
+        )
+    } else {
+        return Ok(AppUpdateCheckResult {
+            current_version: current_version.to_owned(),
+            latest_version: None,
+            update_available: false,
+            signature_verified: false,
+            updater_configured,
+            pub_date: None,
+            release_notes: None,
+            download_url: None,
+            sha256: None,
+            message: "当前构建尚未配置签名更新源，请配置发布源地址或手动下载新版安装包。".into(),
+        });
+    };
+
+    let fetch_json = |url: &str| -> Result<(u16, Vec<u8>), UiError> {
+        winhttp_client::parse_and_validate_remote_url(url)
+            .map_err(|msg| error("invalid_update_url", &msg))?;
+        let (status, _, body) = winhttp_client::send_request_with_body(
+            "GET",
+            url,
+            None,
+            None,
+            &[
+                ("Accept", "application/vnd.github+json, application/json"),
+                ("X-GitHub-Api-Version", "2022-11-28"),
+            ],
+            None,
+            15_000,
+            512 * 1024,
+        )
+        .map_err(|msg| error("update_fetch_failed", &msg))?;
+        Ok((status, body))
+    };
+
+    let (mut status, mut body) = fetch_json(&primary_feed)?;
+    if status == 404
+        && let Some(api_url) = fallback_github_api.as_deref()
+    {
+        let (fb_status, fb_body) = fetch_json(api_url)?;
+        status = fb_status;
+        body = fb_body;
+    }
+    if status == 404 && fallback_github_api.is_some() {
+        return Ok(AppUpdateCheckResult {
+            current_version: current_version.to_owned(),
+            latest_version: Some(current_version.to_owned()),
+            update_available: false,
+            signature_verified: false,
+            updater_configured,
+            pub_date: None,
+            release_notes: None,
+            download_url: Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_owned()),
+            sha256: None,
+            message: format!(
+                "当前已是最新版本（v{current_version}），GitHub 官方仓库（{OFFICIAL_GITHUB_REPO}）暂无更高版本发布。"
+            ),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(error(
+            "update_fetch_failed",
+            &format!("检查更新失败（HTTP {status}）。"),
+        ));
+    }
+    let manifest = parse_update_payload(&body)?;
+    let win_plat = manifest
+        .platforms
+        .as_ref()
+        .and_then(|p| p.get("windows-x86_64").or_else(|| p.values().next()));
+    let dl_url = manifest
+        .url
+        .clone()
+        .or_else(|| win_plat.map(|p| p.url.clone()))
+        .unwrap_or_default();
+    let sha256 = manifest
+        .sha256
+        .clone()
+        .or_else(|| win_plat.and_then(|p| p.sha256.clone()))
+        .unwrap_or_default();
+    let sig = manifest
+        .signature
+        .clone()
+        .or_else(|| win_plat.and_then(|p| p.signature.clone()));
+    if !dl_url.is_empty() {
+        winhttp_client::parse_and_validate_remote_url(&dl_url)
+            .map_err(|msg| error("invalid_update_url", &msg))?;
+    }
+    let signature_verified = if let Some(pk) = &cfg.pubkey_bytes {
+        let Some(sig_val) = sig.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(error(
+                "invalid_update_signature",
+                "更新清单缺少 Ed25519 签名，已拒绝此更新。",
+            ));
+        };
+        if !verify_manifest_ed25519(pk, &manifest.version, &sha256, &dl_url, sig_val) {
+            return Err(error(
+                "invalid_update_signature",
+                "更新清单 Ed25519 签名校验失败，内容可能已被篡改，已拒绝更新。",
+            ));
+        }
+        true
+    } else {
+        false
+    };
+    let update_available = is_newer_version(&manifest.version, current_version);
+    let message = if update_available {
+        format!("发现新版本 v{}（当前 v{}）。", manifest.version.trim(), current_version)
+    } else {
+        format!("当前已是最新版本（v{}）。", current_version)
+    };
+    Ok(AppUpdateCheckResult {
+        current_version: current_version.to_owned(),
+        latest_version: Some(manifest.version),
+        update_available,
+        signature_verified,
+        updater_configured,
+        pub_date: manifest.pub_date,
+        release_notes: manifest.notes,
+        download_url: (!dl_url.is_empty()).then_some(dl_url),
+        sha256: (!sha256.is_empty()).then_some(sha256),
+        message,
+    })
+}
+
+pub(crate) fn download_and_install_update_into(
+    updates_dir: &Path,
+    download_url: &str,
+    expected_sha256: &str,
+    launch_installer: bool,
+) -> Result<AppUpdateInstallResult, UiError> {
+    let clean_sha = expected_sha256.trim().to_ascii_lowercase();
+    if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(error("invalid_request", "安装包 SHA-256 校验值格式无效。"));
+    }
+    winhttp_client::parse_and_validate_remote_url(download_url.trim())
+        .map_err(|msg| error("invalid_update_url", &msg))?;
+    fs::create_dir_all(updates_dir)
+        .map_err(|_| error("update_io_error", "无法创建更新包下载目录。"))?;
+    let short = &clean_sha[..12];
+    let part_path = updates_dir.join(format!("memoweave-update-{short}.exe.part"));
+    let final_path = updates_dir.join(format!("memoweave-update-{short}.exe"));
+    winhttp_client::download_to_part_file_resumable(
+        download_url.trim(),
+        &part_path,
+        120_000,
+        512 * 1024 * 1024,
+        |_, _| {},
+    )
+    .map_err(|msg| error("update_download_failed", &msg))?;
+    let (actual_sha, _) = sha256_file(&part_path)
+        .map_err(|_| error("update_io_error", "无法读取已下载的更新安装包。"))?;
+    if !actual_sha.eq_ignore_ascii_case(&clean_sha) {
+        let _ = fs::remove_file(&part_path);
+        return Err(error(
+            "sha256_mismatch",
+            "更新安装包 SHA-256 校验不匹配，已删除损坏文件并拒绝安装。",
+        ));
+    }
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(&part_path, &final_path)
+        .map_err(|_| error("update_io_error", "无法原子提交已校验的更新安装包。"))?;
+    let launched = if launch_installer {
+        Command::new(&final_path)
+            .arg("/S")
+            .spawn()
+            .map_err(|_| error("update_launch_failed", "无法启动静默更新安装程序。"))?;
+        true
+    } else {
+        false
+    };
+    let display = clean_path(&final_path);
+    let message = if launched {
+        "安装包 SHA-256 校验通过，已启动静默更新安装程序。".into()
+    } else {
+        "安装包已下载并通过 SHA-256 完整性校验，可随时安装。".into()
+    };
+    Ok(AppUpdateInstallResult {
+        installer_path: display,
+        sha256: actual_sha,
+        launched,
+        message,
+    })
+}
+
+fn read_manifest_app_version(install_dir: &Path) -> Option<String> {
+    for rel in ["runtime-components.json", "packaging/runtime-components.json"] {
+        let Ok(raw) = fs::read_to_string(install_dir.join(rel)) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(ver) = val
+            .get("app_version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ver.to_owned());
+        }
+    }
+    None
+}
+
+impl DesktopRoot {
+    pub(crate) fn check_app_update_impl(
+        &self,
+        feed_url: Option<&str>,
+    ) -> Result<AppUpdateCheckResult, UiError> {
+        let install_dir = default_install_dir();
+        let cfg = load_updater_config(&install_dir, None);
+        let compiled = current_app_version();
+        let cur = if compiled.trim().is_empty() {
+            read_manifest_app_version(&install_dir).unwrap_or(compiled)
+        } else {
+            compiled
+        };
+        check_app_update_with_config(&cur, &cfg, feed_url)
+    }
+
+    pub(crate) fn download_and_install_update_impl(
+        &self,
+        download_url: &str,
+        expected_sha256: &str,
+        launch_installer: bool,
+    ) -> Result<AppUpdateInstallResult, UiError> {
+        let updates_dir = default_runtimes_dir().join(".updates");
+        download_and_install_update_into(&updates_dir, download_url, expected_sha256, launch_installer)
+    }
+}
+
+#[cfg(test)]
+#[path = "app_updater_tests.rs"]
+mod tests;

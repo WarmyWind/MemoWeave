@@ -1,0 +1,31 @@
+[package]
+name = "memoweave-understanding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-policy = { path = "../policy" }
+memoweave-ingestion = { path = "../ingestion" }
+memoweave-memory = { path = "../memory" }
+memoweave-storage = { path = "../storage" }
+memoweave-model-gateway = { path = "../model-gateway" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+base64.workspace = true
+memoweave-execution = { path = "../execution" }
+memoweave-reporting = { path = "../reporting" }
+memoweave-retrieval = { path = "../retrieval" }

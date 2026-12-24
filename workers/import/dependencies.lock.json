@@ -1,0 +1,22 @@
+{
+  "av": {
+    "version": "16.1.0",
+    "filename": "av-16.1.0-cp311-cp311-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/2f/4a/fa2a38ee9306bf4579f556f94ecbc757520652eb91294d2a99c7cf7623b9/av-16.1.0-cp311-cp311-win_amd64.whl",
+    "sha256": "273a3e32de64819e4a1cd96341824299fe06f70c46f2288b5dc4173944f0fd62",
+    "bytes": 31750339,
+    "requires_python": ">=3.10",
+    "published_at": "2026-01-09T20:18:32.249884Z",
+    "metadata_url": "https://pypi.org/pypi/av/16.1.0/json"
+  },
+  "pypdfium2": {
+    "version": "5.15.2",
+    "filename": "pypdfium2-5.15.2-py3-none-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/fe/7f/8aa446529fa14523e5c18f89e823afc95526689f76a75efe68a82a10d850/pypdfium2-5.15.2-py3-none-win_amd64.whl",
+    "sha256": "74d1bace34fb01c660d0b64344d5a4b7d276942b7c6623c88ab59ea21c5acfbd",
+    "bytes": 4187589,
+    "requires_python": ">=3.6",
+    "published_at": "2026-11-09T15:33:24.718335Z",
+    "metadata_url": "https://pypi.org/pypi/pypdfium2/5.15.2/json"
+  }
+}

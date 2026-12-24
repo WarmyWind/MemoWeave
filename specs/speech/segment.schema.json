@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AudioSegment",
+  "type": "object",
+  "required": [
+    "core_end",
+    "core_start",
+    "forced_split",
+    "input_end",
+    "input_start",
+    "quality"
+  ],
+  "properties": {
+    "core_end": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "core_start": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "forced_split": {
+      "type": "boolean"
+    },
+    "input_end": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "input_start": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "quality": {
+      "$ref": "#/definitions/SegmentQuality"
+    }
+  },
+  "definitions": {
+    "SegmentQuality": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "too_short"
+      ]
+    }
+  }
+}

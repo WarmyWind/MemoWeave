@@ -1,0 +1,12 @@
+{
+  "repo": "google/fleurs",
+  "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+  "filename": "parquet-data/cmn_hans_cn/validation-00000-of-00001.parquet",
+  "license": "CC-BY-4.0",
+  "attribution": "Google FLEURS authors; underlying FLoRes sentences retain their documented attribution",
+  "source_url": "https://huggingface.co/datasets/google/fleurs",
+  "original_occurred_at": null,
+  "sha256": "18698ffdd46c36c54af641821684d3f0313a7b64e0a49615597ec61a98f2b57e",
+  "bytes": 287985961,
+  "downloaded_at": "2026-11-12T18:32:52.088841+00:00"
+}

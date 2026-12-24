@@ -1,0 +1,94 @@
+//! Root's foundational schema chain is shared with integration consumers.
+//! Installing tables never declares a provider ready or grants data access.
+use memoweave_storage::{MigrationRegistry, Result};
+pub fn registry() -> Result<MigrationRegistry> {
+    let mut registry = MigrationRegistry::default();
+    let business = [
+        memoweave_job_runtime::migration(),
+        memoweave_storage::compressed_blob_migration(),
+        memoweave_ingestion::migration(),
+        memoweave_ingestion::binary_retention_migration(),
+        memoweave_ingestion::canonical_links::canonical_links_migration(),
+        memoweave_ingestion::lifecycle_migration(),
+        memoweave_ingestion::reassessment_migration(),
+        memoweave_ingestion::batch_jobs::batch_jobs_migration(),
+        memoweave_ingestion::document_versions::migration(),
+        memoweave_sync::device_trust::migration(),
+        memoweave_sync::transfers::migration(),
+        memoweave_sync::control_ledger::migration(),
+        memoweave_sync::control_ledger::capture_authority_migration(),
+        memoweave_sync::purge_ledger::migration(),
+        memoweave_sync::transfers::recording_lookup_migration(),
+        memoweave_sync::cache_receipts::migration(),
+        memoweave_memory::migration(),
+        memoweave_memory::lifecycle::lifecycle_migration(),
+        memoweave_memory::proposal_migration(),
+        memoweave_memory::lifecycle::cleanup_migration(),
+        memoweave_memory::lifecycle::reassessment_migration(),
+        memoweave_memory::import_jobs::migration(),
+        memoweave_identity::enrollment::migration(),
+        memoweave_identity::revisions::migration(),
+        memoweave_identity::lifecycle::migration(),
+        memoweave_identity::lifecycle::reassessment_migration(),
+        memoweave_understanding::work_threads::migration(),
+        memoweave_understanding::outcomes::outcome_migration(),
+        memoweave_understanding::project_reviews::project_review_migration(),
+        memoweave_understanding::lifecycle::lifecycle_migration(),
+        memoweave_understanding::import_analysis::migration(),
+        memoweave_understanding::outcomes::outcome_lookup_migration(),
+        memoweave_execution::run_migration(),
+        memoweave_execution::artifact_migration(),
+        memoweave_execution::execution_lifecycle_migration(),
+        memoweave_policy::migration(),
+        memoweave_policy::journal_migration(),
+        memoweave_model_gateway::budget::migration(),
+        memoweave_model_gateway::budget::policy_migration(),
+        memoweave_retrieval::migration(),
+        memoweave_retrieval::index_generation::semantic_migration(),
+        memoweave_retrieval::lifecycle::lifecycle_migration(),
+        memoweave_retrieval::exact_term_document_migration(),
+        memoweave_retrieval::lifecycle::text_expiry_migration(),
+        memoweave_tasks::migration(),
+        memoweave_tasks::user_operations_migration(),
+        memoweave_tasks::verification_reminder_migration(),
+        memoweave_tasks::task_lifecycle_migration(),
+        memoweave_reporting::report_migration(),
+        memoweave_reporting::report_lifecycle_migration(),
+        memoweave_reporting::report_reassessment_migration(),
+        memoweave_reporting::recovery::report_recovery_migration(),
+        memoweave_procedures::migration(),
+        memoweave_procedures::candidate_migration(),
+        memoweave_procedures::method_migration(),
+        memoweave_procedures::lifecycle::lifecycle_migration(),
+        memoweave_procedures::recovery::procedure_recovery_migration(),
+    ];
+    for migration in business
+        .into_iter()
+        .chain(memoweave_lifecycle::migrations())
+    {
+        registry.register(migration)?;
+    }
+    #[cfg(windows)]
+    registry.register(crate::kb_store::migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::index_and_grooming_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::perception_depth_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::neural_vectors_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::meeting_summaries_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::meeting_summaries_closure_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::turn_telemetry_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::user_profile_and_briefings_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::audio_attribution_and_folder_organizer_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::watched_folders_and_audio_bookmarks_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::perception_policy::migration())?;
+    Ok(registry)
+}

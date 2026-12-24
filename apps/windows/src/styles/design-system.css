@@ -1,0 +1,663 @@
+@import "tailwindcss";
+
+@theme {
+  --color-background: var(--background);
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-surface-alt: var(--surface-alt);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-fill: var(--accent-fill);
+  --color-on-accent: var(--on-accent);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-positive: var(--positive);
+  --font-sans: var(--font-sans);
+  --font-display: var(--font-display);
+  --font-mono: var(--font-mono);
+}
+
+:root {
+  --mw-font-size: 14px;
+  --mw-font-scale: 1;
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.12);
+  --border-hover: rgba(15, 23, 42, 0.24);
+  --shadow-composer: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.04);
+  --shadow-composer-focus: 0 2px 6px rgba(15, 23, 42, 0.06), 0 8px 28px rgba(15, 23, 42, 0.08);
+  --shadow-popover: 0 4px 12px rgba(15, 23, 42, 0.08), 0 12px 32px rgba(15, 23, 42, 0.10);
+}
+
+:root[data-appearance-mode="dark"] {
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-default: rgba(255, 255, 255, 0.13);
+  --border-hover: rgba(255, 255, 255, 0.25);
+  --shadow-composer: 0 2px 10px rgba(0, 0, 0, 0.25);
+  --shadow-composer-focus: 0 4px 24px rgba(0, 0, 0, 0.42);
+  --shadow-popover: 0 8px 32px rgba(0, 0, 0, 0.55);
+}
+:root[data-appearance-mode="dark"] .app {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+/* Hide native WebKit/WebView2 search clear button so custom × buttons never double up */
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-results-button,
+input[type="search"]::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
+/* Sleek auto-width compact Sonner pill toasts centered over main content canvas:
+   top-center on Chat (clears composer/Send ↑ & Model Popover), bottom-center on Timeline/Graph/People/Settings
+   (clears top header tabs, Graph search input, People header, and bottom-left/right Graph controls!). */
+[data-sonner-toaster][data-x-position="center"] {
+  left: calc(50% + 122px) !important;
+  transform: translateX(-50%) !important;
+  z-index: 1200 !important;
+  pointer-events: none;
+}
+@media (max-width: 1080px) {
+  [data-sonner-toaster][data-x-position="center"] {
+    left: calc(50% + 34px) !important;
+  }
+}
+[data-sonner-toaster][data-x-position="center"] [data-sonner-toast] {
+  left: 50% !important;
+  right: auto !important;
+  translate: -50% 0 !important;
+  white-space: nowrap;
+  pointer-events: auto;
+}
+[data-sonner-toaster] [data-sonner-toast][data-visible="false"],
+[data-sonner-toaster] [data-sonner-toast][data-removed="true"] {
+  pointer-events: none !important;
+  visibility: hidden !important;
+}
+[data-sonner-toaster] [data-sonner-toast] {
+  width: auto !important;
+  min-width: 140px;
+  max-width: min(440px, calc(100vw - 280px));
+  padding: 7px 13px !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--border-default) !important;
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  box-shadow: var(--shadow-popover) !important;
+  font-size: 12.5px !important;
+  line-height: 1.35 !important;
+  gap: 10px !important;
+}
+@media (max-width: 1080px) {
+  [data-sonner-toaster] [data-sonner-toast] {
+    max-width: min(360px, calc(100vw - 160px));
+  }
+}
+[data-sonner-toaster] [data-sonner-toast] [data-icon] {
+  color: var(--positive);
+  margin-right: 0 !important;
+  flex-shrink: 0 !important;
+}
+[data-sonner-toaster] [data-sonner-toast][data-type="error"] [data-icon],
+[data-sonner-toaster] [data-sonner-toast][data-type="warning"] [data-icon] {
+  color: var(--warning) !important;
+}
+[data-sonner-toaster] [data-sonner-toast] [data-content] {
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+[data-sonner-toaster] [data-sonner-toast] [data-title] {
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+[data-sonner-toaster] [data-sonner-toast]:has([data-description]) {
+  border-radius: 14px !important;
+  padding: 9px 14px !important;
+}
+[data-sonner-toaster] [data-sonner-toast] [data-description] {
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  font-size: 11.5px !important;
+  color: var(--muted) !important;
+  margin-top: 2px !important;
+}
+[data-sonner-toaster] [data-sonner-toast] [data-button] {
+  margin-left: 4px !important;
+  flex-shrink: 0 !important;
+  border-radius: 999px !important;
+  padding: 0 10px !important;
+}
+
+/* Custom sleek 6px scrollbars across desktop views (no stepper arrows) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-button {
+  display: none !important;
+  width: 0;
+  height: 0;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 119, 116, 0.22);
+  border-radius: 999px;
+}
+*:hover::-webkit-scrollbar-thumb {
+  background: rgba(120, 119, 116, 0.34);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 119, 116, 0.52);
+}
+
+/* Native desktop app text selection boundaries & drag region exclusion */
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] select,
+[data-tauri-drag-region] [role="combobox"],
+[data-tauri-drag-region] .date-stepper {
+  -webkit-app-region: no-drag;
+}
+.rail,
+.window-controls,
+.top,
+.conversation-toolbar,
+.graph-heading,
+.graph-footer-bar,
+.settings-drag-bar,
+button {
+  user-select: none;
+}
+.chat-messages,
+.reading,
+.graph-detail,
+.settings,
+textarea,
+input,
+pre,
+code {
+  user-select: text;
+}
+
+@keyframes mw-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mw-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mw-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Integrated Windows 11 top-right frameless controls */
+.window-controls-slot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 48px;
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+  pointer-events: none;
+}
+.window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}
+.window-ctrl-divider {
+  width: 1px;
+  height: 16px;
+  margin-right: 6px;
+  background: var(--line);
+  flex: none;
+}
+.window-ctrl-btn {
+  width: 36px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.window-ctrl-btn:hover {
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+.window-ctrl-btn.is-close:hover {
+  background: #E81123;
+  color: #FFFFFF;
+}
+
+/* Radix Select primitive */
+.ui-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-default, var(--control-border));
+  border-radius: var(--control-radius, 6px);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+.ui-select-trigger:hover:not(:disabled) {
+  border-color: var(--border-hover);
+}
+.ui-select-trigger[data-state="open"] {
+  border-color: var(--accent-fill);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.ui-select-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ui-select-trigger.is-ghost {
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ui-select-trigger.is-ghost:hover:not(:disabled),
+.ui-select-trigger.is-ghost[data-state="open"] {
+  background: var(--surface-alt);
+  color: var(--ink);
+  box-shadow: none;
+}
+.ui-select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-select-chevron {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--muted);
+  opacity: 0.85;
+}
+.ui-select-content {
+  z-index: 90;
+  min-width: var(--radix-select-trigger-width);
+  max-width: min(360px, 85vw);
+  max-height: min(300px, 60vh);
+  overflow: hidden;
+  border: 1px solid var(--border-default, var(--control-border));
+  border-radius: 10px;
+  background: var(--paper);
+  box-shadow: var(--shadow-popover);
+  animation: mw-popover-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.ui-select-viewport {
+  padding: 4px;
+}
+.ui-select-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+}
+.ui-select-item[data-highlighted] {
+  background: var(--surface-alt, var(--surface));
+  color: var(--ink);
+}
+.ui-select-item[data-disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ui-select-item[data-state="checked"] {
+  font-weight: 500;
+}
+.ui-select-check {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+  flex: none;
+}
+
+/* Radix Switch primitive — invariant sizing immune to container button resets */
+.ui-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  width: 38px;
+  min-width: 38px;
+  height: 22px;
+  min-height: 22px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--control-border);
+  cursor: pointer;
+  transition: background-color 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.ui-switch[data-state="checked"] {
+  background: var(--accent-fill);
+}
+.ui-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ui-switch-thumb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.ui-switch[data-state="checked"] .ui-switch-thumb {
+  transform: translateX(16px);
+}
+
+/* Radix Popover primitive */
+.ui-popover-content {
+  z-index: 80;
+  border: 1px solid var(--border-default, var(--control-border));
+  border-radius: 12px;
+  background: var(--paper);
+  box-shadow: var(--shadow-popover);
+  animation: mw-popover-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+  outline: none;
+}
+.ui-popover-content button:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Zero-layout-shift inline composer alert */
+.ui-inline-alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  animation: mw-slide-up 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.ui-inline-alert[data-tone="warning"] {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+.ui-inline-alert[data-tone="danger"] {
+  background: var(--danger-surface);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+.ui-inline-alert-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.ui-inline-alert-msg {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+}
+.ui-inline-alert-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--paper);
+  border: 1px solid var(--border-default);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ui-inline-alert-action:hover {
+  border-color: var(--border-hover);
+  background: var(--surface);
+}
+.ui-inline-alert-close {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  background: transparent;
+}
+.ui-inline-alert-close:hover {
+  background: rgba(120, 119, 116, 0.14);
+  color: var(--ink);
+}
+
+/* ============================================================
+   Phase XII: Global Responsive Font-Size Scaling (12px–22px)
+   Driven by Rust UiPreferences (--mw-font-size / --mw-font-scale).
+   At default 14px (--mw-font-scale: 1), matches baseline pixel-for-pixel.
+   Window controls (.window-controls-slot) and fixed chrome remain stable.
+   ============================================================ */
+:root[data-font-size-px] {
+  font-size: var(--mw-font-size, 14px);
+}
+:root[data-font-size-px] body {
+  font-size: var(--mw-font-size, 14px);
+}
+:root[data-font-size-px] .muted {
+  font-size: calc(13px * var(--mw-font-scale, 1));
+}
+/* Bounded chrome scaling so sidebar (224px) & 48px top bars never clip */
+:root[data-font-size-px] .rail nav button,
+:root[data-font-size-px] .rail .settings-exit {
+  font-size: clamp(12px, calc(14px * var(--mw-font-scale, 1)), 17px);
+}
+:root[data-font-size-px] .rail .gear,
+:root[data-font-size-px] .rail-search {
+  font-size: clamp(11.5px, calc(13px * var(--mw-font-scale, 1)), 15.5px);
+}
+:root[data-font-size-px] .rail nav .rail-sub-item,
+:root[data-font-size-px] .rail-history-row-btn {
+  font-size: clamp(11px, calc(12.5px * var(--mw-font-scale, 1)), 15px);
+}
+:root[data-font-size-px] .brand-name {
+  font-size: clamp(12.5px, calc(14px * var(--mw-font-scale, 1)), 17px);
+}
+:root[data-font-size-px] .rail-history-title,
+:root[data-font-size-px] .rail-history-group-label,
+:root[data-font-size-px] .capture-hub-label {
+  font-size: clamp(10.5px, calc(11.5px * var(--mw-font-scale, 1)), 14px);
+}
+/* Chat stream, starter cards, composer & interactive cards */
+:root[data-font-size-px] .chat-question,
+:root[data-font-size-px] .chat-answer,
+:root[data-font-size-px] .answer-markdown {
+  font-size: calc(14.5px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .answer-markdown h1 {
+  font-size: calc(22px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .answer-markdown h2 {
+  font-size: calc(18px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .answer-markdown h3 {
+  font-size: calc(15.5px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .answer-markdown h4 {
+  font-size: calc(14px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .answer-markdown code,
+:root[data-font-size-px] .answer-markdown pre {
+  font-size: calc(12.5px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .answer-markdown table,
+:root[data-font-size-px] .chat-citations {
+  font-size: calc(13px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .chat-welcome-hero h2 {
+  font-size: calc(22px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .chat-welcome-hero .chat-start-sub {
+  font-size: calc(13.5px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .starter-card-head strong,
+:root[data-font-size-px] .chat-quick-prompts button strong {
+  font-size: calc(13px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .starter-card-desc,
+:root[data-font-size-px] .chat-quick-prompts button span {
+  font-size: calc(12px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .chat-model-pill,
+:root[data-font-size-px] .composer-workspace-btn,
+:root[data-font-size-px] .composer-memory-pill,
+:root[data-font-size-px] .builtin-compose-actions select,
+:root[data-font-size-px] .composer-footer select {
+  font-size: clamp(11px, calc(12.5px * var(--mw-font-scale, 1)), 15.5px);
+}
+:root[data-font-size-px] .cic-title-wrap h3 {
+  font-size: calc(14px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .cic-desc,
+:root[data-font-size-px] .cic-row {
+  font-size: calc(12.5px * var(--mw-font-scale, 1));
+}
+/* Timeline rows & detail reader */
+:root[data-font-size-px] .event h2,
+:root[data-font-size-px] .tl-card-title {
+  font-size: calc(13.5px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .event p,
+:root[data-font-size-px] .event time,
+:root[data-font-size-px] .tl-card-body,
+:root[data-font-size-px] .tl-chip-btn {
+  font-size: clamp(11px, calc(12px * var(--mw-font-scale, 1)), 16px);
+}
+:root[data-font-size-px] .reading > h2,
+:root[data-font-size-px] .reading-inner > h2,
+:root[data-font-size-px] .event-reader-title {
+  font-size: calc(20px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .reading p,
+:root[data-font-size-px] .reading-unit-text,
+:root[data-font-size-px] .event-body-md {
+  font-size: var(--mw-font-size, 14px);
+}
+:root[data-font-size-px] .source-row-text strong {
+  font-size: calc(13px * var(--mw-font-scale, 1));
+}
+/* Quick search modal */
+:root[data-font-size-px] .quick-search-header input {
+  font-size: calc(15px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .quick-search-item-head {
+  font-size: calc(13px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .quick-search-snippet {
+  font-size: calc(12.5px * var(--mw-font-scale, 1));
+}
+/* Settings descriptions, labels & controls */
+:root[data-font-size-px] .settings-page-header h1 {
+  font-size: calc(20px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .settings-card-head h2,
+:root[data-font-size-px] .settings-card-head h3 {
+  font-size: calc(15px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .settings-card-head p {
+  font-size: calc(13px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .setting-row-block strong,
+:root[data-font-size-px] .appearance-section-label,
+:root[data-font-size-px] .external-agent h4 {
+  font-size: var(--mw-font-size, 14px);
+}
+:root[data-font-size-px] .setting-row-block small,
+:root[data-font-size-px] .external-agent p {
+  font-size: calc(12px * var(--mw-font-scale, 1));
+}
+:root[data-font-size-px] .appearance-choice,
+:root[data-font-size-px] .settings-subnav-btn,
+:root[data-font-size-px] .btn-primary,
+:root[data-font-size-px] .btn-secondary,
+:root[data-font-size-px] .btn-ghost,
+:root[data-font-size-px] .ui-select-trigger,
+:root[data-font-size-px] .ui-select-item {
+  font-size: clamp(11.5px, calc(13px * var(--mw-font-scale, 1)), 17px);
+}
+/* Graph toolbar, canvas labels, detail inspector & list cards */
+:root[data-font-size-px] .graph-seg-pill button,
+:root[data-font-size-px] .graph-kb-btn,
+:root[data-font-size-px] .graph-legend-item {
+  font-size: clamp(11px, calc(12px * var(--mw-font-scale, 1)), 15.5px);
+}
+:root[data-font-size-px] .graph-detail,
+:root[data-font-size-px] .graph-list-card strong,
+:root[data-font-size-px] .kb-unlinked-title {
+  font-size: var(--mw-font-size, 14px);
+}
+:root[data-font-size-px] .graph-list-meta,
+:root[data-font-size-px] .kb-unlinked-snippet,
+:root[data-font-size-px] .graph-edge-label {
+  font-size: calc(12px * var(--mw-font-scale, 1));
+}

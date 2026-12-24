@@ -1,0 +1,87 @@
+{
+  "recorded_at": "2026-11-21T01:06:00+08:00",
+  "gate": "G-B",
+  "status": "workstation_assessed",
+  "configured_generator": "pi-ai/openai_codex/gpt-6.1-sol",
+  "period_reports": {
+    "source": "../modules/VAL/evidence-progress/report-memory-quality/fact-replay.json",
+    "projects": 3,
+    "simulated_days": 30,
+    "report_requests": 12,
+    "checked_statements": 255,
+    "fact_coverage": 1.0,
+    "source_binding": 1.0,
+    "false_personal_completion": 0
+  },
+  "retained_audio_question": {
+    "source": "../modules/VAL/evidence-progress/report-memory-quality/retained-audio-agent.json",
+    "simulated_retention_days": 7,
+    "correct_supported_answers": 1,
+    "questions": 1,
+    "visible_playback_handles": 0,
+    "trigger_to_answer_ms": 17034
+  },
+  "cross_day_identity": {
+    "source": "../modules/IDN/evidence/frozen-review/metrics.json",
+    "covered": 151,
+    "known": 294,
+    "clear_covered": 78,
+    "clear_known": 110,
+    "clear_coverage_target": 0.8,
+    "clear_coverage_wilson_95": [
+      0.618307,
+      0.785764
+    ],
+    "target_met": false
+  },
+  "clear_speech": {
+    "source": "../modules/SPC/evidence-progress/ami-clear-release/evaluation.json",
+    "real_audio_clips": 16,
+    "literal_field_matches": 35,
+    "literal_fields": 38,
+    "individual_request_matches": 14,
+    "individual_request_fields": 15,
+    "group_request_matches": 21,
+    "group_request_fields": 23,
+    "mvp_minimum_field_accuracy": 0.9,
+    "observed_group_targets_passed": true
+  },
+  "identity_clear_same_day_separate_recording": {
+    "source": "../modules/IDN/calibration.md",
+    "headset": [
+      77,
+      78
+    ],
+    "windows_process_audio": [
+      75,
+      76
+    ],
+    "android_emulator_opus": [
+      72,
+      83
+    ],
+    "unknown_false_matches_per_condition": 0,
+    "unknown_per_condition": 360,
+    "windows_known_coverage_wilson_95": [
+      0.929163,
+      0.997674
+    ],
+    "unknown_match_rate_wilson_95_per_condition": [
+      0.0,
+      0.010558
+    ],
+    "independent_across_conditions": false
+  },
+  "procedure_reuse": {
+    "source": "../modules/PRC/evidence/desktop-fx-proc/metrics.json",
+    "cold_session_matches": 3,
+    "cold_sessions": 3,
+    "configuration": "pi-ai/openai_codex/gpt-6.1-sol"
+  },
+  "cross_language_evidence": {
+    "source": "../modules/RET/evidence-progress/builtin-pi-semantic/cross-language-current-core.json",
+    "native_queries": 1,
+    "supported_answers": 1,
+    "elapsed_ms": 31071
+  }
+}

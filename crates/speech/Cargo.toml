@@ -1,0 +1,25 @@
+[package]
+name = "memoweave-speech"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-model-gateway = { path = "../model-gateway" }
+memoweave-ingestion = { path = "../ingestion" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+memoweave-policy = { path = "../policy" }
+memoweave-storage = { path = "../storage" }
+tempfile.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+

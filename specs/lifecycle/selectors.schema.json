@@ -1,0 +1,285 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "LifecyclePreview",
+  "type": "object",
+  "required": [
+    "artifacts",
+    "copies",
+    "epochs",
+    "inventory_revision",
+    "operation_id",
+    "schema_version",
+    "selector",
+    "targets"
+  ],
+  "properties": {
+    "artifacts": {
+      "$ref": "#/definitions/LifecycleArtifacts"
+    },
+    "copies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CopyImpact"
+      }
+    },
+    "epochs": {
+      "$ref": "#/definitions/Epochs"
+    },
+    "inventory_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "operation_id": {
+      "$ref": "#/definitions/RunId"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 1.0,
+      "minimum": 1.0
+    },
+    "selector": {
+      "$ref": "#/definitions/LifecycleSelector"
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SourceRef"
+      }
+    }
+  },
+  "definitions": {
+    "CopyDisposition": {
+      "type": "string",
+      "enum": [
+        "pending_local_cleanup",
+        "pending_device_acknowledgement",
+        "pending_backup_rewrite_or_invalidation",
+        "outside_managed_boundary",
+        "read_only_export"
+      ]
+    },
+    "CopyImpact": {
+      "type": "object",
+      "required": [
+        "copy_id",
+        "disposition"
+      ],
+      "properties": {
+        "copy_id": {
+          "$ref": "#/definitions/RunId"
+        },
+        "disposition": {
+          "$ref": "#/definitions/CopyDisposition"
+        }
+      }
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Epochs": {
+      "type": "object",
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "properties": {
+        "deletion": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "LifecycleArtifacts": {
+      "type": "string",
+      "enum": [
+        "binary_only",
+        "all_artifacts"
+      ]
+    },
+    "LifecycleSelector": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "sources"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "original_binary"
+              ]
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SourceRef"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "source"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "one_source"
+              ]
+            },
+            "source": {
+              "$ref": "#/definitions/SourceRef"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "event_id",
+            "kind"
+          ],
+          "properties": {
+            "event_id": {
+              "$ref": "#/definitions/EntityId"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "forget_event"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "episode_id",
+            "kind"
+          ],
+          "properties": {
+            "episode_id": {
+              "$ref": "#/definitions/EntityId"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "forget_observation"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "sources"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "revoke_memory"
+              ]
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SourceRef"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "sources"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "export"
+              ]
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SourceRef"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    }
+  }
+}

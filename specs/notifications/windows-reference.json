@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "project": "CommunityToolkit/WindowsCommunityToolkit",
+  "commit": "c8f76d072df53d3622fb5440d63afb06cb9e7a10",
+  "license": "MIT",
+  "sources": [
+    {
+      "path": "ToastNotificationManagerCompat.cs",
+      "sha256": "c4621b193426bd74c17c1c7ac0a64fe77512e48bb406e08fe160499c68e5bb56"
+    },
+    {
+      "path": "ToastNotifierCompat.cs",
+      "sha256": "54074ad30256e3f61f8946cde712a4066a642e2e59d323e5a3fb54fa38385f48"
+    },
+    {
+      "path": "Toolkit-LICENSE",
+      "sha256": "134aa3b1d2c509dcf57196ccaa7b69db0eb9ae34fa9189c3d683c02d9923175d"
+    }
+  ],
+  "primary_docs": [
+    "https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid",
+    "https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotifier.setting",
+    "https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.notificationsetting",
+    "https://learn.microsoft.com/en-us/windows/win32/com/localserver32"
+  ],
+  "adopted": [
+    "Per-user AppUserModelID, shell shortcut and COM activator registration for an unpackaged application.",
+    "A fresh identity may need one suppressed, silent, immediately cleared initialization notification before Setting() is available.",
+    "Setting() is checked explicitly; successful Show() is only accepted by system, not proof of display or reading.",
+    "COM appends -Embedding; only accept it together with an explicit notification profile and activation flag. Set ServerExecutable to the unquoted canonical binary."
+  ],
+  "not_adopted": [
+    "No upstream source copied into the implementation.",
+    "No automatic modification of per-app Enabled or global notification policies.",
+    "No task text, file paths or authentication tokens in OS notification payloads."
+  ],
+  "test_controls": "Per-app registry controls exist only in isolated explicit test actor; production provider never sets Enabled."
+}

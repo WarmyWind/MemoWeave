@@ -1,0 +1,1 @@
+[{"id":"user","name":"用户","role":"self"},{"id":"wang","name":"王主任","role":"assigner"},{"id":"lin","name":"林工","role":"collaborator"},{"id":"chen","name":"陈老师","role":"reviewer"},{"id":"zhao","name":"赵经理","role":"other_assignee"},{"id":"wang2","name":"王主任","role":"different_person_same_name"}]

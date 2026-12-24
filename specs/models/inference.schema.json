@@ -1,0 +1,633 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InferenceContract",
+  "type": "object",
+  "required": [
+    "request",
+    "result"
+  ],
+  "properties": {
+    "request": {
+      "$ref": "#/definitions/InferenceRequest"
+    },
+    "result": {
+      "$ref": "#/definitions/InferenceResult"
+    }
+  },
+  "definitions": {
+    "Capability": {
+      "type": "string",
+      "enum": [
+        "vad",
+        "asr",
+        "speaker",
+        "ocr",
+        "embedding",
+        "structured_generation"
+      ]
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Epochs": {
+      "type": "object",
+      "required": [
+        "deletion",
+        "policy"
+      ],
+      "properties": {
+        "deletion": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "InferenceInput": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "channels",
+            "kind",
+            "offset_ms",
+            "pcm_f32_base64",
+            "sample_rate"
+          ],
+          "properties": {
+            "channels": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            },
+            "offset_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "pcm_f32_base64": {
+              "type": "string"
+            },
+            "sample_rate": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "encoded_base64",
+            "kind",
+            "mime_type"
+          ],
+          "properties": {
+            "encoded_base64": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "image"
+              ]
+            },
+            "mime_type": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "is_query",
+            "kind",
+            "texts"
+          ],
+          "properties": {
+            "is_query": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text_batch"
+              ]
+            },
+            "texts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "output_schema",
+            "text"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "structured_text"
+              ]
+            },
+            "output_schema": true,
+            "text": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "InferenceOutput": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "covered_samples",
+            "kind",
+            "segments"
+          ],
+          "properties": {
+            "covered_samples": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "vad"
+              ]
+            },
+            "segments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SpeechSpan"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "segments"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "asr"
+              ]
+            },
+            "segments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/TranscriptSegment"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "audio_ms",
+            "dimension",
+            "kind",
+            "vector"
+          ],
+          "properties": {
+            "audio_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "dimension": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "speaker"
+              ]
+            },
+            "vector": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "image_height",
+            "image_width",
+            "kind",
+            "lines"
+          ],
+          "properties": {
+            "image_height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "image_width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ocr"
+              ]
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/OcrLine"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dimension",
+            "kind",
+            "token_counts",
+            "vectors"
+          ],
+          "properties": {
+            "dimension": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "embedding"
+              ]
+            },
+            "token_counts": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0.0
+              }
+            },
+            "vectors": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "float"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "kind"
+          ],
+          "properties": {
+            "data": true,
+            "kind": {
+              "type": "string",
+              "enum": [
+                "structured_generation"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "InferenceRequest": {
+      "type": "object",
+      "required": [
+        "capability",
+        "epochs",
+        "input",
+        "input_revision",
+        "model_identity",
+        "request_id",
+        "schema_version",
+        "source",
+        "use_scope"
+      ],
+      "properties": {
+        "capability": {
+          "$ref": "#/definitions/Capability"
+        },
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "input": {
+          "$ref": "#/definitions/InferenceInput"
+        },
+        "input_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        },
+        "model_identity": {
+          "type": "string"
+        },
+        "request_id": {
+          "$ref": "#/definitions/JobId"
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 1.0,
+          "minimum": 1.0
+        },
+        "source": {
+          "$ref": "#/definitions/SourceRef"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        }
+      }
+    },
+    "InferenceResult": {
+      "type": "object",
+      "required": [
+        "epochs",
+        "input_revision",
+        "model_identity",
+        "output",
+        "processing_ms",
+        "request_id",
+        "use_scope",
+        "warnings"
+      ],
+      "properties": {
+        "epochs": {
+          "$ref": "#/definitions/Epochs"
+        },
+        "input_revision": {
+          "$ref": "#/definitions/RevisionRef"
+        },
+        "model_identity": {
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/definitions/InferenceOutput"
+        },
+        "processing_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "request_id": {
+          "$ref": "#/definitions/JobId"
+        },
+        "use_scope": {
+          "$ref": "#/definitions/UseScope"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "JobId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "OcrLine": {
+      "type": "object",
+      "required": [
+        "quadrilateral",
+        "score",
+        "text"
+      ],
+      "properties": {
+        "quadrilateral": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "maxItems": 2,
+            "minItems": 2
+          },
+          "maxItems": 4,
+          "minItems": 4
+        },
+        "score": {
+          "type": "number",
+          "format": "float"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "SpeechSpan": {
+      "type": "object",
+      "required": [
+        "end_sample",
+        "start_sample"
+      ],
+      "properties": {
+        "end_sample": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "start_sample": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "TranscriptSegment": {
+      "type": "object",
+      "required": [
+        "end_ms",
+        "start_ms",
+        "text"
+      ],
+      "properties": {
+        "confidence": {
+          "description": "None means the backend does not provide calibrated confidence.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "end_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "UseScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "long_term"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "run_only"
+              ]
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+[package]
+name = "memoweave-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+fault-injection = ["memoweave-storage/fault-injection"]
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-policy = { path = "../policy" }
+memoweave-storage = { path = "../storage" }
+memoweave-ingestion = { path = "../ingestion" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+rand.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "=0.14.9", default-features = false, features = ["ring", "crypto"] }
+ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
+
+[dev-dependencies]
+tempfile.workspace = true

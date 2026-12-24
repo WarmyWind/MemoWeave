@@ -1,0 +1,131 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "DeviceId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "EntityId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "PortableKind": {
+      "description": "Data migration only. These closed kinds never include policy grants, credentials, profile keys, execution capabilities or biometric vectors.",
+      "enum": [
+        "source",
+        "representation",
+        "entity",
+        "claim",
+        "episode",
+        "outcome",
+        "task",
+        "report",
+        "procedure",
+        "procedure_example"
+      ],
+      "type": "string"
+    },
+    "RevisionId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    },
+    "RevisionRef": {
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      },
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "type": "object"
+    },
+    "SourceRef": {
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      },
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "type": "object"
+    },
+    "StreamId": {
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      },
+      "type": "string"
+    }
+  },
+  "properties": {
+    "body": {
+      "description": "A module-owned serializer emits only the corresponding business DTO. Never serialize a repository, configuration, grant or key container."
+    },
+    "kind": {
+      "$ref": "#/definitions/PortableKind"
+    },
+    "module_id": {
+      "type": "string"
+    },
+    "related_entities": {
+      "items": {
+        "$ref": "#/definitions/EntityId"
+      },
+      "type": "array"
+    },
+    "revision": {
+      "$ref": "#/definitions/RevisionRef"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/definitions/SourceRef"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "body",
+    "kind",
+    "module_id",
+    "related_entities",
+    "revision",
+    "sources"
+  ],
+  "title": "PortableObject",
+  "type": "object"
+}

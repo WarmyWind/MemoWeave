@@ -1,0 +1,13 @@
+CREATE TABLE tsk_tasks(task_id TEXT PRIMARY KEY, current_json TEXT NOT NULL, project_id TEXT, assignee_id TEXT, state TEXT NOT NULL);
+CREATE TABLE tsk_task_history(task_id TEXT NOT NULL, number INTEGER NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY(task_id,number));
+CREATE TABLE tsk_origins(origin_key TEXT PRIMARY KEY, task_id TEXT NOT NULL, source_key TEXT NOT NULL, unit_key TEXT NOT NULL, goal_key TEXT NOT NULL, canonical_family TEXT NOT NULL, origin_json TEXT NOT NULL);
+CREATE INDEX tsk_origins_source ON tsk_origins(source_key,unit_key);
+CREATE INDEX tsk_origins_family ON tsk_origins(canonical_family,goal_key);
+CREATE TABLE tsk_candidates(candidate_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, candidate_json TEXT NOT NULL, candidate_key TEXT NOT NULL UNIQUE);
+CREATE INDEX tsk_candidates_source ON tsk_candidates(source_key);
+CREATE TABLE tsk_operations(operation_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, receipt_json TEXT NOT NULL);
+CREATE TABLE tsk_redirects(old_task_id TEXT PRIMARY KEY, canonical_task_id TEXT NOT NULL);
+CREATE TABLE tsk_association_operations(operation_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, receipt_json TEXT NOT NULL);
+CREATE TABLE tsk_task_merges(old_task_id TEXT PRIMARY KEY, backup_json TEXT NOT NULL);
+CREATE TABLE tsk_merge_sources(old_task_id TEXT NOT NULL, source_key TEXT NOT NULL, PRIMARY KEY(old_task_id,source_key));
+CREATE INDEX tsk_merge_source_keys ON tsk_merge_sources(source_key);

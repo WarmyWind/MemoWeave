@@ -1,0 +1,49 @@
+[package]
+name = "memoweave-app-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-memory-graph = { path = "../memory-graph" }
+memoweave-notifications = { path = "../notifications" }
+memoweave-agent-host = { path = "../agent-host" }
+memoweave-policy = { path = "../policy" }
+memoweave-storage = { path = "../storage" }
+memoweave-job-runtime = { path = "../job-runtime" }
+memoweave-ingestion = { path = "../ingestion" }
+memoweave-speech = { path = "../speech" }
+memoweave-sync = { path = "../sync" }
+memoweave-memory = { path = "../memory" }
+memoweave-identity = { path = "../identity" }
+memoweave-understanding = { path = "../understanding" }
+memoweave-tasks = { path = "../tasks" }
+memoweave-retrieval = { path = "../retrieval" }
+memoweave-reporting = { path = "../reporting" }
+memoweave-execution = { path = "../execution" }
+memoweave-model-gateway = { path = "../model-gateway" }
+memoweave-lifecycle = { path = "../lifecycle" }
+memoweave-procedures = { path = "../procedures" }
+memoweave-desktop = { package = "memoweave-desktop-api", path = "../desktop-api" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
+pinyin.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+memoweave-capture-audio-windows = {path="../capture-audio-windows"}
+memoweave-capture-screen-windows = {path="../capture-screen-windows"}
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
+
+[dev-dependencies]
+memoweave-desktop-host = { package = "memoweave-desktop", path = "../../apps/windows/src-tauri" }
+uuid.workspace = true

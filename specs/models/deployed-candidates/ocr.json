@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "name": "ocr",
+  "capability": "ocr",
+  "source_url": "https://github.com/RapidAI/RapidOCR",
+  "revision": "rapidocr-onnxruntime-wheel:1.4.4",
+  "files": [
+    {
+      "path": "ch_PP-OCRv4_det_infer.onnx",
+      "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+      "bytes": 4745517
+    },
+    {
+      "path": "ch_PP-OCRv4_rec_infer.onnx",
+      "sha256": "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+      "bytes": 10857958
+    },
+    {
+      "path": "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+      "sha256": "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+      "bytes": 585532
+    }
+  ],
+  "license": {
+    "identifier": "Apache-2.0",
+    "source_url": "https://github.com/RapidAI/RapidOCR",
+    "attribution": "PaddleOCR / RapidAI; PP-OCRv4 and mobile direction classifier",
+    "notice_files": [
+      {
+        "path": "PUBLISHER_LICENSE.txt",
+        "sha256": "3e0af25fdd06aa9586ae97adb00ea927ebe5a3805ac77d2d3a81ce5f55693333",
+        "bytes": 11422
+      }
+    ]
+  },
+  "runtime": "onnxruntime-cpu",
+  "conversion_revision": "publisher-graph-artifact-sha256:d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+  "preprocessing_revision": "local-worker-v1-sha256:539f5c3fb0b8984eb51f3dc7f5f152dc0d97616eb071ddf722d32f38ec838ed6",
+  "tokenizer_revision": null,
+  "sample_rate": null,
+  "output_dimension": null,
+  "max_input_tokens": null,
+  "local_only": true
+}

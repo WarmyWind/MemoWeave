@@ -1,0 +1,23 @@
+"""Archive real question attachments and retain the two diagnosed failed checks."""
+from pathlib import Path
+import hashlib,json,re,shutil,subprocess
+ROOT=Path(__file__).resolve().parents[2];OUT=ROOT/'evals/modules/OPS/evidence-progress/question-inputs';OUT.mkdir(parents=True,exist_ok=True)
+def clean(name):return '\n'.join(s for s in (ROOT/'.local'/name).read_text(encoding='utf8',errors='replace').splitlines() if 'LNK4099' not in s and 'sqlcipher_mlock' not in s and 'linker stdout:' not in s)+'\n'
+logs={k:clean(v) for k,v in {'tests.log':'question-inputs-final-tests.log','actual-root.log':'question-inputs-actual.log','clippy.log':'question-inputs-final-clippy.log','native-build.log':'question-inputs-native-build.log','native.log':'question-inputs-native.log','native-regression.log':'question-inputs-native-regression.log','browser.log':'question-inputs-browser.log'}.items()}
+for k,s in logs.items():assert 'test result: FAILED' not in s and 'error[' not in s and '\nerror:' not in s,k
+assert '1 passed; 0 failed' in logs['actual-root.log'] and 'Finished' in logs['clippy.log']
+read=lambda p:json.loads((ROOT/p).read_text(encoding='utf8'));sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+native=read('artifacts/desktop/question-inputs-native.json');regression=read('artifacts/desktop/desktop-root-native.json');browser=read('artifacts/desktop/shell-browser.json');actual=read('artifacts/desktop/question-inputs.json')
+for value,n in [(native,6),(regression,9),(browser,7)]:assert len(value['checks'])==n and all(c['passed'] for c in value['checks']) and not value['page_errors']
+for value in [native,regression]:assert value['binary_sha256']==sha(ROOT/value['binary_file'])==sha(ROOT/'target/debug/memoweave-desktop.exe')
+assert actual['document_count']==2 and actual['persistent_input_rows']==0 and actual['all_three_scopes_closed'] and actual['remaining_run_only_grants']==0 and actual['unknown_and_duplicate_ids_did_not_grant']
+for k,s in logs.items():(OUT/k).write_text(s,encoding='utf8')
+for k,s in [('extension-rejection.log','question-inputs-actual-extension-rejection.log'),('native-close-wait.log','question-inputs-native-close-receipt-wait.log')]: (OUT/k).write_text(clean(s),encoding='utf8')
+for k,v in [('actual-root.json',actual),('native.json',native),('native-regression.json',regression),('browser.json',browser)]:(OUT/k).write_text(json.dumps(v,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
+for name in ['question-inputs-native-selected.png','question-inputs-native-answer.png']:shutil.copyfile(ROOT/'artifacts/desktop'/name,OUT/name)
+paths=['crates/app-runtime/src/chat.rs','crates/app-runtime/src/desktop_question_inputs.rs','crates/app-runtime/src/desktop_imports.rs','crates/app-runtime/src/desktop_root.rs','crates/app-runtime/src/desktop_root_agent.rs','crates/app-runtime/tests/desktop_chat.rs','crates/app-runtime/tests/cases/context_egress.rs','crates/desktop-api/src/lib.rs','apps/windows/src/bridge.ts','apps/windows/src/features/chat/ChatPane.tsx','apps/windows/src/features/chat/QuestionAttachments.tsx','apps/windows/src/features/chat/chat.css','apps/windows/src/features/settings/AgentSettingsPane.tsx','evals/modules/UIW/question-inputs-native.cjs','specs/operations/question-attachments.md','specs/desktop-ui/ipc-allowlist.json']
+(OUT/'source-sha256.json').write_text(json.dumps({p:sha(ROOT/p) for p in paths},indent=2)+'\n',encoding='utf8')
+test=ROOT/'target/debug/deps/desktop_chat-b0986eefffe82fb2.exe';(OUT/'binary-provenance.json').write_text(json.dumps({'native_sha256':native['binary_sha256'],'final_ordinary_test_executable':test.relative_to(ROOT).as_posix(),'final_ordinary_test_executable_sha256':sha(test),'actual_root_precedes_byte_quota_and_parser_identity_refinement':True,'final_native_covers_those_refinements':True,'earlier_actual_test_executable_hash_retained':False},indent=2)+'\n',encoding='utf8')
+boundary=subprocess.run([str(ROOT/'.venv/Scripts/python.exe'),str(ROOT/'tools/contracts/check_boundaries.py')],capture_output=True,encoding='utf8',check=True).stdout;assert not json.loads(boundary)['errors'];(OUT/'boundaries.json').write_text(boundary,encoding='utf8')
+metrics={'ordinary_executions':sum(map(int,re.findall(r'test result: ok\. (\d+) passed;',logs['tests.log']))),'public_document_count':2,'successful_actual_root_questions':1,'actual_native_question_attempts':2,'final_native_checks':6,'native_regression_checks':9,'browser_demo_checks':7,'root_question_sample_ms':actual['elapsed_ms'],**native['metrics'],'MVP_complete':False}
+(OUT/'metrics.json').write_text(json.dumps(metrics,indent=2)+'\n',encoding='utf8');print(json.dumps(metrics))

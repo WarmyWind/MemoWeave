@@ -1,0 +1,77 @@
+{
+  "recorded_at": "2026-11-17",
+  "discovery": "https://skills.sh/",
+  "projects": [
+    {
+      "repository": "https://github.com/earendil-works/pi",
+      "commit": "1f6f319bb28992a40b99c147fffb23b65a23129d",
+      "files": [
+        {
+          "path": "packages/coding-agent/docs/skills.md",
+          "url": "https://raw.githubusercontent.com/earendil-works/pi/1f6f319bb28992a40b99c147fffb23b65a23129d/packages/coding-agent/docs/skills.md",
+          "sha256": "5b9805525b194474ef1fe5455a0917ef15ed7f710aa9bec2eee11879556469e5",
+          "bytes": 4793
+        },
+        {
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/earendil-works/pi/1f6f319bb28992a40b99c147fffb23b65a23129d/LICENSE",
+          "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48",
+          "bytes": 1069,
+          "license_id": "MIT"
+        }
+      ]
+    },
+    {
+      "repository": "https://github.com/anthropics/skills",
+      "commit": "e4bb5d960d87126ff3b3a8af1a104b7db67560ba",
+      "files": [
+        {
+          "path": "skills/docx/SKILL.md",
+          "url": "https://raw.githubusercontent.com/anthropics/skills/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/docx/SKILL.md",
+          "sha256": "895d5aa6c4cd98e4aed4c995d846f056f3549086e79bcd6617afea6014f82288",
+          "bytes": 7488
+        },
+        {
+          "path": "skills/docx/LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/anthropics/skills/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/docx/LICENSE.txt",
+          "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+          "bytes": 11357,
+          "license_id": "Apache-2.0"
+        },
+        {
+          "path": "skills/pdf/SKILL.md",
+          "url": "https://raw.githubusercontent.com/anthropics/skills/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/pdf/SKILL.md",
+          "sha256": "d1c7caf5f35eb7d37877dd7fc33a095037be2b34fb5d2f7f4d43bde3165bb4ee",
+          "bytes": 8058
+        },
+        {
+          "path": "skills/pdf/LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/anthropics/skills/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/pdf/LICENSE.txt",
+          "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+          "bytes": 11357,
+          "license_id": "Apache-2.0"
+        }
+      ]
+    },
+    {
+      "repository": "https://github.com/vercel-labs/agent-browser",
+      "commit": "b06e2533ba9b3823b8a96c859d455cb55f4d7893",
+      "files": [
+        {
+          "path": "skills/agent-browser/SKILL.md",
+          "url": "https://raw.githubusercontent.com/vercel-labs/agent-browser/b06e2533ba9b3823b8a96c859d455cb55f4d7893/skills/agent-browser/SKILL.md",
+          "sha256": "7d46deeb0101e84f8d70fd2e5cd18e3b6017edfb973607ff23e95e22c92ce73e",
+          "bytes": 3306
+        },
+        {
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/vercel-labs/agent-browser/b06e2533ba9b3823b8a96c859d455cb55f4d7893/LICENSE",
+          "sha256": "014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff",
+          "bytes": 10931,
+          "license_id": "Apache-2.0"
+        }
+      ]
+    }
+  ],
+  "use": "Reviewed only. New MemoWeave-specific skills are original text; upstream scripts and instructions are not copied or installed globally."
+}

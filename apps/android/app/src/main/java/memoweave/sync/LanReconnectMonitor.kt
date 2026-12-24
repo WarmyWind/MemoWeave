@@ -1,0 +1,244 @@
+package memoweave.sync
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+internal interface CancellableHandle {
+    fun cancel()
+}
+
+/**
+ * Pure, deterministic state machine for Wi-Fi / LAN reconnect detection & DHCP-settle debouncing.
+ * Separated from Android ConnectivityManager so unit tests verify every transition directly.
+ */
+internal class LanReconnectController(
+    private val debounceMs: Long = DEFAULT_DEBOUNCE_MS,
+    private val minTriggerIntervalMs: Long = DEFAULT_MIN_TRIGGER_INTERVAL_MS,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val scheduleTask: (delayMs: Long, action: () -> Unit) -> CancellableHandle,
+    private val onReconnectReady: () -> Unit,
+) {
+    private val lock = Any()
+    private var activeWifiNetworkKey: String? = null
+    private var pendingHandle: CancellableHandle? = null
+    private var pendingSeq: Long = 0L
+    private var lastTriggerAtMs: Long = Long.MIN_VALUE
+
+    /**
+     * Records the current default network state without triggering an immediate sync
+     * (prevents spurious reconnect triggers on initial callback registration when already on Wi-Fi).
+     */
+    fun seedInitialState(networkKey: String?, hasWifi: Boolean) {
+        synchronized(lock) {
+            activeWifiNetworkKey = if (hasWifi) networkKey else null
+        }
+    }
+
+    fun onNetworkCapabilitiesObserved(networkKey: String, hasWifi: Boolean) {
+        val shouldSchedule: Boolean
+        val scheduledSeq: Long
+        synchronized(lock) {
+            if (!hasWifi) {
+                activeWifiNetworkKey = null
+                pendingSeq++
+                pendingHandle?.cancel()
+                pendingHandle = null
+                return
+            }
+            val previousKey = activeWifiNetworkKey
+            activeWifiNetworkKey = networkKey
+            // Trigger on offline/cellular -> Wi-Fi OR Wi-Fi SSID/network handoff (different Network handle).
+            shouldSchedule = previousKey == null || previousKey != networkKey
+            if (!shouldSchedule) return
+            pendingHandle?.cancel()
+            scheduledSeq = ++pendingSeq
+            pendingHandle = scheduleTask(debounceMs) {
+                fireIfStillPending(scheduledSeq)
+            }
+        }
+    }
+
+    fun onNetworkLost(networkKey: String?) {
+        synchronized(lock) {
+            if (networkKey == null || activeWifiNetworkKey == networkKey) {
+                activeWifiNetworkKey = null
+                pendingSeq++
+                pendingHandle?.cancel()
+                pendingHandle = null
+            }
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            activeWifiNetworkKey = null
+            pendingSeq++
+            pendingHandle?.cancel()
+            pendingHandle = null
+        }
+    }
+
+    private fun fireIfStillPending(seq: Long) {
+        val shouldFire = synchronized(lock) {
+            if (seq != pendingSeq || activeWifiNetworkKey == null) {
+                false
+            } else {
+                pendingHandle = null
+                val now = nowMs()
+                if (lastTriggerAtMs != Long.MIN_VALUE && now - lastTriggerAtMs < minTriggerIntervalMs) {
+                    false
+                } else {
+                    lastTriggerAtMs = now
+                    true
+                }
+            }
+        }
+        if (shouldFire) {
+            onReconnectReady()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_DEBOUNCE_MS = 1_800L
+        const val DEFAULT_MIN_TRIGGER_INTERVAL_MS = 5_000L
+    }
+}
+
+/**
+ * Monitors Android default-network transitions back onto Wi-Fi / LAN and automatically
+ * discovers the paired Desktop (handling DHCP IP relocation) + triggers `SyncCoordinator.syncNow()`
+ * so all offline recordings, timeline notes, and hotwords sync with zero user taps.
+ *
+ * Reference-counted (`acquire`/`release`) so `MainActivity` and `CaptureService` can share one
+ * callback cleanly with zero leaks and zero crashes even if `SecurityException` is thrown by OEM ROMs.
+ */
+object LanReconnectMonitor {
+    private val lock = Any()
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "memoweave-lan-reconnect").apply { isDaemon = true }
+    }
+    private val discoveryExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "memoweave-lan-reconnect-sync").apply { isDaemon = true }
+    }
+
+    private var refCount = 0
+    private var appContext: Context? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var activeCallback: ConnectivityManager.NetworkCallback? = null
+    private var controller: LanReconnectController? = null
+
+    fun acquire(context: Context) {
+        val app = context.applicationContext
+        synchronized(lock) {
+            refCount++
+            appContext = app
+            if (activeCallback != null) return
+            registerLocked(app)
+        }
+    }
+
+    fun release() {
+        synchronized(lock) {
+            if (refCount <= 0) return
+            refCount--
+            if (refCount > 0) return
+            unregisterLocked()
+        }
+    }
+
+    fun register(context: Context) = acquire(context)
+
+    fun unregister() = release()
+
+    private fun registerLocked(app: Context) {
+        val cm = runCatching { app.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val ctrl = LanReconnectController(
+            debounceMs = LanReconnectController.DEFAULT_DEBOUNCE_MS,
+            minTriggerIntervalMs = LanReconnectController.DEFAULT_MIN_TRIGGER_INTERVAL_MS,
+            scheduleTask = { delayMs, action ->
+                val future: ScheduledFuture<*> = scheduler.schedule(action, delayMs, TimeUnit.MILLISECONDS)
+                object : CancellableHandle {
+                    override fun cancel() {
+                        future.cancel(false)
+                    }
+                }
+            },
+            onReconnectReady = {
+                triggerReconnectSync(app)
+            },
+        )
+        runCatching {
+            val currentNet = cm.activeNetwork
+            val caps = currentNet?.let { cm.getNetworkCapabilities(it) }
+            val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            ctrl.seedInitialState(currentNet?.toString(), hasWifi)
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val hasWifi = runCatching {
+                    cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }.getOrDefault(false)
+                if (hasWifi) {
+                    ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = true)
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = hasWifi)
+            }
+
+            override fun onLost(network: Network) {
+                ctrl.onNetworkLost(network.toString())
+            }
+
+            override fun onUnavailable() {
+                ctrl.onNetworkLost(null)
+            }
+        }
+        val registered = runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        if (registered) {
+            connectivityManager = cm
+            activeCallback = callback
+            controller = ctrl
+        } else {
+            ctrl.reset()
+        }
+    }
+
+    private fun unregisterLocked() {
+        val cm = connectivityManager
+        val cb = activeCallback
+        val ctrl = controller
+        connectivityManager = null
+        activeCallback = null
+        controller = null
+        ctrl?.reset()
+        if (cm != null && cb != null) {
+            runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    private fun triggerReconnectSync(app: Context) {
+        if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) return
+        discoveryExecutor.execute {
+            runCatching {
+                val client = NativeSyncClient(app)
+                if (client.paired() == null) return@execute
+                // Proactively discover Desktop on LAN in case Desktop IP changed via DHCP while offline.
+                runCatching { client.tryRelocatePairedHostOnLan(timeoutMs = 2_000L, force = true) }
+                // Unified bidirectional sync: flush offline notes & bookmarks, upload audio, pull receipts & Timeline.
+                SyncCoordinator.syncAllWithDesktop(app, silent = true)
+            }
+        }
+    }
+}

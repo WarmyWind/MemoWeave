@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "product": "MemoWeave",
+  "version": "0.1.0",
+  "state": "validation_candidate",
+  "latest_preview": {
+    "version": "0.1.2",
+    "date": "2026-11-22",
+    "manifest": "artifacts/preview/MemoWeave-0.1.2/manifest.json",
+    "evidence": "evals/modules/OPS/evidence/workspace-release-012/"
+  },
+  "models": "specs/models/supported-combinations.json",
+  "support_matrix": "specs/operations/frozen-support-matrix.json",
+  "android": {
+    "application_id": "org.memoweave.app",
+    "version_code": 1,
+    "minimum_api_level": 31,
+    "target_api_level": 35,
+    "abis": ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"],
+    "unsigned_candidate": {
+      "artifact": "apps/android/app/build/outputs/apk/release/app-release-unsigned.apk",
+      "sha256": "5b303ac2bf1a1d3176cc05940c25d0d3267e176ef771fdeba3bcd9f6af79bf3c",
+      "bytes": 127467397,
+      "audit": "evals/modules/OPS/evidence-progress/android-release-sbom/offline-copy-release-audit.json"
+    },
+    "runtime_sbom": {
+      "format": "CycloneDX 1.6",
+      "evidence": "evals/modules/OPS/evidence-progress/android-release-sbom/android-runtime-sbom.json.gz",
+      "uncompressed_sha256": "587335429a43fc56a3feafb1e54ed2d2832935e55dd2eed973ea19ffd23c1d3c",
+      "schema_validation": "evals/modules/OPS/evidence-progress/android-release-sbom/schema-validation.json",
+      "components": 101,
+      "dependency_edges": 345,
+      "verified_binary_artifacts": 71
+    },
+    "installation": {
+      "target": "clean API 35 x86_64 emulator",
+      "signature": "temporary test v2",
+      "evidence": "evals/modules/OPS/evidence-progress/android-release-sbom/offline-copy-clean-install.json"
+    },
+    "isolated_versioned_installation": {
+      "target": "fresh API 35 x86_64 emulator with release build types",
+      "identity": "org.memoweave.app.upgradelab",
+      "version_codes": [1, 2],
+      "signature": "temporary test v2",
+      "evidence": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/android-install.json"
+    },
+    "remaining_release_checks": ["release_signing", "physical_install", "versioned_upgrade_and_rollback"]
+  },
+  "windows": {
+    "version": "0.1.1",
+    "architecture": "x64",
+    "installer": "NSIS",
+    "installer_configuration": "packaging/windows-candidate.json",
+    "latest_preview": {
+      "version": "0.1.7",
+      "preview_number": 31,
+      "date": "2026-11-25",
+      "artifact": "artifacts/preview/MemoWeave-0.1.7/MemoWeave-Windows-x64-0.1.7-preview-31-setup.exe",
+      "sha256": "4d2dfbf95a2050769ae2a142d06f06bbd59affda84581108a92ea7e36e4ebf27",
+      "bytes": 149473593,
+      "manifest": "artifacts/preview/MemoWeave-0.1.7/manifest.json",
+      "evidence": "artifacts/preview/MemoWeave-0.1.7/verification/"
+    },
+    "workstation_preview": {
+      "version": "0.1.1",
+      "artifact": "artifacts/preview/MemoWeave-Windows-x64-0.1.1-preview-24-setup.exe",
+      "sha256": "327a2f25019fefcf5c5a8c34a244742fb0a019f62350e23b0b7ae693d4c758d8",
+      "bytes": 41967206,
+      "dependencies": "Existing workstation deployment of local workers and model weights",
+      "installation": "evals/modules/OPS/evidence-progress/first-release-preview24/install-native.json",
+      "versioned_installer_rollback": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/windows-workstation-installer-rollback.json",
+      "legacy_profile_schema_upgrade": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/windows-legacy-schema.json"
+    },
+    "unsigned_candidate": {
+      "artifact": "artifacts/preview/MemoWeave-Windows-x64-0.1.1-preview-25-portable-setup.exe",
+      "sha256": "864cc9456c32db99f68c3e885ded3f54f0fbb61e41f81eed578748b5700d73bb",
+      "bytes": 143677430,
+      "program_sha256": "4b94aea8f35eba5bf2287c2b4a457c101b2f114867b497d52b8a9e65ce93c2ae",
+      "archive_audit": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/guarded-standard/nsis-archive-audit.json"
+    },
+    "native_imports": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/guarded-standard/pe-imports.log",
+    "runtime_sbom": {
+      "format": "CycloneDX 1.6",
+      "evidence": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/guarded-standard/windows-x64-candidate-sbom.json.gz",
+      "audit": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/guarded-standard/windows-x64-candidate-sbom-evidence.json",
+      "schema_validation": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/guarded-standard/schema-validation.json",
+      "uncompressed_sha256": "bdc001f94a53c7b89d9b9fbdc836299763ec1f0a7f32f3df7c6982ac7bff867f",
+      "components": 619,
+      "dependency_edges": 1737,
+      "verified_cargo_source_archives": 326,
+      "verified_npm_runtime_lock_entries": 103,
+      "scope": "x64 validation candidate installer, frontend, Pi, Node and app-local Python workers. Model weights are deployed separately."
+    },
+    "bundled_pi": {
+      "pi_version": "1.10.0",
+      "node_version": "22.23.5",
+      "node_sha256": "247e9693d316da9857e44990e5e11709f596f18112251b8026ec6eed80bdf38a",
+      "node_authenticode": "Valid",
+      "node_signer": "OpenJS Foundation",
+      "native_imports": "evals/modules/OPS/evidence-progress/windows-release-sbom/installed-pi/node-pe-imports.log",
+      "files_inventory": "evals/modules/OPS/evidence-progress/windows-release-sbom/installed-pi/pi-runtime-files.json.gz",
+      "inventory_sha256": "2b6a2572a0c097e3f0cdf4251d371677cb7e34d012afc5cb5b90b9e09142c26c",
+      "file_count": 10896,
+      "bytes": 156563403,
+      "installed_npm_package_paths": 88
+    },
+    "webview2_bootstrapper": {
+      "sha256": "cf2f2445fef0c5c14e372045f84998771eeb8bb01d59be4afd00692fa160082e",
+      "authenticode": "Valid",
+      "signer": "Microsoft Corporation"
+    },
+    "development_installation": {
+      "scope": "Historical 0.1.0 portable-worker lab",
+      "artifact_configuration": "release",
+      "installer_identifier": "local.memoweave.desktop.portable-workers-lab",
+      "program_sha256": "870409532e2dcff5d86ca80bf766246520a64e3b124fd6c4ffb907e0068f6d45",
+      "evidence": "evals/modules/OPS/evidence-progress/first-release-preview23/install-upgrade-native.json"
+    },
+    "clean_system_installation": {
+      "target": "Fresh offline Windows 11 IoT Enterprise LTSC x64 evaluation guest, build 26100",
+      "initial_installation": "evals/modules/OPS/evidence-progress/clean-windows-1121/pre-model-installation.json",
+      "functional_replay": "evals/modules/OPS/evidence-progress/clean-windows-1121/model-enabled-installation.json"
+    },
+    "profile_upgrade_and_downgrade_protection": "evals/modules/OPS/evidence-progress/clean-windows-1121/windows-versioned-installation.json",
+    "preview23": "evals/modules/OPS/evidence-progress/first-release-preview23/preview.json",
+    "guarded_portable_validation_candidate": "evals/modules/OPS/evidence-progress/versioned-rollback-1121/guarded-standard/candidate.json",
+    "preview22_portable_candidate": {
+      "installer_sha256": "e52cc0a245837f954c32ab123ec916faba1b1598822eec3afe7e1565d1b6df64",
+      "program_sha256": "3238eba250c7eccad09caf1d4a51b4d168a3e365c3a5d2f399474da8ca6e76c7",
+      "manifest": "evals/modules/OPS/evidence-progress/first-release-preview22-portable/candidate.json",
+      "bundled_model_weights": 0,
+      "signed_for_release": false
+    },
+    "portable_worker_validation": {
+      "scope": "Unsigned lab installation on the development host using the default model-free worker resources and application-local Microsoft C++ runtime",
+      "installer_sha256": "ae8572369c6aeedf11c8a3d005ed5dc3ff439eaf3f726b9f69ca566ffb1a7fc7",
+      "installer_bytes": 143510795,
+      "program_sha256": "35c15cc4f39c14d3da2ad6109f7e1b27ea1fa931925c29ce548721af9d2b6198",
+      "archive_audit": "evals/modules/OPS/evidence-progress/portable-workers/crt-default-nsis-archive-audit.json",
+      "native_installation": "evals/modules/OPS/evidence-progress/portable-workers/crt-default-install.json",
+      "local_model_candidate_installation": "evals/modules/OPS/evidence-progress/portable-workers/crt-lab-install.json",
+      "local_model_candidate_in_place_update": "evals/modules/OPS/evidence-progress/portable-workers/crt-upgrade-replay.json",
+      "runtime_sbom": "evals/modules/OPS/evidence-progress/portable-workers/crt-default-windows-x64-candidate-sbom.json.gz",
+      "uncompressed_sbom_sha256": "158951710cbc3153fe08a5d8e2505907a55fdcce450a6d2cbfa4c206e3a3b2ca",
+      "worker_inventory": "evals/modules/OPS/evidence-progress/portable-workers/crt-default-worker-runtime-files.json.gz",
+      "worker_files": 3928,
+      "bundled_model_weights": 0,
+      "application_local_vc_runtime": {
+        "version": "14.44.35211.0",
+        "libraries": ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"],
+        "evidence": "evals/modules/OPS/evidence-progress/portable-workers/vc-runtime-local-load.json"
+      }
+    },
+    "remaining_release_checks": ["release_signing"]
+  }
+}

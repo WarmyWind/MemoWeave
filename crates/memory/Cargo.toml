@@ -1,0 +1,23 @@
+[package]
+name = "memoweave-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memoweave-domain = { path = "../core-domain" }
+memoweave-policy = { path = "../policy" }
+memoweave-ingestion = { path = "../ingestion" }
+memoweave-storage = { path = "../storage" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

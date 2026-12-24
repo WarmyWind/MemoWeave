@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "name": "embedding",
+  "capability": "embedding",
+  "source_url": "https://huggingface.co/BAAI/bge-small-zh-v1.5/tree/7999e1d3359715c523056ef9478215996d62a620",
+  "revision": "7999e1d3359715c523056ef9478215996d62a620",
+  "files": [
+    {
+      "path": "1_Pooling/config.json",
+      "sha256": "aaa8861589f80c961a03cc86c7eeaef7605c1676b9ab55329d33a304738769c6",
+      "bytes": 190
+    },
+    {
+      "path": "config.json",
+      "sha256": "3853a7979202c348751b753e36f579c41d8da7d36af617d3d907e1fc9b441f2a",
+      "bytes": 776
+    },
+    {
+      "path": "config_sentence_transformers.json",
+      "sha256": "940d5f50db195fa6e5e6a4f122c095f77880de259d74b14a65779ed48bdd7c56",
+      "bytes": 124
+    },
+    {
+      "path": "encoder.onnx",
+      "sha256": "cba0e8ccfb04f6283f78352cdf8c820844ebdd0ad833120f6ec730d7d4f1cebf",
+      "bytes": 94834840
+    },
+    {
+      "path": "model.safetensors",
+      "sha256": "354763b9b1357bc9c44f62c6be2276321081ed2567773608c0d0785b61d5a026",
+      "bytes": 95827648
+    },
+    {
+      "path": "modules.json",
+      "sha256": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+      "bytes": 349
+    },
+    {
+      "path": "sentence_bert_config.json",
+      "sha256": "84e39fda68ccbff05bfa723ae9c0e70e23e2ec373b76e0f8c6e71af72a693cbf",
+      "bytes": 52
+    },
+    {
+      "path": "special_tokens_map.json",
+      "sha256": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+      "bytes": 125
+    },
+    {
+      "path": "tokenizer.json",
+      "sha256": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
+      "bytes": 439125
+    },
+    {
+      "path": "tokenizer_config.json",
+      "sha256": "e6f3b96db926a37d4039995fbf5ad17de158dfb8f6343d607e4dbaad18d75f5a",
+      "bytes": 367
+    },
+    {
+      "path": "vocab.txt",
+      "sha256": "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c",
+      "bytes": 109540
+    }
+  ],
+  "license": {
+    "identifier": "MIT",
+    "source_url": "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+    "attribution": "Beijing Academy of Artificial Intelligence; BGE small zh v1.5",
+    "notice_files": [
+      {
+        "path": "PUBLISHER_LICENSE.txt",
+        "sha256": "587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5",
+        "bytes": 1065
+      }
+    ]
+  },
+  "runtime": "onnxruntime-cpu",
+  "conversion_revision": "controlled-export-script-sha256:94e4acb53a93fb39646a16e6fe41607f75a4b6dce957c4be18744bfc91fe85af",
+  "preprocessing_revision": "local-worker-v1-sha256:539f5c3fb0b8984eb51f3dc7f5f152dc0d97616eb071ddf722d32f38ec838ed6",
+  "tokenizer_revision": "7999e1d3359715c523056ef9478215996d62a620",
+  "sample_rate": null,
+  "output_dimension": 512,
+  "max_input_tokens": 512,
+  "local_only": true
+}

@@ -1,0 +1,137 @@
+[
+  {
+    "from": "awaiting_clarification",
+    "to": "pending",
+    "guard": "ordinary"
+  },
+  {
+    "from": "awaiting_clarification",
+    "to": "cancelled",
+    "guard": "ordinary"
+  },
+  {
+    "from": "pending",
+    "to": "in_progress",
+    "guard": "ordinary"
+  },
+  {
+    "from": "pending",
+    "to": "waiting_others",
+    "guard": "ordinary"
+  },
+  {
+    "from": "pending",
+    "to": "blocked",
+    "guard": "ordinary"
+  },
+  {
+    "from": "pending",
+    "to": "cancelled",
+    "guard": "ordinary"
+  },
+  {
+    "from": "in_progress",
+    "to": "waiting_others",
+    "guard": "ordinary"
+  },
+  {
+    "from": "in_progress",
+    "to": "blocked",
+    "guard": "ordinary"
+  },
+  {
+    "from": "in_progress",
+    "to": "awaiting_acceptance",
+    "guard": "ordinary"
+  },
+  {
+    "from": "in_progress",
+    "to": "cancelled",
+    "guard": "ordinary"
+  },
+  {
+    "from": "waiting_others",
+    "to": "pending",
+    "guard": "ordinary"
+  },
+  {
+    "from": "waiting_others",
+    "to": "in_progress",
+    "guard": "ordinary"
+  },
+  {
+    "from": "waiting_others",
+    "to": "blocked",
+    "guard": "ordinary"
+  },
+  {
+    "from": "waiting_others",
+    "to": "cancelled",
+    "guard": "ordinary"
+  },
+  {
+    "from": "blocked",
+    "to": "pending",
+    "guard": "ordinary"
+  },
+  {
+    "from": "blocked",
+    "to": "in_progress",
+    "guard": "ordinary"
+  },
+  {
+    "from": "blocked",
+    "to": "waiting_others",
+    "guard": "ordinary"
+  },
+  {
+    "from": "blocked",
+    "to": "cancelled",
+    "guard": "ordinary"
+  },
+  {
+    "from": "awaiting_acceptance",
+    "to": "in_progress",
+    "guard": "ordinary"
+  },
+  {
+    "from": "awaiting_acceptance",
+    "to": "cancelled",
+    "guard": "ordinary"
+  },
+  {
+    "from": "pending",
+    "to": "completed",
+    "guard": "completion_evidence"
+  },
+  {
+    "from": "in_progress",
+    "to": "completed",
+    "guard": "completion_evidence"
+  },
+  {
+    "from": "awaiting_acceptance",
+    "to": "completed",
+    "guard": "completion_evidence"
+  },
+  {
+    "from": "pending",
+    "to": "awaiting_acceptance",
+    "guard": "completion_evidence"
+  },
+  {
+    "from": "completed",
+    "to": "awaiting_acceptance",
+    "guard": "explicit_reopen"
+  },
+  {
+    "from": "completed",
+    "to": "pending",
+    "guard": "explicit_reopen"
+  },
+  {
+    "from": "cancelled",
+    "to": "pending",
+    "guard": "explicit_reopen"
+  }
+]

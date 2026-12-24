@@ -1,0 +1,359 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TechnicalRecord",
+  "type": "object",
+  "required": [
+    "counters",
+    "duration_micros",
+    "links",
+    "module",
+    "occurred_ms",
+    "phase",
+    "result",
+    "route",
+    "schema_version",
+    "span_id",
+    "trace_id"
+  ],
+  "properties": {
+    "counters": {
+      "$ref": "#/definitions/Counters"
+    },
+    "duration_micros": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "error_code": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ErrorCode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "links": {
+      "$ref": "#/definitions/Links"
+    },
+    "module": {
+      "$ref": "#/definitions/Module"
+    },
+    "occurred_ms": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "parent_span_id": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "phase": {
+      "$ref": "#/definitions/Phase"
+    },
+    "result": {
+      "$ref": "#/definitions/ResultKind"
+    },
+    "route": {
+      "$ref": "#/definitions/RouteClass"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "span_id": {
+      "$ref": "#/definitions/RunId"
+    },
+    "trace_id": {
+      "$ref": "#/definitions/RunId"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Counters": {
+      "type": "object",
+      "required": [
+        "backlog",
+        "captured_samples",
+        "coverage_gap_ms",
+        "cpu_micros",
+        "input_bytes",
+        "output_bytes",
+        "processed_receipts",
+        "rss_bytes",
+        "stored_receipts"
+      ],
+      "properties": {
+        "backlog": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "captured_samples": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "coverage_gap_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cpu_micros": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "input_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "output_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "processed_receipts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "rss_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "stored_receipts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "invalid_input",
+        "not_authorized",
+        "stale_epoch",
+        "not_found",
+        "source_unavailable",
+        "cancelled",
+        "resource_exhausted",
+        "deadline_exceeded",
+        "conflict",
+        "unsupported",
+        "internal"
+      ]
+    },
+    "EventId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "JobId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "Links": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EventId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposal_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RevisionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retrieval_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SourceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Module": {
+      "type": "string",
+      "enum": [
+        "FND",
+        "STO",
+        "POL",
+        "WAC",
+        "AND",
+        "SYN",
+        "SPC",
+        "IDN",
+        "SCR",
+        "ING",
+        "UND",
+        "MEM",
+        "TSK",
+        "RET",
+        "PRC",
+        "RPT",
+        "EXE",
+        "LIF",
+        "UIW",
+        "MDL",
+        "OPS",
+        "VAL"
+      ]
+    },
+    "Phase": {
+      "type": "string",
+      "enum": [
+        "capture",
+        "encode",
+        "transfer",
+        "ingest",
+        "model",
+        "proposal",
+        "commit",
+        "retrieve",
+        "execute",
+        "verify",
+        "cleanup",
+        "control",
+        "startup"
+      ]
+    },
+    "ResultKind": {
+      "type": "string",
+      "enum": [
+        "started",
+        "returned",
+        "durable",
+        "pending",
+        "rejected",
+        "cancelled",
+        "unknown",
+        "failed"
+      ]
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RouteClass": {
+      "type": "string",
+      "enum": [
+        "none",
+        "local_model",
+        "external_agent",
+        "model_download",
+        "app_update",
+        "lan_sync"
+      ]
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    }
+  }
+}

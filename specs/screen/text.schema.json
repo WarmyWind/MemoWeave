@@ -1,0 +1,320 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ScreenTextDocument",
+  "type": "object",
+  "required": [
+    "blocks",
+    "gaps",
+    "image_height",
+    "image_sha256",
+    "image_width",
+    "input_revision",
+    "operation_id",
+    "parsed_region",
+    "parser_version",
+    "schema_version",
+    "source",
+    "viewport",
+    "window"
+  ],
+  "properties": {
+    "blocks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TextBlock"
+      }
+    },
+    "display_scale": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "float"
+    },
+    "document_zoom": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "float"
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "image_height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "image_sha256": {
+      "type": "string"
+    },
+    "image_width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "input_revision": {
+      "description": "The input image revision, prior to publishing the new representation.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/RevisionRef"
+        }
+      ]
+    },
+    "model_identity": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "operation_id": {
+      "$ref": "#/definitions/JobId"
+    },
+    "parsed_region": {
+      "$ref": "#/definitions/PixelRect"
+    },
+    "parser_version": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "source": {
+      "$ref": "#/definitions/SourceRef"
+    },
+    "viewport": {
+      "$ref": "#/definitions/PixelRect"
+    },
+    "window": {
+      "$ref": "#/definitions/WindowSession"
+    }
+  },
+  "definitions": {
+    "BlockRole": {
+      "type": "string",
+      "enum": [
+        "body",
+        "chrome",
+        "unknown"
+      ]
+    },
+    "DeviceId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "EntityId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "JobId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "PixelRect": {
+      "type": "object",
+      "required": [
+        "height",
+        "left",
+        "top",
+        "width"
+      ],
+      "properties": {
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "left": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "top": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "RevisionId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "RevisionRef": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "number",
+        "revision_id"
+      ],
+      "properties": {
+        "entity_id": {
+          "$ref": "#/definitions/EntityId"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "revision_id": {
+          "$ref": "#/definitions/RevisionId"
+        }
+      }
+    },
+    "RunId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "sequence",
+        "stream_id"
+      ],
+      "properties": {
+        "device_id": {
+          "$ref": "#/definitions/DeviceId"
+        },
+        "sequence": {
+          "description": "Persistently increasing within a stream. Restarting a counter requires a new stream ID.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 0.0
+        },
+        "stream_id": {
+          "$ref": "#/definitions/StreamId"
+        }
+      }
+    },
+    "StreamId": {
+      "type": "string",
+      "format": "uuid",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "TextBlock": {
+      "type": "object",
+      "required": [
+        "block_hash",
+        "bounds",
+        "origin",
+        "physical_bounds",
+        "quadrilateral",
+        "role",
+        "text"
+      ],
+      "properties": {
+        "block_hash": {
+          "type": "string"
+        },
+        "bounds": {
+          "$ref": "#/definitions/PixelRect"
+        },
+        "origin": {
+          "$ref": "#/definitions/VisibleTextOrigin"
+        },
+        "physical_bounds": {
+          "$ref": "#/definitions/PixelRect"
+        },
+        "quadrilateral": {
+          "description": "Coordinates relative to the exact captured image, without resizing.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "maxItems": 2,
+            "minItems": 2
+          },
+          "maxItems": 4,
+          "minItems": 4
+        },
+        "role": {
+          "$ref": "#/definitions/BlockRole"
+        },
+        "score": {
+          "description": "Backend score, not a calibrated probability of business correctness.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "VisibleTextOrigin": {
+      "type": "string",
+      "enum": [
+        "uia_visible_range",
+        "local_ocr"
+      ]
+    },
+    "WindowSession": {
+      "type": "object",
+      "required": [
+        "hwnd",
+        "instance_nonce",
+        "process_created_100ns",
+        "process_id",
+        "session_id"
+      ],
+      "properties": {
+        "hwnd": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "instance_nonce": {
+          "description": "Opaque per-HWND property; destroyed with the original window instance.",
+          "type": "string"
+        },
+        "process_created_100ns": {
+          "description": "FILETIME exceeds JSON's safe-integer range; decimal string on the wire.",
+          "type": "string"
+        },
+        "process_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "session_id": {
+          "$ref": "#/definitions/RunId"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
