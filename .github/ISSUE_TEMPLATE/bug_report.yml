@@ -1,0 +1,16 @@
+name: 问题反馈 (Bug)
+description: 反馈桌面端或手机端遇到的问题、崩溃或异常行为
+labels: ["bug", "user-feedback"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请描述具体现象、操作步骤及预期效果
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏环境信息（可选）
+      placeholder: 版本号、操作系统与运行模式（请勿包含个人隐私数据或密钥）

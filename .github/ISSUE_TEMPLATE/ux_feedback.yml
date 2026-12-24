@@ -1,0 +1,16 @@
+name: 界面与交互体验优化 (UX/UI)
+description: 反馈视觉美感、流畅度、交互动效或排版细节改进建议
+labels: ["ux", "user-feedback"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 体验感受与优化建议
+      placeholder: 请说明涉及页面（对话 / 时间线 / 图谱 / 设置 / 手机端）以及你期望的体验
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏环境信息（可选）
+      placeholder: 版本号、主题模式（浅色/深色）与分辨率

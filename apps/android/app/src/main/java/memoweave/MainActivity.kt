@@ -68,6 +68,8 @@ import memoweave.ui.computeTotalPendingSyncCount
 import memoweave.ui.resolvePairedSyncBannerState
 import memoweave.ui.theme.*
 import memoweave.ui.timeline.resolveDayRollover
+import memoweave.ui.feedback.FeedbackBottomSheet
+import memoweave.ui.feedback.FeedbackSettingsCard
 import memoweave.update.AppUpdateManager
 import memoweave.update.AppUpdateSettingsCard
 
@@ -629,6 +631,16 @@ class MainActivity : ComponentActivity() {
                             )
 
                             val updateState by AppUpdateManager.state.collectAsState()
+                            var feedbackSheetOpen by remember { mutableStateOf(false) }
+                            if (feedbackSheetOpen) {
+                                FeedbackBottomSheet(
+                                    context = this@MainActivity,
+                                    darkTheme = darkTheme,
+                                    paired = sync.paired,
+                                    proactiveEnabled = status.proactiveEnabled,
+                                    onDismiss = { feedbackSheetOpen = false },
+                                )
+                            }
                             AppUpdateSettingsCard(
                                 state = updateState,
                                 onToggleAutoCheck = { AppUpdateManager.setAutoCheckEnabled(this@MainActivity, it) },
@@ -636,6 +648,10 @@ class MainActivity : ComponentActivity() {
                                 onDownloadAndInstall = { AppUpdateManager.downloadAndInstall(this@MainActivity) },
                                 onOpenReleasePage = { AppUpdateManager.openReleasePage(this@MainActivity) },
                                 onDismissVersion = { AppUpdateManager.dismissCurrentVersion(this@MainActivity) },
+                            )
+
+                            FeedbackSettingsCard(
+                                onOpenFeedback = { feedbackSheetOpen = true },
                             )
 
                             Card(

@@ -14,6 +14,7 @@ import {AppUpdatePushBanner} from './components/AppUpdatePushBanner';
 import {SlimOnboardingBanner} from './components/SlimOnboardingBanner';
 import {WindowControls} from './components/ui/WindowControls';
 import {DesktopCloseDialog} from './features/source-controls/DesktopCloseDialog';
+import {FeedbackModal} from './features/feedback/FeedbackModal';
 import {useAppAutoUpdate} from './features/updates/useAppAutoUpdate';
 import {
   appearanceTokens,
@@ -86,7 +87,7 @@ function App(){
  const refreshViewScope=useCallback(()=>setViewScopeRevision(n=>n+1),[]);
  const evidenceRevision=settingsRevision+dataRestrictionRevision,viewerRevision=evidenceRevision+viewScopeRevision;
  const [timelineTab,setTimelineTab]=useState<'records'|'observations'|'reports'>('records');
- const [taskDrawerOpen,setTaskDrawerOpen]=useState(false),[captureHubOpen,setCaptureHubOpen]=useState(false),[notificationsOpen,setNotificationsOpen]=useState(false),[searchOpen,setSearchOpen]=useState(false);
+ const [taskDrawerOpen,setTaskDrawerOpen]=useState(false),[captureHubOpen,setCaptureHubOpen]=useState(false),[notificationsOpen,setNotificationsOpen]=useState(false),[searchOpen,setSearchOpen]=useState(false),[feedbackOpen,setFeedbackOpen]=useState(false);
  const [chatDraftPrompt,setChatDraftPrompt]=useState<{nonce:number;text:string}|null>(null),[focusedTask,setFocusedTask]=useState<string|null>(null);
  const [folderImportTrigger,setFolderImportTrigger]=useState<FolderImportTriggerRequest|null>(null),[audioAttributionOpenNonce,setAudioAttributionOpenNonce]=useState(0),[graphChatContext,setGraphChatContext]=useState<GraphChatContextRequest|null>(null);
  const [date,setDate]=useState(''),[error,setError]=useState(''),[calendar,setCalendar]=useState(false),[targetCursor,setTargetCursor]=useState<string|null>(null);
@@ -378,6 +379,18 @@ function App(){
 
  return <><Toaster key={toastAtTop?'toast-top':'toast-bottom'} position={toastAtTop?'top-center':'bottom-center'} offset={toastOnGraph?56:(toastOnChat?8:18)} expand={false} visibleToasts={1} theme={effectiveTheme} toastOptions={{duration:2800}}/><div className="app">
   <DesktopCloseDialog/>
+  <FeedbackModal
+   open={feedbackOpen}
+   onClose={()=>setFeedbackOpen(false)}
+   diagnosticsInput={{
+    appVersion:polling.runtimeStatus?.app_version,
+    distributionMode:polling.runtimeStatus?.distribution_mode,
+    appearanceMode:effectiveTheme,
+    fontSizePx:appearance.font_size_px,
+    memoryReady,
+    proactiveAudioEnabled:Boolean(polling.audioStatus?.proactive_enabled),
+   }}
+  />
   <AppSidebar
    settings={settings} onboardingOpen={onboarding.open} page={page} settingsTarget={settingsTarget}
    status={status} audioStatus={polling.audioStatus} recentAudioActivities={polling.recentAudioActivities} perceptionStatus={polling.perceptionStatus}
@@ -406,6 +419,7 @@ function App(){
    onOpenTask={openTask}
    onNotificationsOpenChange={setNotificationsOpen}
    onNotificationAction={action=>{rememberTimeline();if(action==='open_conversation'){setPage('chat');setSettings(false)}else if(action==='open_tasks'){setTaskDrawerOpen(true)}else setSettings(true)}}
+   onOpenFeedback={()=>setFeedbackOpen(true)}
    onToggleSettingsGear={()=>{if(settings){setSettings(false);return}openSettings(settingsTarget)}}
   />
   <main className={notificationsOpen?'with-notifications':undefined}>
@@ -422,7 +436,7 @@ function App(){
    {settings?<Suspense fallback={<div className="workspace-loading">加载中…</div>}><SettingsWorkspace status={status} audioStatus={polling.audioStatus} recentAudioActivities={polling.recentAudioActivities} memoryReady={memoryReady} revision={settingsRevision} target={settingsTarget} targetNonce={settingsNonce} onTarget={setSettingsTarget}
      refresh={polling.refreshStatus} modelChanged={refreshViewScope} guide={onboarding} appearance={appearance} onAppearance={handleAppearanceChange}
      onGuide={()=>{setSettings(false);void onboarding.start()}} onClose={()=>{setSettings(false);polling.refreshCaptureStatus()}} onStartFolderImport={()=>void startConversationalFolderImport()} onOpenEvent={openTimelineEvent} onOpenGraphNode={openGraphNode} onOpenAudioAttribution={openAudioAttributionInChat}
-     appVersion={polling.runtimeStatus?.app_version} updaterConfigured={polling.runtimeStatus?.updater_configured} autoUpdate={autoUpdate}/></Suspense>
+     appVersion={polling.runtimeStatus?.app_version} updaterConfigured={polling.runtimeStatus?.updater_configured} autoUpdate={autoUpdate} onOpenFeedback={()=>setFeedbackOpen(true)}/></Suspense>
    :onboarding.open?<Suspense fallback={<div className="workspace-loading">加载中…</div>}><OnboardingPanel guide={onboarding} connected={!!status?.core_ready&&status.mode==='local'} memoryEnabled={memoryReady} refreshRevision={settingsRevision} onChanged={polling.refreshStatus} onModelChanged={refreshViewScope} onNavigate={t=>{if(t==='settings')openSettings('capture');else{rememberTimeline();setSettings(false);setPage(t)}}} onStartFolderImport={()=>void startConversationalFolderImport()}/></Suspense>:page==='timeline'?<section className="timeline">
     {timelineTab==='reports'?<Suspense fallback={<div className="workspace-loading">加载中…</div>}><ReportPane key={reportTarget??'catalogue'} initialReport={reportTarget} connected={!!status?.core_ready&&status.mode==='local'&&memoryReady} restrictionRevision={dataRestrictionRevision} refreshRevision={reportRefreshRevision} onEvent={id=>{setTarget(id);setTimelineTab('records');setPage('timeline')}} onConversation={openConversation}/></Suspense>
      :timelineTab==='observations'?<div className="timeline-body is-observations"><article className="reading"><div className="reading-inner"><Suspense fallback={<div className="workspace-loading">加载中…</div>}><ObservationPane onReviewSaved={refreshViewScope} initialEpisode={observationTarget} connected={!!status?.core_ready&&status.mode==='local'&&memoryReady} refreshRevision={evidenceRevision+observationRefreshRevision} onOpenCaptureSettings={()=>openSettings('capture')}/></Suspense></div></article></div>

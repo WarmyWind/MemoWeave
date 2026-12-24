@@ -1,3 +1,4 @@
+import {MessageSquarePlus} from 'lucide-react';
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {request,type AudioKnowledgeActivity,type AudioStatus,type Status} from '../../bridge';
 import {InlineAlert} from '../../components/ui/InlineAlert';
@@ -70,6 +71,7 @@ type Props = {
  appVersion?: string | null;
  updaterConfigured?: boolean;
  autoUpdate?: AppAutoUpdateController;
+ onOpenFeedback?: () => void;
 };
 
 const INNER_SPOTLIGHT_TARGETS = new Set<SettingsTarget>([
@@ -115,6 +117,7 @@ export function SettingsWorkspace({
  appVersion = null,
  updaterConfigured = false,
  autoUpdate,
+ onOpenFeedback,
 }: Props) {
  const group = targets[target];
  const activeSubTarget = resolveSettingsSubTarget(target);
@@ -416,6 +419,25 @@ export function SettingsWorkspace({
          autoUpdate={autoUpdate}
         />
        </div>
+       {onOpenFeedback && (
+        <div className="bkp-card" data-testid="settings-feedback-card" style={{marginTop:12}}>
+         <div className="bkp-card-head">
+          <div className="bkp-card-title-group">
+           <strong className="bkp-card-title">
+            <MessageSquarePlus size={14} aria-hidden="true"/>
+            用户体验反馈
+           </strong>
+           <small>提交问题反馈、界面体验优化或功能建议；支持 GitHub Issues 预填与免登录中转，绝不上传个人记忆数据。</small>
+          </div>
+          <div className="bkp-head-right">
+           <button type="button" className="btn-secondary bkp-action-btn" onClick={onOpenFeedback}>
+            <MessageSquarePlus size={13} aria-hidden="true"/>
+            <span>提交反馈</span>
+           </button>
+          </div>
+         </div>
+        </div>
+       )}
       </div>
      )}
      {activeSubTarget==='theme'&&(

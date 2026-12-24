@@ -1,8 +1,10 @@
-"""Generate unified Windows + Android `latest.json` and optionally publish to GitHub Releases.
+"""Generate unified Windows + Android `latest.json` and publish Full + Slim + APK to GitHub Releases.
 
 Stdlib-only Python (zero third-party dependencies).
-Targets `WarmyWind/MemoWeave` by default so both Windows Desktop and Android Companion
-auto-checkers receive new release notifications immediately after publishing.
+Uses clean ASCII GitHub Release asset filenames (`MemoWeave_<ver>_x64-setup.exe`,
+`MemoWeave_<ver>_x64-slim-setup.exe`, `MemoWeave_<androidVer>_android-arm64-v8a.apk`)
+so GitHub never rewrites non-ASCII characters in download URLs and `latest.json`
+matches GitHub's CDN URLs byte-for-byte.
 """
 
 import argparse
@@ -10,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -34,6 +38,38 @@ def read_android_version_info(gradle_file: Path = ANDROID_GRADLE) -> tuple[str |
     m_name = re.search(r'versionName\s*=\s*"([^"]+)"', text)
     m_code = re.search(r'versionCode\s*=\s*(\d+)', text)
     return (m_name.group(1).strip() if m_name else None, int(m_code.group(1)) if m_code else None)
+
+
+def canonical_ascii_asset_name(kind: str, version: str, android_version: str | None = None) -> str:
+    if kind == 'full':
+        return f'MemoWeave_{version}_x64-setup.exe'
+    if kind == 'slim':
+        return f'MemoWeave_{version}_x64-slim-setup.exe'
+    if kind == 'android':
+        av = (android_version or version).strip()
+        return f'MemoWeave_{av}_android-arm64-v8a.apk'
+    raise ValueError(f'Unknown asset kind: {kind}')
+
+
+def resolve_github_token() -> str:
+    for env_key in ('GITHUB_TOKEN', 'GH_TOKEN'):
+        val = (os.environ.get(env_key) or '').strip()
+        if val:
+            return val
+    gh_bin = shutil.which('gh')
+    if gh_bin:
+        proc = subprocess.run(
+            [gh_bin, 'auth', 'token'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    return ''
 
 
 def _github_json(method: str, url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
@@ -63,26 +99,40 @@ def _github_json(method: str, url: str, token: str, payload: dict | None = None)
         return err.code, body
 
 
-def _upload_asset(upload_url_template: str, token: str, asset_path: Path, asset_name: str | None = None) -> dict:
+def _upload_asset(upload_url_template: str, token: str, asset_path: Path, asset_name: str) -> dict:
     base = upload_url_template.split('{', 1)[0]
-    name = asset_name or asset_path.name
-    url = f'{base}?name={urllib.parse.quote(name)}'
-    content_type = 'application/json' if name.endswith('.json') else 'application/octet-stream'
-    data = asset_path.read_bytes()
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method='POST',
-        headers={
-            'Accept': 'application/vnd.github+json',
-            'Authorization': f'Bearer {token}',
-            'Content-Type': content_type,
-            'Content-Length': str(len(data)),
-            'User-Agent': 'MemoWeave-Release-Publisher/1.0',
-        },
-    )
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        return json.loads(resp.read().decode('utf-8', errors='replace'))
+    url = f'{base}?name={urllib.parse.quote(asset_name)}'
+    content_type = 'application/json' if asset_name.endswith('.json') else 'application/octet-stream'
+    size_bytes = asset_path.stat().st_size
+    with asset_path.open('rb') as stream:
+        req = urllib.request.Request(
+            url,
+            data=stream,
+            method='POST',
+            headers={
+                'Accept': 'application/vnd.github+json',
+                'Authorization': f'Bearer {token}',
+                'Content-Type': content_type,
+                'Content-Length': str(size_bytes),
+                'User-Agent': 'MemoWeave-Release-Publisher/1.0',
+            },
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return json.loads(resp.read().decode('utf-8', errors='replace'))
+
+
+def _stage_ascii_copy(src: Path, staging_dir: Path, target_name: str) -> Path:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    dst = staging_dir / target_name
+    if src.resolve() == dst.resolve():
+        return dst
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return dst
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -95,22 +145,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--installer', type=Path, default=None, help='Full Windows NSIS installer path')
     parser.add_argument('--slim-installer', type=Path, default=None, help='Slim Windows NSIS installer path')
     parser.add_argument('--android-apk', type=Path, default=None, help='Android arm64-v8a release APK path')
-    parser.add_argument('--output-dir', type=Path, default=ROOT / '.local/release-staging', help='Staging output directory for latest.json')
-    parser.add_argument('--publish', action='store_true', help='Create/update GitHub Release and upload assets (requires GITHUB_TOKEN or GH_TOKEN)')
+    parser.add_argument('--output-dir', type=Path, default=ROOT / '.local/release-staging', help='Staging output directory for ASCII assets & latest.json')
+    parser.add_argument('--publish', action='store_true', help='Create/update GitHub Release and upload Full + Slim + APK + latest.json')
     args = parser.parse_args(argv)
 
     version = (args.version or '').strip() or grf.read_app_version()
     tag = (args.tag or '').strip() or f'v{version}'
     notes = args.notes_file.read_text(encoding='utf-8-sig') if args.notes_file else args.notes
-    full_path, slim_path = args.installer, args.slim_installer
-    if full_path is None and slim_path is None:
-        full_path, slim_path = grf.discover_installers(version)
-    apk_path = args.android_apk if args.android_apk is not None else (DEFAULT_APK if DEFAULT_APK.is_file() else None)
+    full_src, slim_src = args.installer, args.slim_installer
+    if full_src is None and slim_src is None:
+        full_src, slim_src = grf.discover_installers(version)
+    apk_src = args.android_apk if args.android_apk is not None else (DEFAULT_APK if DEFAULT_APK.is_file() else None)
     android_ver, android_code = read_android_version_info()
 
+    assets_dir = args.output_dir / tag
+    staged_full = _stage_ascii_copy(full_src, assets_dir, canonical_ascii_asset_name('full', version)) if full_src and full_src.is_file() else None
+    staged_slim = _stage_ascii_copy(slim_src, assets_dir, canonical_ascii_asset_name('slim', version)) if slim_src and slim_src.is_file() else None
+    staged_apk = _stage_ascii_copy(apk_src, assets_dir, canonical_ascii_asset_name('android', version, android_ver)) if apk_src and apk_src.is_file() else None
+
     download_base = f'https://github.com/{args.repo}/releases/download/{tag}'
-    feed_path = args.output_dir / 'latest.json'
-    summary_path = args.output_dir / 'release-summary.json'
+    feed_path = assets_dir / 'latest.json'
+    summary_path = assets_dir / 'release-summary.json'
 
     has_sign_key = bool(
         (os.environ.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_FILE') or '').strip()
@@ -118,9 +173,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     summary = grf.generate_release_feed(
         version=version,
-        installer=full_path,
-        slim_installer=slim_path,
-        android_apk=apk_path,
+        installer=staged_full,
+        slim_installer=staged_slim,
+        android_apk=staged_apk,
         android_version=android_ver,
         android_version_code=android_code,
         download_base_url=download_base,
@@ -131,12 +186,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if not args.publish:
-        print(json.dumps({'mode': 'staged_only', 'tag': tag, 'feed': str(feed_path), 'summary': summary}, ensure_ascii=False, indent=2))
+        print(json.dumps({'mode': 'staged_only', 'tag': tag, 'staging_dir': str(assets_dir), 'feed': str(feed_path), 'summary': summary}, ensure_ascii=False, indent=2))
         return 0
 
-    token = (os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN') or '').strip()
+    token = resolve_github_token()
     if not token:
-        print('ERROR: --publish requires GITHUB_TOKEN or GH_TOKEN environment variable.', file=sys.stderr)
+        print('ERROR: --publish requires GITHUB_TOKEN / GH_TOKEN env var or `gh auth login`.', file=sys.stderr)
         return 2
 
     api_base = f'https://api.github.com/repos/{args.repo}/releases'
@@ -145,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         code, rel = _github_json('POST', api_base, token, {
             'tag_name': tag,
             'name': f'MemoWeave {tag}',
-            'body': notes or f'MemoWeave {tag} release',
+            'body': notes or f'MemoWeave {tag} (Windows Desktop v{version} + Android Companion v{android_ver or version})',
             'draft': False,
             'prerelease': False,
         })
@@ -155,18 +210,15 @@ def main(argv: list[str] | None = None) -> int:
 
     upload_tpl = rel['upload_url']
     existing_assets = {a['name']: a['id'] for a in rel.get('assets', [])}
-    to_upload = [feed_path]
-    for p in (full_path, slim_path, apk_path):
-        if p is not None and p.is_file():
-            to_upload.append(p)
+    to_upload = [p for p in (staged_full, staged_slim, staged_apk, feed_path) if p is not None and p.is_file()]
 
     uploaded = []
     for asset in to_upload:
         old_id = existing_assets.get(asset.name)
         if old_id is not None:
             _github_json('DELETE', f'{api_base}/assets/{old_id}', token)
-        res = _upload_asset(upload_tpl, token, asset)
-        uploaded.append({'name': asset.name, 'url': res.get('browser_download_url')})
+        res = _upload_asset(upload_tpl, token, asset, asset.name)
+        uploaded.append({'name': asset.name, 'size': res.get('size'), 'url': res.get('browser_download_url')})
 
     print(json.dumps({'mode': 'published', 'tag': tag, 'release_url': rel.get('html_url'), 'uploaded': uploaded}, ensure_ascii=False, indent=2))
     return 0

@@ -346,6 +346,7 @@
 /* Smooth modal / dialog entrance + frosted backdrop */
 dialog.project-correction[open],
 dialog.desktop-close-dialog[open],
+dialog.feedback-dialog[open],
 .quick-search-dialog,
 .kb-modal-dialog {
   animation: mw-dialog-pop 220ms var(--mw-ease-spring);
@@ -720,6 +721,211 @@ dialog::backdrop {
 .rdist-auto-push-copy small {
   font-size: 12px;
   color: var(--muted);
+}
+
+/* Precision Aero Feedback Modal & Sidebar Quick Trigger */
+.rail-feedback-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--nav-ink);
+  flex: none;
+}
+.rail-feedback-btn:hover {
+  background: var(--nav-hover);
+  color: var(--ink);
+}
+dialog.feedback-dialog {
+  width: min(540px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  background: var(--aero-glass-strong);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: var(--ink);
+  box-shadow: var(--aero-rim-inset), 0 20px 52px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+}
+dialog.feedback-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.feedback-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.feedback-dialog-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.feedback-dialog-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--accent-soft), var(--aero-weave-soft));
+  border: 1px solid color-mix(in srgb, var(--accent-fill) 24%, var(--border-subtle));
+  color: var(--accent);
+  flex: none;
+}
+.feedback-dialog-head h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0;
+}
+.feedback-dialog-head p {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 2px 0 0;
+  line-height: 1.45;
+}
+.feedback-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 18px;
+  overflow-y: auto;
+}
+.feedback-cat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.feedback-cat-pill {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.feedback-cat-pill:hover {
+  border-color: var(--border-default);
+  color: var(--ink);
+}
+.feedback-cat-pill.is-active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-fill) 45%, var(--border-default));
+  color: var(--accent);
+  font-weight: 600;
+}
+.feedback-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.feedback-field > span {
+  font-weight: 500;
+}
+.feedback-field input,
+.feedback-field textarea,
+.feedback-relay-body input {
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--control-border);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
+  resize: vertical;
+}
+.feedback-field input:focus,
+.feedback-field textarea:focus,
+.feedback-relay-body input:focus {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2.5px var(--accent-soft);
+  outline: none;
+}
+.feedback-privacy-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+}
+.feedback-privacy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.feedback-privacy-copy {
+  display: grid;
+  gap: 2px;
+}
+.feedback-privacy-copy strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.feedback-privacy-copy small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.feedback-diag-preview {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--paper);
+  border: 1px solid var(--border-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.feedback-relay-body {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.feedback-relay-body small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.feedback-inline-warn {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warning-surface);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+  font-size: 12.5px;
+}
+.feedback-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+.feedback-dialog-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* ==================== 8. Reduced Motion Accessibility ==================== */

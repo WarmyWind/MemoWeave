@@ -1,0 +1,9 @@
+name = "memoweave-feedback-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+GITHUB_REPO = "WarmyWind/MemoWeave"
+
+# Set secret once before `npx wrangler deploy`:
+#   npx wrangler secret put GITHUB_TOKEN

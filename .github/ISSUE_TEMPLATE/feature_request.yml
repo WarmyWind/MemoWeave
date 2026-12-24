@@ -1,0 +1,11 @@
+name: 功能建议 (Feature Request)
+description: 提出对织记新功能、主动感知或工作流改进的想法
+labels: ["enhancement", "user-feedback"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 使用场景与功能建议
+      placeholder: 请描述你希望解决的场景及期待的功能形态
+    validations:
+      required: true
