@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.error
@@ -51,11 +52,36 @@ def canonical_ascii_asset_name(kind: str, version: str, android_version: str | N
     raise ValueError(f'Unknown asset kind: {kind}')
 
 
+def _ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    try:
+        import certifi  # type: ignore[import-not-found]
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            ctx.load_verify_locations(cafile=cafile)
+    except Exception:
+        pass
+    return ctx
+
+
 def resolve_github_token() -> str:
     for env_key in ('GITHUB_TOKEN', 'GH_TOKEN'):
         val = (os.environ.get(env_key) or '').strip()
         if val:
             return val
+    if os.name == 'nt':
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment') as key:
+                for env_key in ('GITHUB_TOKEN', 'GH_TOKEN'):
+                    try:
+                        val, _ = winreg.QueryValueEx(key, env_key)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+                    except FileNotFoundError:
+                        continue
+        except Exception:
+            pass
     gh_bin = shutil.which('gh')
     if gh_bin:
         proc = subprocess.run(
@@ -87,7 +113,7 @@ def _github_json(method: str, url: str, token: str, payload: dict | None = None)
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
             raw = resp.read().decode('utf-8', errors='replace')
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as err:
@@ -99,26 +125,100 @@ def _github_json(method: str, url: str, token: str, payload: dict | None = None)
         return err.code, body
 
 
-def _upload_asset(upload_url_template: str, token: str, asset_path: Path, asset_name: str) -> dict:
+def _delete_asset_by_name(api_base: str, tag: str, token: str, asset_name: str) -> None:
+    code, rel = _github_json('GET', f'{api_base}/tags/{urllib.parse.quote(tag)}', token)
+    if code != 200:
+        return
+    for item in rel.get('assets', []):
+        if item.get('name') == asset_name and item.get('id') is not None:
+            _github_json('DELETE', f'{api_base}/assets/{item["id"]}', token)
+
+
+def _upload_asset_curl(url: str, token: str, asset_path: Path, content_type: str) -> dict:
+    curl_bin = shutil.which('curl.exe') or shutil.which('curl')
+    if not curl_bin:
+        raise FileNotFoundError('curl not found')
+    # Pass Authorization header via stdin (-K -) so token never appears in argv/process list.
+    cfg_lines = [
+        f'header = "Authorization: Bearer {token}"',
+        'header = "Accept: application/vnd.github+json"',
+        f'header = "Content-Type: {content_type}"',
+        'header = "User-Agent: MemoWeave-Release-Publisher/1.0"',
+    ]
+    cmd = [
+        curl_bin,
+        '--silent',
+        '--show-error',
+        '--fail-with-body',
+        '--http1.1',
+        '--keepalive-time', '30',
+        '--connect-timeout', '30',
+        '--max-time', '1800',
+        '-X', 'POST',
+        '-K', '-',
+        '--data-binary', f'@{asset_path}',
+        url,
+    ]
+    proc = subprocess.run(
+        cmd,
+        input='\n'.join(cfg_lines) + '\n',
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:400]
+        if '403' in detail:
+            detail += ' (check that GITHUB_TOKEN has Repository permission: Contents = Read and write)'
+        raise RuntimeError(f'curl upload failed (rc={proc.returncode}): {detail}')
+    return json.loads(proc.stdout)
+
+
+def _upload_asset(
+    upload_url_template: str,
+    token: str,
+    asset_path: Path,
+    asset_name: str,
+    *,
+    api_base: str | None = None,
+    tag: str | None = None,
+) -> dict:
     base = upload_url_template.split('{', 1)[0]
     url = f'{base}?name={urllib.parse.quote(asset_name)}'
     content_type = 'application/json' if asset_name.endswith('.json') else 'application/octet-stream'
     size_bytes = asset_path.stat().st_size
-    with asset_path.open('rb') as stream:
-        req = urllib.request.Request(
-            url,
-            data=stream,
-            method='POST',
-            headers={
-                'Accept': 'application/vnd.github+json',
-                'Authorization': f'Bearer {token}',
-                'Content-Type': content_type,
-                'Content-Length': str(size_bytes),
-                'User-Agent': 'MemoWeave-Release-Publisher/1.0',
-            },
-        )
-        with urllib.request.urlopen(req, timeout=600) as resp:
-            return json.loads(resp.read().decode('utf-8', errors='replace'))
+    use_curl = size_bytes >= 10 * 1024 * 1024 and bool(shutil.which('curl.exe') or shutil.which('curl'))
+    last_err: Exception | None = None
+    for attempt in range(1, 4):
+        if attempt > 1 and api_base and tag:
+            _delete_asset_by_name(api_base, tag, token, asset_name)
+        try:
+            if use_curl:
+                return _upload_asset_curl(url, token, asset_path, content_type)
+            with asset_path.open('rb') as stream:
+                req = urllib.request.Request(
+                    url,
+                    data=stream,
+                    method='POST',
+                    headers={
+                        'Accept': 'application/vnd.github+json',
+                        'Authorization': f'Bearer {token}',
+                        'Content-Type': content_type,
+                        'Content-Length': str(size_bytes),
+                        'User-Agent': 'MemoWeave-Release-Publisher/1.0',
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=900, context=_ssl_context()) as resp:
+                    return json.loads(resp.read().decode('utf-8', errors='replace'))
+        except Exception as exc:
+            last_err = exc
+            if attempt < 3:
+                import time
+                time.sleep(3 * attempt)
+    assert last_err is not None
+    raise last_err
 
 
 def _stage_ascii_copy(src: Path, staging_dir: Path, target_name: str) -> Path:
@@ -217,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         old_id = existing_assets.get(asset.name)
         if old_id is not None:
             _github_json('DELETE', f'{api_base}/assets/{old_id}', token)
-        res = _upload_asset(upload_tpl, token, asset, asset.name)
+        res = _upload_asset(upload_tpl, token, asset, asset.name, api_base=api_base, tag=tag)
         uploaded.append({'name': asset.name, 'size': res.get('size'), 'url': res.get('browser_download_url')})
 
     print(json.dumps({'mode': 'published', 'tag': tag, 'release_url': rel.get('html_url'), 'uploaded': uploaded}, ensure_ascii=False, indent=2))
