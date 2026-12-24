@@ -99,39 +99,51 @@ def resolve_github_token() -> str:
 
 
 def _github_json(method: str, url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+    import time
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            'Accept': 'application/vnd.github+json',
-            'Authorization': f'Bearer {token}',
-            'User-Agent': 'MemoWeave-Release-Publisher/1.0',
-            'X-GitHub-Api-Version': '2022-11-28',
-            **({'Content-Type': 'application/json'} if data is not None else {}),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
-            raw = resp.read().decode('utf-8', errors='replace')
-            return resp.status, (json.loads(raw) if raw.strip() else {})
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode('utf-8', errors='replace')
+    last_exc: Exception | None = None
+    for attempt in range(1, 5):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                'Accept': 'application/vnd.github+json',
+                'Authorization': f'Bearer {token}',
+                'User-Agent': 'MemoWeave-Release-Publisher/1.0',
+                'X-GitHub-Api-Version': '2022-11-28',
+                **({'Content-Type': 'application/json'} if data is not None else {}),
+            },
+        )
         try:
-            body = json.loads(raw) if raw.strip() else {}
-        except Exception:
-            body = {'raw': raw}
-        return err.code, body
+            with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+                raw = resp.read().decode('utf-8', errors='replace')
+                return resp.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode('utf-8', errors='replace')
+            try:
+                body = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                body = {'raw': raw}
+            return err.code, body
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(2 * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _delete_asset_by_name(api_base: str, tag: str, token: str, asset_name: str) -> None:
-    code, rel = _github_json('GET', f'{api_base}/tags/{urllib.parse.quote(tag)}', token)
-    if code != 200:
-        return
-    for item in rel.get('assets', []):
-        if item.get('name') == asset_name and item.get('id') is not None:
-            _github_json('DELETE', f'{api_base}/assets/{item["id"]}', token)
+    try:
+        code, rel = _github_json('GET', f'{api_base}/tags/{urllib.parse.quote(tag)}', token)
+        if code != 200:
+            return
+        for item in rel.get('assets', []):
+            if item.get('name') == asset_name and item.get('id') is not None:
+                _github_json('DELETE', f'{api_base}/assets/{item["id"]}', token)
+    except Exception:
+        pass
 
 
 def _upload_asset_curl(url: str, token: str, asset_path: Path, content_type: str) -> dict:
@@ -139,11 +151,14 @@ def _upload_asset_curl(url: str, token: str, asset_path: Path, content_type: str
     if not curl_bin:
         raise FileNotFoundError('curl not found')
     # Pass Authorization header via stdin (-K -) so token never appears in argv/process list.
+    # Use -T (--upload-file) with -X POST so curl streams large installers from disk
+    # instead of buffering 400+ MiB into RAM like --data-binary.
     cfg_lines = [
         f'header = "Authorization: Bearer {token}"',
         'header = "Accept: application/vnd.github+json"',
         f'header = "Content-Type: {content_type}"',
         'header = "User-Agent: MemoWeave-Release-Publisher/1.0"',
+        'header = "Expect:"',
     ]
     cmd = [
         curl_bin,
@@ -155,10 +170,10 @@ def _upload_asset_curl(url: str, token: str, asset_path: Path, content_type: str
         '--speed-limit', '10240',
         '--speed-time', '60',
         '--connect-timeout', '30',
-        '--max-time', '900',
+        '--max-time', '1200',
         '-X', 'POST',
         '-K', '-',
-        '--data-binary', f'@{asset_path}',
+        '-T', str(asset_path),
         url,
     ]
     proc = subprocess.run(
@@ -216,6 +231,7 @@ def _upload_asset(
                     return json.loads(resp.read().decode('utf-8', errors='replace'))
         except Exception as exc:
             last_err = exc
+            print(f'[retry] {asset_name} attempt {attempt}/3 failed: {exc}', flush=True)
             if attempt < 3:
                 import time
                 time.sleep(3 * attempt)
@@ -329,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     upload_tpl = rel['upload_url']
-    existing_assets = {a['name']: a['id'] for a in rel.get('assets', [])}
+    existing_assets = {a['name']: a for a in rel.get('assets', [])}
     full_name = canonical_ascii_asset_name('full', version)
     preserve_existing_feed = (
         args.ci_preserve_full
@@ -350,11 +366,21 @@ def main(argv: list[str] | None = None) -> int:
 
     uploaded = []
     for asset in to_upload:
-        mb = asset.stat().st_size / (1024 * 1024)
+        size_bytes = asset.stat().st_size
+        mb = size_bytes / (1024 * 1024)
+        old = existing_assets.get(asset.name)
+        if (
+            old is not None
+            and asset.name != 'latest.json'
+            and old.get('state') == 'uploaded'
+            and old.get('size') == size_bytes
+        ):
+            print(f'[skip] {asset.name} already uploaded ({size_bytes} B)', flush=True)
+            uploaded.append({'name': asset.name, 'size': old.get('size'), 'url': old.get('browser_download_url')})
+            continue
         print(f'[upload] {asset.name} ({mb:.2f} MiB)...', flush=True)
-        old_id = existing_assets.get(asset.name)
-        if old_id is not None:
-            _github_json('DELETE', f'{api_base}/assets/{old_id}', token)
+        if old is not None and old.get('id') is not None:
+            _github_json('DELETE', f'{api_base}/assets/{old["id"]}', token)
         res = _upload_asset(upload_tpl, token, asset, asset.name, api_base=api_base, tag=tag)
         print(f'[uploaded] {asset.name} ({res.get("size")} B)', flush=True)
         uploaded.append({'name': asset.name, 'size': res.get('size'), 'url': res.get('browser_download_url')})
