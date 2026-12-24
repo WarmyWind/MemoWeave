@@ -43,6 +43,8 @@ jobs:
           cache: npm
           cache-dependency-path: apps/windows/package-lock.json
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
       - uses: Swatinem/rust-cache@v2
       - name: Install Windows frontend dependencies
         shell: bash
