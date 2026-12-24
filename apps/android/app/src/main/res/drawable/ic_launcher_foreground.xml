@@ -3,10 +3,10 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- MemoWeave (织记) crisp white woven emblem centered in adaptive safe zone -->
+    <!-- Exact original V5 8-segment deep-navy (#2F5278) woven emblem centered in adaptive safe zone -->
     <path
-        android:pathData="M34,27L74,67M28,37L66,75M28,55L48,75M56,27L76,47M74,27L34,67M80,37L42,75M80,55L60,75M52,27L32,47"
-        android:strokeWidth="5.4"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round" />
+        android:pathData="M36,26L80,70M26,36L70,80M26,56L52,82M56,26L82,52M72,26L28,70M82,36L38,80M82,56L56,82M52,26L26,52"
+        android:strokeWidth="5.8"
+        android:strokeColor="#FF2F5278"
+        android:strokeLineCap="butt" />
 </vector>

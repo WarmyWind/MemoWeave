@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  MessageSquarePlus,
   Pencil,
   Pin,
   Search,
@@ -83,7 +82,6 @@ export function AppSidebar({
   onOpenTask,
   onNotificationsOpenChange,
   onNotificationAction,
-  onOpenFeedback,
   onToggleSettingsGear,
 }: {
   settings: boolean;
@@ -124,7 +122,6 @@ export function AppSidebar({
   onOpenTask: (id: string) => void;
   onNotificationsOpenChange: (open: boolean) => void;
   onNotificationAction: (action: string) => void;
-  onOpenFeedback?: () => void;
   onToggleSettingsGear: () => void;
 }) {
   const activeSettingsGroup = settingsGroupForTarget(settingsTarget);
@@ -560,18 +557,6 @@ export function AppSidebar({
             connected={!!status?.core_ready && (status.mode === 'local' || status.mode === 'ui_contract')}
             onAction={onNotificationAction}
           />
-          {onOpenFeedback && (
-            <button
-              type="button"
-              className="rail-feedback-btn"
-              title="用户体验反馈"
-              aria-label="用户体验反馈"
-              data-testid="sidebar-feedback-btn"
-              onClick={onOpenFeedback}
-            >
-              <MessageSquarePlus size={15} strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          )}
           <button
             type="button"
             className={`gear${settings ? ' selected' : ''}`}

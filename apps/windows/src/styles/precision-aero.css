@@ -14,61 +14,65 @@
   --mw-dur-mid: 240ms;
   --mw-dur-slow: 300ms;
 
-  /* Precision Aero Light Material Tokens */
+  /* Precision Aero Light Material Tokens (Faithfully aligned with grill-me A+C Fusion) */
   --aero-weave: #0D9488;
-  --aero-weave-soft: rgba(13, 148, 136, 0.12);
-  --aero-accent-glow: color-mix(in srgb, var(--accent-fill) 24%, transparent);
-  --aero-outer-bg: linear-gradient(145deg, #E8EEF8 0%, #EEF2F8 48%, #E6F3F1 100%);
-  --aero-sidebar-bg: rgba(248, 250, 253, 0.74);
-  --aero-island-bg: rgba(255, 255, 255, 0.96);
-  --aero-glass-bg: rgba(255, 255, 255, 0.80);
-  --aero-glass-strong: rgba(255, 255, 255, 0.88);
-  --aero-rim-inset: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --aero-weave-soft: rgba(13, 148, 136, 0.13);
+  --aero-accent-glow: color-mix(in srgb, var(--accent-fill) 28%, transparent);
+  --aero-outer-bg: linear-gradient(138deg, #D9E5FA 0%, #E6EEF9 46%, #D4EEEB 100%);
+  --aero-sidebar-bg: rgba(242, 247, 254, 0.68);
+  --aero-island-bg: rgba(255, 255, 255, 0.92);
+  --aero-glass-bg: rgba(255, 255, 255, 0.72);
+  --aero-glass-strong: rgba(255, 255, 255, 0.86);
+  --aero-surface-tint: rgba(241, 245, 252, 0.78);
+  --aero-rim-inset: inset 0 1px 0 rgba(255, 255, 255, 0.96);
   --aero-island-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.96),
-    0 1px 2px rgba(15, 23, 42, 0.05),
-    0 10px 28px rgba(30, 58, 138, 0.065);
-  --aero-card-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    0 1px 3px rgba(15, 23, 42, 0.04),
-    0 6px 16px rgba(15, 23, 42, 0.045);
-  --aero-card-hover-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.98),
-    0 4px 12px rgba(15, 23, 42, 0.06),
-    0 10px 24px rgba(59, 102, 245, 0.08);
+    0 1px 2px rgba(15, 23, 42, 0.055),
+    0 12px 32px rgba(30, 58, 138, 0.085);
+  --aero-card-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    0 1px 3px rgba(15, 23, 42, 0.045),
+    0 6px 18px rgba(30, 58, 138, 0.055);
+  --aero-card-hover-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.99),
+    0 4px 14px rgba(15, 23, 42, 0.065),
+    0 10px 26px rgba(59, 102, 245, 0.11);
   --aero-hero-aura:
-    radial-gradient(520px circle at 50% -6%, color-mix(in srgb, var(--accent-fill) 9%, transparent), transparent 68%),
-    radial-gradient(360px circle at 78% 8%, rgba(13, 148, 136, 0.07), transparent 64%);
-  --aero-composer-fade: linear-gradient(to top, rgba(255, 255, 255, 0.96) 56%, rgba(255, 255, 255, 0));
-  --aero-island-gap: 7px;
-  --aero-island-radius: 12px;
+    radial-gradient(640px 280px at 46% -8%, color-mix(in srgb, var(--accent-fill) 13%, transparent), transparent 70%),
+    radial-gradient(460px 240px at 84% 4%, rgba(13, 148, 136, 0.11), transparent 66%),
+    radial-gradient(380px 220px at 14% 12%, rgba(99, 102, 241, 0.065), transparent 68%);
+  --aero-composer-fade: linear-gradient(to top, rgba(255, 255, 255, 0.94) 56%, rgba(255, 255, 255, 0));
+  --aero-island-gap: 8px;
+  --aero-island-radius: 13px;
 }
 
 :root[data-appearance-mode="dark"] {
   --aero-weave: #2DD4BF;
-  --aero-weave-soft: rgba(45, 212, 191, 0.14);
-  --aero-accent-glow: color-mix(in srgb, var(--accent-fill) 36%, transparent);
-  --aero-outer-bg: linear-gradient(145deg, #080B13 0%, #0C101C 52%, #08151A 100%);
-  --aero-sidebar-bg: rgba(13, 17, 29, 0.74);
-  --aero-island-bg: rgba(17, 21, 33, 0.93);
-  --aero-glass-bg: rgba(21, 27, 43, 0.78);
-  --aero-glass-strong: rgba(22, 28, 45, 0.88);
-  --aero-rim-inset: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --aero-weave-soft: rgba(45, 212, 191, 0.16);
+  --aero-accent-glow: color-mix(in srgb, var(--accent-fill) 38%, transparent);
+  --aero-outer-bg: linear-gradient(138deg, #070A13 0%, #0C1222 50%, #071820 100%);
+  --aero-sidebar-bg: rgba(12, 17, 30, 0.72);
+  --aero-island-bg: rgba(16, 21, 34, 0.90);
+  --aero-glass-bg: rgba(20, 27, 44, 0.74);
+  --aero-glass-strong: rgba(22, 29, 47, 0.86);
+  --aero-surface-tint: rgba(255, 255, 255, 0.055);
+  --aero-rim-inset: inset 0 1px 0 rgba(255, 255, 255, 0.11);
   --aero-island-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 14px 36px rgba(0, 0, 0, 0.52);
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 16px 40px rgba(0, 0, 0, 0.56);
   --aero-card-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.075),
-    0 2px 6px rgba(0, 0, 0, 0.28),
-    0 8px 20px rgba(0, 0, 0, 0.24);
+    inset 0 1px 0 rgba(255, 255, 255, 0.085),
+    0 2px 6px rgba(0, 0, 0, 0.30),
+    0 8px 22px rgba(0, 0, 0, 0.28);
   --aero-card-hover-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.13),
-    0 8px 24px rgba(0, 0, 0, 0.42),
-    0 0 0 1px color-mix(in srgb, var(--accent-fill) 30%, transparent);
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 8px 26px rgba(0, 0, 0, 0.45),
+    0 0 0 1px color-mix(in srgb, var(--accent-fill) 34%, transparent);
   --aero-hero-aura:
-    radial-gradient(540px circle at 50% -6%, color-mix(in srgb, var(--accent-fill) 13%, transparent), transparent 68%),
-    radial-gradient(380px circle at 78% 10%, rgba(45, 212, 191, 0.085), transparent 64%);
-  --aero-composer-fade: linear-gradient(to top, rgba(17, 21, 33, 0.97) 56%, rgba(17, 21, 33, 0));
+    radial-gradient(680px 300px at 46% -8%, color-mix(in srgb, var(--accent-fill) 19%, transparent), transparent 70%),
+    radial-gradient(480px 260px at 84% 4%, rgba(45, 212, 191, 0.125), transparent 66%),
+    radial-gradient(380px 220px at 14% 12%, rgba(99, 102, 241, 0.095), transparent 68%);
+  --aero-composer-fade: linear-gradient(to top, rgba(16, 21, 34, 0.95) 56%, rgba(16, 21, 34, 0));
 }
 
 /* ==================== 1. Sculpted Floating Workspace Island ==================== */
@@ -88,20 +92,78 @@
 .rail {
   border-radius: var(--aero-island-radius);
   background: var(--aero-sidebar-bg) !important;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--border-subtle) !important;
-  box-shadow: var(--aero-rim-inset);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(59, 102, 245, 0.11) !important;
+  box-shadow: var(--aero-rim-inset), 0 4px 16px rgba(30, 58, 138, 0.045);
   transition: background-color 240ms ease, border-color 240ms ease;
+}
+:root[data-appearance-mode="dark"] .rail {
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  box-shadow: var(--aero-rim-inset), 0 8px 24px rgba(0, 0, 0, 0.34);
 }
 
 .app > main {
+  position: relative;
+  isolation: isolate;
   border-radius: var(--aero-island-radius);
   background: var(--aero-island-bg) !important;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid rgba(15, 23, 42, 0.09);
   box-shadow: var(--aero-island-shadow);
   overflow: hidden;
   transition: background-color 240ms ease, border-color 240ms ease, box-shadow 260ms ease;
+}
+:root[data-appearance-mode="dark"] .app > main {
+  border-color: rgba(255, 255, 255, 0.095);
+}
+/* Universal Precision Aero Indigo + Weave Teal top ambient glow across ALL pages */
+.app > main::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--aero-hero-aura);
+  pointer-events: none;
+  z-index: 0;
+}
+.app > main > .top,
+.app > main > .timeline,
+.app > main > .memory-graph,
+.app > main > .dialogue,
+.app > main > .settings-workspace,
+.app > main > .onboarding-panel,
+.app > main > .app-update-push-banner,
+.app > main > .slim-onboarding-banner {
+  position: relative;
+  z-index: 1;
+}
+
+/* Transparent inner workspace shells so the floating island aura shines cleanly through */
+.timeline,
+.timeline-body,
+.timeline-body .reading,
+.dialogue.chat-pane,
+.chat-shell-main,
+.chat-empty-stage,
+.settings-workspace {
+  background: transparent !important;
+}
+.tl-subbar,
+.settings-drag-bar,
+.section-label,
+.graph-footer-bar {
+  background: var(--aero-glass-bg) !important;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.sources-drawer {
+  background: var(--aero-glass-strong) !important;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: -6px 0 24px rgba(15, 23, 42, 0.05);
+}
+.sources-drawer .source-card {
+  background: var(--paper);
+  box-shadow: var(--aero-card-shadow);
 }
 
 /* Align bottom-left NotificationCenter neatly above the floating island edge */
@@ -115,10 +177,17 @@
   box-shadow: var(--aero-rim-inset), var(--shadow-lg);
 }
 
-/* Brand weave icon subtly tinted with Indigo -> Teal precision feel */
-.rail .brand svg {
+/* White Porcelain A brand emblem keeps its authentic porcelain & woven indigo palette */
+.rail .brand svg:not(.brand-porcelain-emblem) {
   color: var(--accent) !important;
   opacity: 0.96 !important;
+}
+.brand-porcelain-emblem {
+  width: 22px !important;
+  height: 22px !important;
+  flex: none;
+  border-radius: 5px;
+  filter: drop-shadow(0 1px 2px rgba(30, 58, 138, 0.14));
 }
 .brand-name {
   font-weight: 600 !important;
@@ -237,21 +306,27 @@
   left: 0;
   right: 0;
   top: 0;
-  border-radius: 8px;
-  background: var(--paper);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--aero-card-shadow);
+  border-radius: 9px;
+  background: #FFFFFF;
+  border: 1px solid rgba(59, 102, 245, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    0 2px 8px rgba(30, 58, 138, 0.085),
+    0 1px 2px rgba(15, 23, 42, 0.04);
   pointer-events: none;
   z-index: 0;
 }
 :root[data-appearance-mode="dark"] .rail-nav-sliding .mw-sliding-pill-vertical {
-  background: rgba(255, 255, 255, 0.085);
-  border-color: rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.095);
+  border-color: rgba(104, 142, 255, 0.26);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 4px 14px rgba(0, 0, 0, 0.36);
 }
 .rail-nav-sliding > button {
   position: relative;
   z-index: 1;
-  border-radius: 8px;
+  border-radius: 9px;
 }
 .rail-nav-sliding > button.selected {
   background: transparent !important;
@@ -260,6 +335,23 @@
 }
 .rail-nav-sliding > button.selected svg {
   color: var(--accent);
+  filter: drop-shadow(0 0 6px var(--aero-accent-glow));
+}
+
+/* Search & Capture Hub secondary pills inside translucent frosted sidebar */
+.rail-search {
+  background: var(--aero-surface-tint) !important;
+  border: 1px solid var(--border-subtle) !important;
+  box-shadow: var(--aero-rim-inset);
+}
+.rail-search:hover {
+  background: var(--paper) !important;
+  border-color: color-mix(in srgb, var(--accent-fill) 24%, var(--border-subtle)) !important;
+}
+.capture-hub-trigger {
+  background: var(--aero-surface-tint);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--aero-rim-inset);
 }
 
 /* Horizontal sliding pills keep buttons above pill without duplicating solid background */
@@ -401,11 +493,7 @@ dialog::backdrop {
   position: relative;
 }
 .chat-empty-stage::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--aero-hero-aura);
-  pointer-events: none;
+  display: none;
 }
 .chat-empty-unit {
   position: relative;
@@ -723,21 +811,7 @@ dialog::backdrop {
   color: var(--muted);
 }
 
-/* Precision Aero Feedback Modal & Sidebar Quick Trigger */
-.rail-feedback-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  color: var(--nav-ink);
-  flex: none;
-}
-.rail-feedback-btn:hover {
-  background: var(--nav-hover);
-  color: var(--ink);
-}
+/* Precision Aero Feedback Modal */
 dialog.feedback-dialog {
   width: min(540px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);

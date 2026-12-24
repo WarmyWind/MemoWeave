@@ -252,7 +252,19 @@ export type BackupDistAction =
       mode: string;
       custom_prefix?: string;
       probe_now?: boolean;
+    }
+  | {
+      kind: 'open_local_source_file';
+      path: string;
+      reveal_only?: boolean;
     };
+
+export interface LocalSourceFileOpenResult {
+  opened: boolean;
+  resolved_path: string;
+  from_archive: boolean;
+  message: string;
+}
 
 export type BackupDistView =
   | { kind: 'encrypted_backup_created'; backup: EncryptedBackupReceipt }
@@ -277,4 +289,11 @@ export type BackupDistView =
   | { kind: 'runtime_hydration_progress'; progress: RuntimeHydrationProgress }
   | { kind: 'app_update_checked'; result: AppUpdateCheckResult }
   | { kind: 'app_update_installed'; result: AppUpdateInstallResult }
-  | { kind: 'download_mirror_status'; status: DownloadMirrorStatus };
+  | { kind: 'download_mirror_status'; status: DownloadMirrorStatus }
+  | {
+      kind: 'local_source_file_opened';
+      opened: boolean;
+      resolved_path: string;
+      from_archive: boolean;
+      message: string;
+    };

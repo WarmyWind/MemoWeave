@@ -1527,6 +1527,55 @@ impl SourceStore {
         let meta: crate::import_selection::BatchFileSelection = serde_json::from_str(raw).ok()?;
         meta.modified_at
     }
+
+    /// Finds the most recent authorized active source whose `display_name` matches
+    /// the given exact path/label (or normalized slash / leaf name fallback).
+    pub fn find_active_by_display_name(
+        &self,
+        target: &str,
+        scope: &UseScope,
+    ) -> Option<SourceRecord> {
+        let needle = target.trim();
+        if needle.is_empty() || *scope != UseScope::LongTerm {
+            return None;
+        }
+        let norm_needle = needle.replace('\\', "/");
+        let leaf_needle = norm_needle.rsplit('/').next().unwrap_or(&norm_needle);
+        let rows = self
+            .reader
+            .query(|db| {
+                db.query_map(
+                    "SELECT current_json FROM ing_sources ORDER BY recorded_ms DESC LIMIT 4000",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .ok()?;
+        let mut leaf_candidate: Option<SourceRecord> = None;
+        for raw in rows {
+            let Ok(rec) = decode::<SourceRecord>(&raw) else {
+                continue;
+            };
+            if rec.lifecycle != SourceLifecycle::Active {
+                continue;
+            }
+            let rec_norm = rec.display_name.trim().replace('\\', "/");
+            if rec_norm == norm_needle || rec_norm.eq_ignore_ascii_case(&norm_needle) {
+                if let Ok(cur) = self.current(&rec.source, scope) {
+                    return Some(cur);
+                }
+            } else if leaf_candidate.is_none() {
+                let rec_leaf = rec_norm.rsplit('/').next().unwrap_or(&rec_norm);
+                if !leaf_needle.is_empty()
+                    && (rec_leaf == leaf_needle || rec_leaf.eq_ignore_ascii_case(leaf_needle))
+                    && let Ok(cur) = self.current(&rec.source, scope)
+                {
+                    leaf_candidate = Some(cur);
+                }
+            }
+        }
+        leaf_candidate
+    }
 }
 
 pub fn binary_retention_migration() -> Migration {

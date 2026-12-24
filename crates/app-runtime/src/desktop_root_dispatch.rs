@@ -791,6 +791,21 @@ impl DesktopCore for DesktopRoot {
                     opened: crate::desktop_llm::open_external_url(url)?,
                 });
             }
+            DesktopAction::OpenLocalSourceFile { path, reveal_only } => {
+                let outcome = crate::local_file_open::open_local_source_file(
+                    &self.kb,
+                    &self.modules.sources,
+                    self.profile.directory(),
+                    path,
+                    reveal_only.unwrap_or(false),
+                )?;
+                return Ok(DesktopView::LocalSourceFileOpened {
+                    opened: outcome.opened,
+                    resolved_path: outcome.resolved_path,
+                    from_archive: outcome.from_archive,
+                    message: outcome.message,
+                });
+            }
             DesktopAction::GetPerceptionPolicy {} => {
                 return Ok(DesktopView::PerceptionPolicy {
                     policy: self.perception.policy(),

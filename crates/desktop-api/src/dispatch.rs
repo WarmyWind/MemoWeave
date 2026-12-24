@@ -289,6 +289,13 @@ pub fn dispatch(
         DesktopAction::OpenExternalUrl { url } if !valid_external_https_url(url) => {
             return Err(error("invalid_url", "仅允许打开安全的 HTTPS 外部链接。"));
         }
+        DesktopAction::OpenLocalSourceFile { path, .. }
+            if path.trim().is_empty()
+                || path.len() > 4096
+                || path.chars().any(char::is_control) =>
+        {
+            return Err(error("invalid_path", "文件路径无效。"));
+        }
         DesktopAction::StartPiOauthLogin { provider, .. }
         | DesktopAction::LogoutPiProvider { provider }
             if provider.trim().is_empty() || provider.len() > 64 =>

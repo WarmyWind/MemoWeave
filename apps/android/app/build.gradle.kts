@@ -31,8 +31,8 @@ android {
         applicationId = "org.memoweave.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 31
-        versionName = "0.1.31"
+        versionCode = 32
+        versionName = "0.1.32"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["applicationLabel"] = "织记"
     }

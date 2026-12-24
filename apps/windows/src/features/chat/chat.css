@@ -265,7 +265,7 @@
 }
 
 .sources-drawer {
-  width: 360px;
+  width: 332px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -357,6 +357,82 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
+}
+.source-card-title.is-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+.source-card-title.is-link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.source-card-title.is-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.source-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle, var(--line));
+}
+.source-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, var(--line));
+  background: var(--paper);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.source-open-btn:hover:enabled {
+  background: var(--surface);
+  border-color: var(--border-default, var(--control-border));
+  color: var(--ink);
+}
+.source-open-btn.is-primary {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-fill) 28%, var(--border-subtle, var(--line)));
+  color: var(--accent);
+}
+.source-open-btn.is-primary:hover:enabled {
+  background: color-mix(in srgb, var(--accent-fill) 18%, var(--paper));
+  border-color: color-mix(in srgb, var(--accent-fill) 48%, var(--border-subtle, var(--line)));
+}
+.source-card-status {
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: var(--surface);
+  color: var(--muted);
+}
+.source-card-status[data-tone="ok"] {
+  background: var(--positive-surface);
+  color: var(--positive);
+}
+.source-card-status[data-tone="info"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.source-card-status[data-tone="warn"] {
+  background: var(--warning-surface);
+  color: var(--warning);
 }
 .source-id-chip {
   flex: none;
@@ -648,7 +724,14 @@
 .builtin-method-inputs legend { color: var(--muted); padding: 0 4px; font-size: 13px; }
 .builtin-method-form .builtin-method-period { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
 .builtin-method-form button[type=submit] { margin-top: 8px; }
-.composer-footer { display: flex; align-items: center; justify-content: flex-start; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); min-width: 0; }
+.composer-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); min-width: 0; }
+.composer-footer > button,
+.composer-footer > .ui-select-trigger,
+.composer-footer .composer-folder-btn,
+.composer-footer .composer-mode-trigger {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .composer-footer .composer-send-controls,
 .builtin-compose-actions .composer-send-controls,
 .composer-footer > .composer-send,

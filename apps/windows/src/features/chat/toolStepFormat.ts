@@ -3,6 +3,8 @@ import type { CodexToolStep } from '../../bridge';
 export const MEMOWEAVE_TOOL_LABELS: Record<string, string> = {
   memoweave_search_memory: '检索记忆',
   memoweave_query_kg: '查询知识图谱',
+  memoweave_kb_query: '查询知识图谱',
+  memoweave_kb_search: '检索记忆',
   memoweave_filter_timeline: '按时间筛选',
   memoweave_get_source_slice: '读取来源片段',
   memoweave_list_visual_sources: '检索视觉截图',
@@ -17,7 +19,7 @@ const CLI_SUBCMD_LABELS: Record<string, string> = {
 };
 
 const MEMOWEAVE_TOOL_RE =
-  /^(?:(?:调用工具|工具步骤)\s*[:：]\s*)?(?:(?:mcp__)?memoweave_kb(?:__|[:/.]))?(memoweave_(?:search_memory|query_kg|filter_timeline|get_source_slice|list_visual_sources))(?:\s*[:：]\s*(.+))?$/i;
+  /^(?:(?:调用工具|工具步骤)\s*[:：]\s*)?(?:MCP\s+Tool\s+)?(?:(?:mcp__)?memoweave_kb(?:__|[:/.]))?(memoweave_(?:search_memory|query_kg|kb_query|kb_search|filter_timeline|get_source_slice|list_visual_sources))(?:\s*[:：·\-]\s*(.+))?$/i;
 
 const KB_CLI_RE =
   /memoweave_kb_cli\.py["']?\s+(search-memory|query-kg|filter-timeline|get-source-slice|list-visual-sources)\b([\s\S]*)$/i;
@@ -28,25 +30,46 @@ function extractCliArg(tail: string, flag: string): string {
   return (m?.[1] || m?.[2] || m?.[3] || '').trim();
 }
 
-function clampHeadline(text: string, rawFallback: string | null = null): { headline: string; raw: string | null } {
-  if (text.length > 88) {
-    return { headline: `${text.slice(0, 88)}…`, raw: rawFallback ?? text };
-  }
-  return { headline: text, raw: rawFallback };
+export interface FormattedToolStep {
+  headline: string;
+  actionLabel: string;
+  inputDetail: string | null;
+  outputDetail: string | null;
+  raw: string | null;
 }
 
-export function formatToolStepSummary(step: CodexToolStep): { headline: string; raw: string | null } {
+function splitActionAndDetails(combined: string, rawFallback: string | null = null): FormattedToolStep {
+  const arrowIdx = combined.indexOf(' → ');
+  const left = (arrowIdx >= 0 ? combined.slice(0, arrowIdx) : combined).trim();
+  const outputDetail = arrowIdx >= 0 ? combined.slice(arrowIdx + 3).trim() || null : null;
+  const dotIdx = left.indexOf(' · ');
+  const colonIdx = left.indexOf('：');
+  let actionLabel = left;
+  let inputDetail: string | null = null;
+  if (dotIdx > 0) {
+    actionLabel = left.slice(0, dotIdx).trim();
+    inputDetail = left.slice(dotIdx + 3).trim() || null;
+  } else if (colonIdx > 0 && colonIdx <= 12) {
+    actionLabel = left.slice(0, colonIdx).trim();
+    inputDetail = left.slice(colonIdx + 1).trim() || null;
+  }
+  const headline = combined.length > 92 ? `${combined.slice(0, 92)}…` : combined;
+  const raw = rawFallback ?? (combined.length > 92 ? combined : null);
+  return { headline, actionLabel, inputDetail, outputDetail, raw };
+}
+
+export function formatToolStepSummary(step: CodexToolStep): FormattedToolStep {
   const kind = (step.kind || '').trim();
   const kindLabel = MEMOWEAVE_TOOL_LABELS[kind.toLowerCase()];
   const raw = (step.summary || '').trim();
-  if (!raw) return { headline: kindLabel || kind || '工具调用', raw: null };
+  if (!raw) return splitActionAndDetails(kindLabel || kind || '工具调用', null);
 
   const toolMatch = MEMOWEAVE_TOOL_RE.exec(raw);
   if (toolMatch) {
-    const label = MEMOWEAVE_TOOL_LABELS[toolMatch[1].toLowerCase()];
+    const label = MEMOWEAVE_TOOL_LABELS[toolMatch[1].toLowerCase()] || toolMatch[1];
     const detail = (toolMatch[2] || '').trim();
     const combined = detail ? `${label} · ${detail}` : label;
-    return clampHeadline(combined);
+    return splitActionAndDetails(combined, raw !== combined ? raw : null);
   }
 
   const cliMatch = KB_CLI_RE.exec(raw);
@@ -59,28 +82,28 @@ export function formatToolStepSummary(step: CodexToolStep): { headline: string; 
     const range = dFrom || dTo ? `${dFrom || '…'}~${dTo || '…'}` : '';
     const detail = [q, range].filter(Boolean).join(' ');
     const combined = detail ? `${label} · ${detail}` : label;
-    return clampHeadline(combined, raw);
+    return splitActionAndDetails(combined, raw);
   }
 
   if (kindLabel) {
     const unescaped = raw.replace(/\\\\/g, '\\');
     const combined = unescaped.startsWith(kindLabel) ? unescaped : `${kindLabel} · ${unescaped}`;
-    return clampHeadline(combined);
+    return splitActionAndDetails(combined);
   }
 
   const psMatch = /powershell(?:\.exe)?["']?\s+(?:-[a-zA-Z]+\s+)*-Command\s+["']?(.+?)["']?$/i.exec(raw);
   if (psMatch) {
     const inner = psMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
     const short = inner.length > 76 ? `${inner.slice(0, 76)}…` : inner;
-    return { headline: short, raw: raw !== short ? raw : null };
+    return splitActionAndDetails(short, raw !== short ? raw : null);
   }
 
   const cmdMatch = /cmd(?:\.exe)?["']?\s+\/c\s+(.+)$/i.exec(raw);
   if (cmdMatch) {
     const inner = cmdMatch[1].trim();
     const short = inner.length > 76 ? `${inner.slice(0, 76)}…` : inner;
-    return { headline: short, raw: raw !== short ? raw : null };
+    return splitActionAndDetails(short, raw !== short ? raw : null);
   }
 
-  return clampHeadline(raw.replace(/\\\\/g, '\\'));
+  return splitActionAndDetails(raw.replace(/\\\\/g, '\\'));
 }

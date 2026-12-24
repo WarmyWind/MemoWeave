@@ -102,7 +102,7 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
               <ThinkingAccordion text={thinkingText} streaming={thinkingStreaming && !streamingNow} />
             )}
             {!!e.message.tool_steps?.length && (
-              <ToolStepsAccordion steps={e.message.tool_steps} defaultOpen={e.pending} />
+              <ToolStepsAccordion steps={e.message.tool_steps} defaultOpen={false} />
             )}
             {e.message.pending_approval && (
               <ChatApprovalCard

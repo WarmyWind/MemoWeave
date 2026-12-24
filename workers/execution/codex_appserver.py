@@ -120,6 +120,53 @@ def executable_metadata(executable,expected_version=None):
             if not all(field in definitions.get(name,{}).get('properties',{}) for field in fields):raise ProtocolFailure('incompatible_schema')
         return {'harness_version':match[1],'protocol_sha256':hashlib.sha256(raw).hexdigest()}
 
+_CODEX_MCP_LABELS = {
+    'memoweave_search_memory': '检索记忆',
+    'memoweave_query_kg': '查询知识图谱',
+    'memoweave_kb_query': '查询知识图谱',
+    'memoweave_filter_timeline': '按时间筛选',
+    'memoweave_get_source_slice': '读取来源片段',
+    'memoweave_list_visual_sources': '检索视觉截图',
+}
+
+def _brief_codex_mcp_args(args):
+    if isinstance(args, str):
+        try: args = json.loads(args)
+        except Exception: return args.strip()[:80]
+    if not isinstance(args, dict): return ''
+    parts = []
+    for k in ('query', 'q', 'keyword', 'entity', 'name', 'source_id', 'node_id'):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            parts.append(v.strip()[:72])
+            break
+    df, dt = str(args.get('date_from') or '').strip(), str(args.get('date_to') or '').strip()
+    if df or dt: parts.append(f'{df or "…"}~{dt or "…"}')
+    return ' · '.join(parts)[:110]
+
+def _brief_codex_mcp_result(result):
+    if not result: return ''
+    obj = result
+    if isinstance(obj, dict) and isinstance(obj.get('content'), list):
+        texts = [c.get('text', '') for c in obj['content'] if isinstance(c, dict) and isinstance(c.get('text'), str)]
+        obj = '\n'.join(texts) if texts else obj
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith('{') or s.startswith('['):
+            try: obj = json.loads(s)
+            except Exception: return s.splitlines()[0][:72]
+        else:
+            return s.splitlines()[0][:72] if s else ''
+    if isinstance(obj, dict):
+        for k, unit in (('hits', '条记忆'), ('results', '条结果'), ('nodes', '个图谱节点'), ('entries', '条时间线'), ('sources', '份来源')):
+            arr = obj.get(k)
+            if isinstance(arr, list):
+                top = ''
+                if arr and isinstance(arr[0], dict):
+                    top = str(arr[0].get('label') or arr[0].get('title') or arr[0].get('name') or '').strip().replace('\\', '/').rsplit('/', 1)[-1]
+                return f'命中 {len(arr)} {unit}' + (f'（含 {top[:30]}）' if top else '')
+    return ''
+
 def _summarize_tool_item(item,status):
     item_id=str(item.get('id') or '')
     kind=str(item.get('type') or 'unknown')
@@ -131,10 +178,15 @@ def _summarize_tool_item(item,status):
         paths=[str(c.get('path') or '') for c in changes if isinstance(c,dict) and c.get('path')]
         summary=f'修改文件: {", ".join(paths[:4])}' if paths else '读写工作区文件'
     elif kind=='mcpToolCall':
-        summary=f'调用工具: {item.get("tool") or ""}'
+        raw_tool=str(item.get('tool') or '').strip()
+        label=_CODEX_MCP_LABELS.get(raw_tool.lower(), raw_tool or '工具调用')
+        arg_brief=_brief_codex_mcp_args(item.get('arguments') or item.get('input'))
+        res_brief=_brief_codex_mcp_result(item.get('result') or item.get('output'))
+        head=f'{label} · {arg_brief}' if arg_brief else label
+        summary=f'{head} → {res_brief}' if res_brief else head
     else:
         summary=f'工具步骤: {kind}'
-    return {'id':item_id,'kind':kind,'summary':summary[:240],'status':status}
+    return {'id':item_id,'kind':kind,'summary':summary[:280],'status':status}
 
 def _is_controlled_codex_mcp_item(item):
     if not isinstance(item,dict) or str(item.get('type') or '')!='mcpToolCall':

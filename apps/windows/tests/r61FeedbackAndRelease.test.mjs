@@ -75,7 +75,9 @@ test('R61-T2: Feedback entry points, Cloudflare Worker relay & Release workflow 
   const mainSrc = fs.readFileSync(path.resolve(root, 'src/main.tsx'), 'utf8');
   assert.ok(mainSrc.includes('FeedbackModal'), 'main.tsx must mount FeedbackModal');
   const sidebarSrc = fs.readFileSync(path.resolve(root, 'src/app/AppSidebar.tsx'), 'utf8');
-  assert.ok(sidebarSrc.includes('sidebar-feedback-btn'), 'AppSidebar must expose feedback trigger');
+  assert.ok(!sidebarSrc.includes('sidebar-feedback-btn'), 'AppSidebar bottom rail must NOT be crowded by feedback button (moved to Settings)');
+  const settingsSrc = fs.readFileSync(path.resolve(root, 'src/features/settings/SettingsWorkspace.tsx'), 'utf8');
+  assert.ok(settingsSrc.includes('settings-feedback-card'), 'SettingsWorkspace must expose feedback card inside Settings');
 
   assert.ok(fs.existsSync(path.resolve(repoRoot, 'tools/feedback-worker/worker.js')), 'Cloudflare Worker relay must exist');
   assert.ok(fs.existsSync(path.resolve(repoRoot, '.github/workflows/release.yml')), 'Release CI workflow must exist');

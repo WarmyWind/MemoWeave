@@ -712,4 +712,10 @@ pub enum DesktopView {
     VoiceBookmarks {
         bookmarks: Vec<VoiceBookmarkItem>,
     },
+    LocalSourceFileOpened {
+        opened: bool,
+        resolved_path: String,
+        from_archive: bool,
+        message: String,
+    },
 }

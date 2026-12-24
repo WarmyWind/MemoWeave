@@ -969,9 +969,27 @@ class PiRpcServer:
                         self._cancel_active_turn()
                         raise ProtocolFailure('unexpected_native_item')
                 status = 'failed' if msg.get('isError') else 'completed'
+                res_obj = msg.get('result')
+                res_brief = ''
+                if isinstance(res_obj, dict):
+                    content = res_obj.get('content')
+                    if isinstance(content, list):
+                        joined = '\n'.join(str(c.get('text') or '') for c in content if isinstance(c, dict)).strip()
+                        if joined.startswith('{'):
+                            try:
+                                parsed = json.loads(joined)
+                                for lk, unit in (('hits', '条记忆'), ('results', '条结果'), ('nodes', '个图谱节点'), ('entries', '条时间线'), ('sources', '份来源')):
+                                    arr = parsed.get(lk)
+                                    if isinstance(arr, list):
+                                        res_brief = f'命中 {len(arr)} {unit}'
+                                        break
+                            except Exception:
+                                pass
                 existing = next((s for s in self.tool_steps if msg.get('toolCallId') and s['id'] == str(msg['toolCallId'])), None)
                 if existing:
                     existing['status'] = status
+                    if res_brief and ' → ' not in str(existing.get('summary') or ''):
+                        existing['summary'] = f'{existing.get("summary", "")} → {res_brief}'[:280]
                     if self.on_activity:
                         self.on_activity(dict(existing))
                 else:

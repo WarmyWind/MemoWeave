@@ -125,6 +125,7 @@ impl DesktopCore for TimelineDesktopAdapter {
             | DesktopAction::CancelPiOauthLogin { .. }
             | DesktopAction::LogoutPiProvider { .. }
             | DesktopAction::OpenExternalUrl { .. }
+            | DesktopAction::OpenLocalSourceFile { .. }
             | DesktopAction::GetPerceptionPolicy {}
             | DesktopAction::SavePerceptionPolicy { .. }
             | DesktopAction::GetPerceptionStatus {}

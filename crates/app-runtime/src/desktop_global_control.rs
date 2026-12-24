@@ -169,6 +169,7 @@ pub(crate) fn allowed_while_stopped(action: &memoweave_desktop::DesktopAction) -
                 | "list_watched_folders"
                 | "get_audio_live_level"
                 | "list_voice_bookmarks"
+                | "open_local_source_file"
         )
     )
 }

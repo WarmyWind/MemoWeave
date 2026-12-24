@@ -222,6 +222,11 @@ pub enum DesktopAction {
     OpenExternalUrl {
         url: String,
     },
+    OpenLocalSourceFile {
+        path: String,
+        #[serde(default)]
+        reveal_only: Option<bool>,
+    },
     GetPerceptionPolicy {},
     SavePerceptionPolicy {
         #[serde(default)]

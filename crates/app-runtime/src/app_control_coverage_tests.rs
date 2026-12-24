@@ -311,6 +311,7 @@ fn classify_desktop_action(action: &DesktopAction) -> ActionControlMapping {
         | DesktopAction::LogoutPiProvider { .. }
         | DesktopAction::LaunchExternalAgentReauth { .. }
         | DesktopAction::OpenExternalUrl { .. }
+        | DesktopAction::OpenLocalSourceFile { .. }
         | DesktopAction::SetCodexExecutionMode { .. }
         | DesktopAction::SetAgentSettings { .. }
         | DesktopAction::SetAgentBackground { .. }

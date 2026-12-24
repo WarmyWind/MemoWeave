@@ -151,9 +151,11 @@ def _upload_asset_curl(url: str, token: str, asset_path: Path, content_type: str
         '--show-error',
         '--fail-with-body',
         '--http1.1',
-        '--keepalive-time', '30',
+        '--keepalive-time', '20',
+        '--speed-limit', '10240',
+        '--speed-time', '60',
         '--connect-timeout', '30',
-        '--max-time', '1800',
+        '--max-time', '900',
         '-X', 'POST',
         '-K', '-',
         '--data-binary', f'@{asset_path}',
@@ -348,10 +350,13 @@ def main(argv: list[str] | None = None) -> int:
 
     uploaded = []
     for asset in to_upload:
+        mb = asset.stat().st_size / (1024 * 1024)
+        print(f'[upload] {asset.name} ({mb:.2f} MiB)...', flush=True)
         old_id = existing_assets.get(asset.name)
         if old_id is not None:
             _github_json('DELETE', f'{api_base}/assets/{old_id}', token)
         res = _upload_asset(upload_tpl, token, asset, asset.name, api_base=api_base, tag=tag)
+        print(f'[uploaded] {asset.name} ({res.get("size")} B)', flush=True)
         uploaded.append({'name': asset.name, 'size': res.get('size'), 'url': res.get('browser_download_url')})
 
     print(json.dumps({'mode': 'published', 'tag': tag, 'release_url': rel.get('html_url'), 'uploaded': uploaded}, ensure_ascii=False, indent=2))

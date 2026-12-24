@@ -174,3 +174,19 @@ export async function saveDownloadMirrorConfig(input: {
   if (v.kind !== 'download_mirror_status') throw new BridgeError('unexpected_view', '保存下载加速节点配置失败。');
   return v.status;
 }
+export async function openLocalSourceFile(path: string, revealOnly = false) {
+  const v = await rawInvokeRequest<BackupDistView>({
+    kind: 'open_local_source_file',
+    path,
+    reveal_only: revealOnly,
+  });
+  if (v.kind !== 'local_source_file_opened') {
+    throw new BridgeError('unexpected_view', '无法打开对应的原始本地文件。');
+  }
+  return {
+    opened: v.opened,
+    resolved_path: v.resolved_path,
+    from_archive: v.from_archive,
+    message: v.message,
+  };
+}

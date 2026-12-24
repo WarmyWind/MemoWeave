@@ -170,7 +170,101 @@ def _is_memoweave_acp_permission(params, allowed_ids=None):
     return _is_memoweave_acp_tool_update(tc, allowed_ids=allowed_ids)
 
 
-def _summarize_acp_tool_call(update):
+_MEMOWEAVE_TOOL_CN = {
+    'memoweave_search_memory': '检索记忆',
+    'memoweave_query_kg': '查询知识图谱',
+    'memoweave_kb_query': '查询知识图谱',
+    'memoweave_kb_search': '检索记忆',
+    'memoweave_filter_timeline': '按时间筛选',
+    'memoweave_get_source_slice': '读取来源片段',
+    'memoweave_list_visual_sources': '检索视觉截图',
+}
+
+
+def _extract_mcp_input_brief(raw_input):
+    if isinstance(raw_input, str):
+        try:
+            raw_input = json.loads(raw_input)
+        except Exception:
+            txt = raw_input.strip()
+            return txt[:96] if txt else ''
+    if not isinstance(raw_input, dict):
+        return ''
+    parts = []
+    for k in ('query', 'q', 'keyword', 'keywords', 'entity', 'name', 'topic', 'text', 'source_id', 'node_id', 'command', 'path'):
+        val = raw_input.get(k)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip()[:72])
+            break
+    d_from = str(raw_input.get('date_from') or raw_input.get('from') or '').strip()
+    d_to = str(raw_input.get('date_to') or raw_input.get('to') or '').strip()
+    if d_from or d_to:
+        parts.append(f'{d_from or "…"}~{d_to or "…"}')
+    kinds = raw_input.get('kinds') or raw_input.get('kind')
+    if isinstance(kinds, list) and kinds:
+        parts.append('/'.join(str(x) for x in kinds[:3]))
+    elif isinstance(kinds, str) and kinds.strip():
+        parts.append(kinds.strip())
+    return ' · '.join(p for p in parts if p)[:110]
+
+
+def _extract_mcp_output_brief(raw_output):
+    if raw_output is None:
+        return ''
+    obj = raw_output
+    if isinstance(obj, list):
+        texts = []
+        for item in obj:
+            if isinstance(item, dict) and isinstance(item.get('text'), str):
+                texts.append(item['text'])
+            elif isinstance(item, dict) and isinstance(item.get('content'), dict) and isinstance(item['content'].get('text'), str):
+                texts.append(item['content']['text'])
+        obj = '\n'.join(texts) if texts else obj
+    if isinstance(obj, dict) and isinstance(obj.get('content'), list):
+        return _extract_mcp_output_brief(obj['content'])
+    if isinstance(obj, str):
+        trimmed = obj.strip()
+        if not trimmed:
+            return ''
+        if trimmed.startswith('{') or trimmed.startswith('['):
+            try:
+                obj = json.loads(trimmed)
+            except Exception:
+                return trimmed.splitlines()[0][:80]
+        else:
+            first = next((ln.strip() for ln in trimmed.splitlines() if ln.strip()), '')
+            return first[:80]
+    if isinstance(obj, dict):
+        for list_key, unit in (('hits', '条记忆'), ('results', '条结果'), ('nodes', '个图谱节点'), ('entries', '条时间线'), ('items', '项'), ('sources', '份来源')):
+            arr = obj.get(list_key)
+            if isinstance(arr, list):
+                sample = ''
+                if arr and isinstance(arr[0], dict):
+                    sample = str(arr[0].get('label') or arr[0].get('title') or arr[0].get('name') or '').strip()
+                    if '\\' in sample or '/' in sample:
+                        sample = sample.replace('\\', '/').rsplit('/', 1)[-1]
+                return f'命中 {len(arr)} {unit}' + (f'（含 {sample[:32]}）' if sample else '')
+        if isinstance(obj.get('text'), str) and obj['text'].strip():
+            return obj['text'].strip().splitlines()[0][:72]
+    if isinstance(obj, list):
+        return f'返回 {len(obj)} 条记录'
+    return ''
+
+
+def _clean_mcp_tool_label(raw_name):
+    s = str(raw_name or '').strip()
+    low = s.lower()
+    for prefix in ('mcp tool ', 'mcp_tool ', 'mcp:', 'mcp__memoweave_kb__', 'memoweave_kb:', 'memoweave_kb/', 'memoweave_kb.'):
+        if low.startswith(prefix):
+            s = s[len(prefix):].strip()
+            low = s.lower()
+    for key, cn in _MEMOWEAVE_TOOL_CN.items():
+        if key in low:
+            return cn
+    return s
+
+
+def _summarize_acp_tool_call(update, prev_summary=''):
     tool_id = str(update.get('toolCallId') or update.get('id') or '')
     kind = str(update.get('kind') or update.get('name') or 'tool')
     raw_status = str(update.get('status') or 'in_progress').lower()
@@ -188,17 +282,24 @@ def _summarize_acp_tool_call(update):
         for loc in locations[:3]:
             if isinstance(loc, dict) and loc.get('path'):
                 loc_paths.append(str(loc['path']))
-    if title:
-        summary = title
-    elif name and loc_paths:
-        summary = f'{name}: {", ".join(loc_paths)}'
-    elif name:
-        summary = f'调用工具: {name}'
-    elif loc_paths:
-        summary = f'{kind}: {", ".join(loc_paths)}'
+    in_brief = _extract_mcp_input_brief(update.get('rawInput') or update.get('input') or update.get('arguments'))
+    out_brief = _extract_mcp_output_brief(update.get('rawOutput') or update.get('output') or update.get('content'))
+    label = _clean_mcp_tool_label(name or title or kind)
+    base_prev = str(prev_summary or '').split(' → ', 1)[0].strip()
+
+    if label and in_brief:
+        head = f'{label} · {in_brief}'
+    elif base_prev and (' · ' in base_prev or '：' in base_prev) and not in_brief:
+        head = base_prev
+    elif label and loc_paths:
+        head = f'{label} · {", ".join(loc_paths)}'
+    elif label:
+        head = label
     else:
-        summary = f'工具步骤: {kind}'
-    return {'id': tool_id, 'kind': kind, 'summary': summary[:240], 'status': status}
+        head = f'工具步骤: {kind}'
+
+    summary = f'{head} → {out_brief}' if out_brief else head
+    return {'id': tool_id, 'kind': kind, 'summary': summary[:280], 'status': status}
 
 
 def _format_permission_prompt(params):
@@ -768,8 +869,10 @@ class AgyAcpServer:
                                 self._cancel_active_turn()
                                 raise ProtocolFailure('unexpected_native_item')
                         self.native_items += 1
-                        step = _summarize_acp_tool_call(update)
-                        existing = next((s for s in self.tool_steps if s['id'] == step['id'] and step['id']), None)
+                        call_id_hint = str(update.get('toolCallId') or update.get('id') or '')
+                        prev_existing = next((s for s in self.tool_steps if call_id_hint and s['id'] == call_id_hint), None)
+                        step = _summarize_acp_tool_call(update, prev_summary=prev_existing.get('summary', '') if prev_existing else '')
+                        existing = prev_existing
                         if existing:
                             was_rejected = existing.get('status') == 'rejected'
                             existing.update(step)

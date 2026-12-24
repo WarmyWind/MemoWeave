@@ -419,7 +419,6 @@ function App(){
    onOpenTask={openTask}
    onNotificationsOpenChange={setNotificationsOpen}
    onNotificationAction={action=>{rememberTimeline();if(action==='open_conversation'){setPage('chat');setSettings(false)}else if(action==='open_tasks'){setTaskDrawerOpen(true)}else setSettings(true)}}
-   onOpenFeedback={()=>setFeedbackOpen(true)}
    onToggleSettingsGear={()=>{if(settings){setSettings(false);return}openSettings(settingsTarget)}}
   />
   <main className={notificationsOpen?'with-notifications':undefined}>

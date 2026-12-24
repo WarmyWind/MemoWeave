@@ -685,13 +685,17 @@
   border-color: var(--border-hover);
 }
 
-/* 11. Tool Steps Accordion Card (Replaces raw <details>/<ol>) */
+/* 11. Tool Steps Accordion Card (Scheme 2A: Compact Single-Line + Rich Expandable Rounds) */
 .tool-steps-accordion {
-  margin: 8px 0 12px;
+  margin: 6px 0 10px;
   border-radius: 10px;
   border: 1px solid var(--border-subtle, var(--line));
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 76%, var(--paper));
   overflow: hidden;
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+.tool-steps-accordion[data-tone="running"] {
+  border-color: color-mix(in srgb, var(--accent-fill) 32%, var(--border-subtle, var(--line)));
 }
 .tool-steps-toggle {
   width: 100%;
@@ -699,18 +703,32 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
-  font-size: 12.5px;
+  padding: 6px 11px;
+  font-size: 12px;
   color: var(--ink);
+  min-width: 0;
 }
 .tool-steps-toggle:hover { background: var(--surface-alt); }
 .tool-steps-toggle-left {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
-.tool-steps-title { font-weight: 550; }
-.tool-steps-count { font-size: 11.5px; color: var(--muted); }
+.tool-steps-title {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-steps-count {
+  font-size: 11px;
+  color: var(--muted);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
 .tool-steps-summary-pill {
   display: inline-flex;
   align-items: center;
@@ -719,6 +737,7 @@
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
+  flex: none;
   background: var(--positive-surface);
   color: var(--positive);
 }
@@ -727,40 +746,81 @@
 .tool-steps-items {
   list-style: none;
   margin: 0;
-  padding: 4px 10px 8px;
+  padding: 6px 10px 8px;
   border-top: 1px solid var(--border-subtle, var(--line));
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 .tool-step-row {
-  padding: 5px 6px;
-  border-radius: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
   background: var(--paper);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-subtle, var(--line));
 }
 .tool-step-main {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
   min-width: 0;
 }
-.tool-step-kind-icon { color: var(--muted); display: inline-flex; flex: none; }
-.tool-step-headline {
+.tool-step-round {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+  margin-top: 1px;
+}
+.tool-step-kind-icon {
+  color: var(--accent);
+  display: inline-flex;
+  flex: none;
+  margin-top: 3px;
+}
+.tool-step-copy {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-mono, ui-monospace, monospace);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tool-step-headline {
   font-size: 12px;
+  font-weight: 550;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tool-step-input,
+.tool-step-output {
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.tool-step-input {
+  color: var(--muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+}
+.tool-step-output {
+  color: var(--accent);
+  font-weight: 500;
 }
 .tool-step-right {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex: none;
+  margin-top: 1px;
 }
 .tool-step-detail-btn {
   font-size: 11px;

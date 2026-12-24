@@ -1,12 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, FileText, RotateCw, SlidersHorizontal, X } from 'lucide-react';
-import type { ChatCitation } from '../../bridge';
+import { Check, Copy, ExternalLink, FileText, FolderOpen, Loader2, RotateCw, SlidersHorizontal, X } from 'lucide-react';
+import { openLocalSourceFile, type ChatCitation } from '../../bridge';
 import { splitSourcePath } from '../../lib/formatPath';
 import {
   isEvidenceCitation,
   isGraphContextCitation,
   summarizeCitationCounts,
 } from './markdownUtils';
+
+const GENERIC_SOURCE_LABELS = new Set([
+  '',
+  '关联来源',
+  '已核验工作背景',
+  '本次提问',
+  '本轮对话上下文',
+]);
+
+export function isOpenableLocalSource(citation: ChatCitation): boolean {
+  if (!citation || isGraphContextCitation(citation)) return false;
+  const kind = (citation.source_kind || '').toLowerCase();
+  if (kind === 'context' || kind === 'question' || kind === 'screen' || kind === 'screen_capture') {
+    return false;
+  }
+  if ((citation.id || '').toLowerCase().startsWith('window:')) return false;
+  const label = (citation.label || '').trim();
+  if (!label || GENERIC_SOURCE_LABELS.has(label)) return false;
+  if (label.endsWith('· 本次窗口观察') || label.endsWith('· 可见窗口')) return false;
+  return true;
+}
 
 export function filterVisibleCitations(citations: ChatCitation[], usedIds?: Set<string>): ChatCitation[] {
   const evidence = citations.filter(c => isEvidenceCitation(c) && c.id.startsWith('S'));
@@ -149,11 +170,14 @@ export function MessageActionBar({
 
 function SourceCard({ citation, highlighted }: { citation: ChatCitation; highlighted: boolean }) {
   const [expanded, setExpanded] = useState(highlighted);
+  const [openingMode, setOpeningMode] = useState<'open' | 'reveal' | null>(null);
+  const [openNotice, setOpenNotice] = useState<{ tone: 'ok' | 'info' | 'warn'; text: string } | null>(null);
   const ref = useRef<HTMLElement>(null);
   const { folder, name } = splitSourcePath(citation.label);
   const badge = fileBadge(citation.label, citation.source_kind, citation.id);
   const text = useMemo(() => cleanSnippetText(citation.text || ''), [citation.text]);
   const long = text.length > 180 || text.split('\n').length > 4;
+  const canOpenFile = useMemo(() => isOpenableLocalSource(citation), [citation]);
 
   useEffect(() => {
     if (highlighted) {
@@ -162,11 +186,41 @@ function SourceCard({ citation, highlighted }: { citation: ChatCitation; highlig
     }
   }, [highlighted]);
 
+  async function triggerOpen(revealOnly: boolean) {
+    if (!canOpenFile || openingMode) return;
+    setOpeningMode(revealOnly ? 'reveal' : 'open');
+    setOpenNotice(null);
+    try {
+      const res = await openLocalSourceFile(citation.label, revealOnly);
+      setOpenNotice({
+        tone: res.from_archive ? 'info' : 'ok',
+        text: res.message || (revealOnly ? '已在资源管理器中定位文件。' : '已打开原文件。'),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '未找到对应的原始本地文件。';
+      setOpenNotice({ tone: 'warn', text: msg });
+    } finally {
+      setOpeningMode(null);
+    }
+  }
+
   return (
     <article ref={ref} className="source-card" data-active={highlighted} data-citation={citation.id}>
       <div className="source-card-head">
         <span className="source-ext-badge" data-tone={badge.tone}>{badge.ext}</span>
-        <strong className="source-card-title" title={citation.label}>{name || citation.label}</strong>
+        {canOpenFile ? (
+          <button
+            type="button"
+            className="source-card-title is-link"
+            title={`点击打开原文件：${citation.label}`}
+            disabled={openingMode !== null}
+            onClick={() => void triggerOpen(false)}
+          >
+            <span>{name || citation.label}</span>
+          </button>
+        ) : (
+          <strong className="source-card-title" title={citation.label}>{name || citation.label}</strong>
+        )}
         <span className="source-id-chip">{citation.id}</span>
       </div>
       {folder && <p className="source-card-path" title={folder}>{folder}</p>}
@@ -185,6 +239,39 @@ function SourceCard({ citation, highlighted }: { citation: ChatCitation; highlig
       ) : (
         <p className="source-card-empty">
           {isGraphContextCitation(citation) ? '已由本地工作服务核验背景摘要。' : '当前片段仅含来源定位信息。'}
+        </p>
+      )}
+      {canOpenFile && (
+        <div className="source-card-actions">
+          <button
+            type="button"
+            className="source-open-btn is-primary"
+            disabled={openingMode !== null}
+            onClick={() => void triggerOpen(false)}
+            title="使用系统默认应用打开原始文件"
+          >
+            {openingMode === 'open'
+              ? <Loader2 size={12} className="spin" aria-hidden="true" />
+              : <ExternalLink size={12} strokeWidth={1.8} aria-hidden="true" />}
+            <span>打开原文件</span>
+          </button>
+          <button
+            type="button"
+            className="source-open-btn"
+            disabled={openingMode !== null}
+            onClick={() => void triggerOpen(true)}
+            title="在资源管理器中定位文件位置"
+          >
+            {openingMode === 'reveal'
+              ? <Loader2 size={12} className="spin" aria-hidden="true" />
+              : <FolderOpen size={12} strokeWidth={1.8} aria-hidden="true" />}
+            <span>定位文件</span>
+          </button>
+        </div>
+      )}
+      {openNotice && (
+        <p className="source-card-status" data-tone={openNotice.tone} role="status">
+          {openNotice.text}
         </p>
       )}
     </article>
