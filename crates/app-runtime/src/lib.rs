@@ -175,6 +175,8 @@ pub mod backup_recovery;
 #[cfg(windows)]
 pub mod runtime_distribution;
 #[cfg(windows)]
+pub mod download_mirrors;
+#[cfg(windows)]
 pub mod app_updater;
 #[cfg(windows)]
 pub mod system_ergonomics;

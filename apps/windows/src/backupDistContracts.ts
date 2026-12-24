@@ -164,6 +164,7 @@ export interface AppUpdateCheckResult {
   release_notes?: string | null;
   download_url?: string | null;
   sha256?: string | null;
+  mirror_node_label?: string | null;
   message: string;
 }
 
@@ -171,7 +172,29 @@ export interface AppUpdateInstallResult {
   installer_path: string;
   sha256: string;
   launched: boolean;
+  mirror_node_label?: string | null;
   message: string;
+}
+
+export interface DownloadMirrorNodeStatus {
+  id: string;
+  label: string;
+  region: string;
+  kind: string;
+  prefix: string;
+  latency_ms?: number | null;
+  reachable?: boolean | null;
+}
+
+export interface DownloadMirrorStatus {
+  mode: string;
+  custom_prefix?: string | null;
+  active_node_id: string;
+  active_node_label: string;
+  active_latency_ms?: number | null;
+  china_hint: boolean;
+  mirrors_source: string;
+  nodes: DownloadMirrorNodeStatus[];
 }
 
 export type BackupDistAction =
@@ -222,6 +245,13 @@ export type BackupDistAction =
       download_url: string;
       expected_sha256: string;
       launch_installer?: boolean;
+    }
+  | { kind: 'get_download_mirror_status'; probe_now?: boolean }
+  | {
+      kind: 'save_download_mirror_config';
+      mode: string;
+      custom_prefix?: string;
+      probe_now?: boolean;
     };
 
 export type BackupDistView =
@@ -246,4 +276,5 @@ export type BackupDistView =
   | { kind: 'runtime_component_hydrated'; component: RuntimeComponentStatus }
   | { kind: 'runtime_hydration_progress'; progress: RuntimeHydrationProgress }
   | { kind: 'app_update_checked'; result: AppUpdateCheckResult }
-  | { kind: 'app_update_installed'; result: AppUpdateInstallResult };
+  | { kind: 'app_update_installed'; result: AppUpdateInstallResult }
+  | { kind: 'download_mirror_status'; status: DownloadMirrorStatus };

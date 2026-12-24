@@ -291,6 +291,8 @@ impl DesktopCore for TimelineDesktopAdapter {
             | DesktopAction::CancelRuntimeHydration {}
             | DesktopAction::CheckAppUpdate { .. }
             | DesktopAction::DownloadAndInstallUpdate { .. }
+            | DesktopAction::GetDownloadMirrorStatus { .. }
+            | DesktopAction::SaveDownloadMirrorConfig { .. }
             | DesktopAction::GetSystemErgonomics {}
             | DesktopAction::SaveSystemErgonomics { .. }
             | DesktopAction::ListPostMeetingSummaries {}

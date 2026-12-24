@@ -645,3 +645,46 @@
   opacity: .5;
   cursor: not-allowed;
 }
+.rdist-mirror-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 60%, var(--paper));
+}
+.rdist-mirror-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.rdist-mirror-copy {
+  min-width: 0;
+  flex: 1 1 240px;
+  display: grid;
+  gap: 2px;
+}
+.rdist-mirror-copy strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.rdist-mirror-copy small {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.rdist-mirror-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.rdist-mirror-custom {
+  margin-top: 2px;
+}

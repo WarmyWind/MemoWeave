@@ -47,6 +47,8 @@ def main() -> int:
                         help='Staged worker runtime used to compute --slim runtime-components.json')
     parser.add_argument('--manifest-pi', type=Path, default=DEFAULT_PI,
                         help='Staged Pi runtime used to compute --slim runtime-components.json')
+    parser.add_argument('--component-manifest', type=Path, default=None,
+                        help='Pre-built packaged runtime-components.json with real archive zip SHA-256 and GitHub URLs')
     parser.add_argument('--allow-bundled-models', action='store_true',
                         help='Allow bundling verified local model components into the standard installer')
     parser.add_argument('--ci', action='store_true',
@@ -96,7 +98,9 @@ def main() -> int:
                 encoding='utf-8',
             )
             inventory[descriptor.as_posix()] = 'local-workers.json'
-            if args.ci and (
+            if args.component_manifest and args.component_manifest.is_file():
+                manifest = json.loads(args.component_manifest.read_text(encoding='utf-8-sig'))
+            elif args.ci and (
                 not (args.manifest_workers / 'files.json').is_file()
                 or not (args.manifest_pi / 'files.json').is_file()
             ):
@@ -126,6 +130,9 @@ def main() -> int:
             updater_tpl = ROOT / 'packaging/windows-updater.json'
             if updater_tpl.is_file():
                 inventory[updater_tpl.as_posix()] = 'windows-updater.json'
+            mirrors_tpl = ROOT / 'packaging/mirrors.json'
+            if mirrors_tpl.is_file():
+                inventory[mirrors_tpl.as_posix()] = 'mirrors.json'
             for binary in ('screen-worker.exe', 'window-control-worker.exe'):
                 source = ROOT / 'target' / build / binary
                 if not source.is_file():
@@ -164,6 +171,12 @@ def main() -> int:
                 if not source.is_file():
                     parser.error(f'Build {source.relative_to(ROOT)} for the local preview.')
                 inventory[source.as_posix()] = 'native-workers/' + binary
+            updater_tpl = ROOT / 'packaging/windows-updater.json'
+            if updater_tpl.is_file():
+                inventory[updater_tpl.as_posix()] = 'windows-updater.json'
+            mirrors_tpl = ROOT / 'packaging/mirrors.json'
+            if mirrors_tpl.is_file():
+                inventory[mirrors_tpl.as_posix()] = 'mirrors.json'
         bundle = {'resources': inventory}
         hooks = resolve_installer_hooks(bool(args.worker_runtime))
         bundle['windows'] = {'nsis': {'installerHooks': hooks.as_posix()}}

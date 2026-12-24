@@ -154,3 +154,23 @@ export async function downloadAndInstallUpdate(
   if (v.kind !== 'app_update_installed') throw new BridgeError('unexpected_view', '下载并启动更新失败。');
   return v.result;
 }
+export async function getDownloadMirrorStatus(probeNow = false) {
+  const v = await rawInvokeRequest<BackupDistView>({
+    kind: 'get_download_mirror_status',
+    probe_now: probeNow,
+  });
+  if (v.kind !== 'download_mirror_status') throw new BridgeError('unexpected_view', '读取下载加速节点状态失败。');
+  return v.status;
+}
+export async function saveDownloadMirrorConfig(input: {
+  mode: string;
+  custom_prefix?: string;
+  probe_now?: boolean;
+}) {
+  const v = await rawInvokeRequest<BackupDistView>({
+    kind: 'save_download_mirror_config',
+    ...input,
+  });
+  if (v.kind !== 'download_mirror_status') throw new BridgeError('unexpected_view', '保存下载加速节点配置失败。');
+  return v.status;
+}

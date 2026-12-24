@@ -577,6 +577,9 @@ pub enum DesktopView {
     AppUpdateInstalled {
         result: AppUpdateInstallResult,
     },
+    DownloadMirrorStatus {
+        status: DownloadMirrorStatus,
+    },
     SystemErgonomics {
         settings: SystemErgonomicsSettings,
         autostart_registered: bool,

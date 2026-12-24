@@ -648,6 +648,8 @@ class MainActivity : ComponentActivity() {
                                 onDownloadAndInstall = { AppUpdateManager.downloadAndInstall(this@MainActivity) },
                                 onOpenReleasePage = { AppUpdateManager.openReleasePage(this@MainActivity) },
                                 onDismissVersion = { AppUpdateManager.dismissCurrentVersion(this@MainActivity) },
+                                onSelectMirrorMode = { AppUpdateManager.setMirrorMode(this@MainActivity, it) },
+                                onProbeMirrors = { AppUpdateManager.probeMirrors(this@MainActivity) },
                             )
 
                             FeedbackSettingsCard(

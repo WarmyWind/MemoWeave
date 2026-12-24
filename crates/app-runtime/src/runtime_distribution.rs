@@ -1,5 +1,5 @@
 //! Track 4B: Slim/Bundled distribution inspection, updater readiness & verified component hydration.
-use crate::{backup_recovery::current_app_version, desktop_root::DesktopRoot, winhttp_client};
+use crate::{backup_recovery::current_app_version, desktop_root::DesktopRoot, download_mirrors, winhttp_client};
 use memoweave_desktop::*;
 use memoweave_storage::{
     StorageError,
@@ -450,19 +450,43 @@ pub(crate) fn download_and_hydrate_component_into(
     if cancel.load(Ordering::Acquire) {
         return Err(mark_cancelled(&part_path));
     }
-    set_progress(progress, component_id, "downloading", 0, 0, Some("正在建立安全下载连接…".into()));
+    set_progress(progress, component_id, "downloading", 0, 0, Some("正在智能优选下载节点并建立断点续传连接…".into()));
+    let slot_route = progress.clone();
+    let cid_route = component_id.to_owned();
+    let active_route_label = Arc::new(Mutex::new(String::new()));
+    let active_route_for_cb = active_route_label.clone();
     let slot_cb = progress.clone();
     let cid_cb = component_id.to_owned();
     let cancel_cb = cancel.clone();
-    let dl = match winhttp_client::download_resumable_file(
+    let active_route_for_prog = active_route_label.clone();
+    let dl_wrapped = match download_mirrors::download_resumable_with_mirrors(
         download_url,
         &part_path,
         60_000,
         2 * 1024 * 1024 * 1024,
         Some(cancel.as_ref()),
+        move |route_label| {
+            if let Ok(mut g) = active_route_for_cb.lock() {
+                *g = route_label.to_owned();
+            }
+            let existing = slot_route.lock().map(|g| (g.downloaded_bytes, g.total_bytes)).unwrap_or((0, 0));
+            set_progress(
+                &slot_route,
+                &cid_route,
+                "downloading",
+                existing.0,
+                existing.1,
+                Some(format!("正在通过 {route_label} 断点下载…")),
+            );
+        },
         move |done, total| {
             if !cancel_cb.load(Ordering::Acquire) {
-                set_progress(&slot_cb, &cid_cb, "downloading", done, total, None);
+                let note = active_route_for_prog
+                    .lock()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("加速节点：{s}"));
+                set_progress(&slot_cb, &cid_cb, "downloading", done, total, note);
             }
         },
     ) {
@@ -475,6 +499,8 @@ pub(crate) fn download_and_hydrate_component_into(
             return Err(error("download_failed", &msg));
         }
     };
+    let dl = dl_wrapped.receipt;
+    let route_used = dl_wrapped.node_label;
     if cancel.load(Ordering::Acquire) {
         return Err(mark_cancelled(&part_path));
     }
@@ -485,9 +511,9 @@ pub(crate) fn download_and_hydrate_component_into(
         dl.downloaded_bytes,
         dl.total_bytes,
         Some(if dl.resumed {
-            "断点续传完成，正在校验归档 SHA-256…".into()
+            format!("通过 {route_used} 断点续传完成，正在校验归档 SHA-256…")
         } else {
-            "正在校验归档 SHA-256…".into()
+            format!("通过 {route_used} 下载完成，正在校验归档 SHA-256…")
         }),
     );
     let actual_sha = match sha256_file(&part_path) {

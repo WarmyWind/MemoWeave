@@ -323,6 +323,24 @@ impl DesktopCore for DesktopRoot {
                     )?,
                 });
             }
+            DesktopAction::GetDownloadMirrorStatus { probe_now } => {
+                return Ok(DesktopView::DownloadMirrorStatus {
+                    status: self.get_download_mirror_status_impl(probe_now.unwrap_or(false))?,
+                });
+            }
+            DesktopAction::SaveDownloadMirrorConfig {
+                mode,
+                custom_prefix,
+                probe_now,
+            } => {
+                return Ok(DesktopView::DownloadMirrorStatus {
+                    status: self.save_download_mirror_config_impl(
+                        mode,
+                        custom_prefix.as_deref(),
+                        probe_now.unwrap_or(false),
+                    )?,
+                });
+            }
             DesktopAction::GetSystemErgonomics {} => return self.get_system_ergonomics_impl(),
             DesktopAction::SaveSystemErgonomics {
                 launch_at_login,

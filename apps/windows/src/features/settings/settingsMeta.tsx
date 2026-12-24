@@ -166,6 +166,7 @@ export const settingsSubItems: readonly SettingsSubItem[] = [
       '提醒', '系统提醒', '通知', '待办', '到期',
       '开机', '自启', '快捷键', '热键', '托盘', '最小化', '最小化到托盘', '关闭窗口', '关闭主窗口', '关闭行为', '不再提示', '直接退出',
       '更新', '检查更新', '自动更新', '自动推送', '新版本', '升级', 'github', 'release', 'update',
+      '加速节点', '国内加速', '中国大陆', '镜像', '测速', 'mirror', 'cdn',
       '反馈', '意见反馈', '用户体验', '建议', '问题反馈', 'bug', 'feedback', 'issue',
       'briefing', 'report', 'digest', 'reminder', 'notification', 'alert', 'autostart', 'shortcut', 'hotkey', 'tray', 'close_behavior',
     ],
@@ -201,6 +202,7 @@ export const settingsSubItems: readonly SettingsSubItem[] = [
     description: '运行时组件与软件更新、SQLite 数据库健康巡检、语义检索索引重建与主设备迁移',
     keywords: [
       '运行时', '组件', '更新', '版本', '检查更新', '下载', 'runtime', 'update', 'updater', 'slim',
+      '加速节点', '国内加速', '中国大陆', '镜像', '测速', 'mirror', 'cdn',
       '数据库', '健康', 'sqlite', 'wal', 'checkpoint', '完整性', '巡检', 'health', '备份',
       '语义', '检索', '向量', '索引', '重建', '搜索', 'semantic', 'vector', 'index', 'embedding',
       '迁移', '换机', '主设备', '导出', 'migration', 'transfer', 'device', '维护', '进阶',

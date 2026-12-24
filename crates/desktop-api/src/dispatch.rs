@@ -445,6 +445,32 @@ pub fn dispatch(
         {
             return Err(error("invalid_request", "更新包下载地址或 SHA-256 校验值无效。"));
         }
+        DesktopAction::SaveDownloadMirrorConfig {
+            mode,
+            custom_prefix,
+            ..
+        } if {
+            let m = mode.trim();
+            let valid_mode = m == "auto"
+                || m == "direct"
+                || m == "custom"
+                || (m.starts_with("node:") && m.len() > 5 && m.len() <= 64);
+            let bad_prefix = if m == "custom" {
+                let p = custom_prefix.as_deref().unwrap_or("").trim();
+                !p.starts_with("https://") || p.len() < 12 || p.len() > 256 || p.chars().any(char::is_control)
+            } else {
+                custom_prefix
+                    .as_deref()
+                    .is_some_and(|p| p.len() > 256 || p.chars().any(char::is_control))
+            };
+            !valid_mode || bad_prefix
+        } =>
+        {
+            return Err(error(
+                "invalid_request",
+                "下载加速节点配置无效（自定义镜像前缀必须以 https:// 开头）。",
+            ));
+        }
         DesktopAction::SaveSystemErgonomics {
             quick_search_shortcut,
             toggle_perception_shortcut,

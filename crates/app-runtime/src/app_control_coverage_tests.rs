@@ -356,7 +356,9 @@ fn classify_desktop_action(action: &DesktopAction) -> ActionControlMapping {
         | DesktopAction::GetRuntimeHydrationProgress {}
         | DesktopAction::CancelRuntimeHydration {}
         | DesktopAction::CheckAppUpdate { .. }
-        | DesktopAction::DownloadAndInstallUpdate { .. } => {
+        | DesktopAction::DownloadAndInstallUpdate { .. }
+        | DesktopAction::GetDownloadMirrorStatus { .. }
+        | DesktopAction::SaveDownloadMirrorConfig { .. } => {
             InternalOrNonAi("Human-only emergency kill-switch, destructive wipe token, backup key, or binary updater")
         }
 

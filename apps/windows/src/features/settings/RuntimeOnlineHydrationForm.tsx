@@ -184,7 +184,7 @@ export function RuntimeOnlineHydrationForm({
             <CloudDownload size={14} aria-hidden="true" />
             在线下载并校验组件
           </strong>
-          <small>支持 HTTP Range 断点续传与强制 SHA-256 摘要校验，适用于轻量按需包在线补齐运行环境。</small>
+          <small>自动适配中国大陆加速节点与多节点故障切换，支持 HTTP Range 断点续传与强制 SHA-256 校验。</small>
         </div>
       </div>
 

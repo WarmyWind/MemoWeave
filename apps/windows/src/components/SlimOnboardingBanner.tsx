@@ -137,7 +137,7 @@ export function SlimOnboardingBanner({
           <div className="slim-banner-text">
             <strong>轻量版首次启动：尚未安装本机语音 / OCR / 向量组件包</strong>
             <small>
-              缺少 {summary.missingCount} 项本机组件（约 {summary.sizeLabel}），支持 HTTP Range 断点续传与强制 SHA-256 校验。
+              缺少 {summary.missingCount} 项本机组件（约 {summary.sizeLabel}），自动适配中国大陆加速节点，支持断点续传与强制 SHA-256 校验。
             </small>
           </div>
         </div>

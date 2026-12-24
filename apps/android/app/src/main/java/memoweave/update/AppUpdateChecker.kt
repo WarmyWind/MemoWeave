@@ -11,6 +11,7 @@ import kotlinx.serialization.json.longOrNull
 
 object OfficialUpdateChannel {
     const val GITHUB_REPO = "WarmyWind/MemoWeave"
+    const val OFFICIAL_ED25519_PUBKEY_B64 = "VQP7e5R1aZuVQDsgY5TW/Xay89jdfgieK3eyKQbLwJI="
     const val DEFAULT_FEED_URL = "https://github.com/WarmyWind/MemoWeave/releases/latest/download/latest.json"
     const val DEFAULT_RELEASES_API_URL = "https://api.github.com/repos/WarmyWind/MemoWeave/releases/latest"
     const val DEFAULT_RELEASES_PAGE_URL = "https://github.com/WarmyWind/MemoWeave/releases/latest"
@@ -29,6 +30,9 @@ data class AppUpdateInfo(
     val expectedSha256: String?,
     val apkSizeBytes: Long?,
     val message: String,
+    val signature: String? = null,
+    val signatureVerified: Boolean = false,
+    val mirrorNodeLabel: String? = null,
 )
 
 private val jsonParser = Json { ignoreUnknownKeys = true }
@@ -133,6 +137,18 @@ fun parseAndroidUpdatePayload(
         val latestCode = androidEntry["version_code"]?.jsonPrimitive?.intOrNull
         val apkUrl = androidEntry["url"]?.jsonPrimitive?.contentOrNull?.takeIf(::isSafeHttpsUrl)
         val sha = extractSha256Digest(androidEntry["sha256"]?.jsonPrimitive?.contentOrNull)
+        val sig = androidEntry["signature"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val sigVerified = if (sig != null && apkUrl != null && sha != null) {
+            Ed25519ManifestVerifier.verifyBase64(
+                OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+                latestVer,
+                sha,
+                apkUrl,
+                sig,
+            )
+        } else {
+            false
+        }
         val sizeBytes = androidEntry["size_bytes"]?.jsonPrimitive?.longOrNull
         val notes = androidEntry["notes"]?.jsonPrimitive?.contentOrNull
             ?: root["notes"]?.jsonPrimitive?.contentOrNull
@@ -152,6 +168,8 @@ fun parseAndroidUpdatePayload(
             apkSizeBytes = sizeBytes,
             message = if (newer) "发现手机端新版本 v$latestVer（当前 v$currentVersion）"
             else "当前已是最新版本（v$currentVersion）",
+            signature = sig,
+            signatureVerified = sigVerified,
         )
     }
 

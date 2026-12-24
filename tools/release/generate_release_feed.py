@@ -176,15 +176,14 @@ def verify_feed_signatures(feed: dict, public_key: bytes) -> bool:
         if str(feed.get(field) or '').strip() != str(primary.get(field) or '').strip():
             return False
     for plat_key, plat in platforms.items():
-        if plat_key.startswith('android-'):
-            continue
         url = str(plat.get('url') or '').strip()
         sha = str(plat.get('sha256') or '').strip()
         sig_str = str(plat.get('signature') or '').strip()
         if not url or not sha or not sig_str:
             return False
         sig = sum_mod.decode_fixed_bytes(sig_str, 64)
-        if not sum_mod.ed25519_verify(public_key, sum_mod.canonical_manifest_payload(version, sha, url), sig):
+        plat_ver = str(plat.get('version') or version).strip() if plat_key.startswith('android-') else version
+        if not sum_mod.ed25519_verify(public_key, sum_mod.canonical_manifest_payload(plat_ver, sha, url), sig):
             return False
     return True
 
@@ -319,6 +318,7 @@ def generate_release_feed(
     android_apk: Path | None = None,
     android_version: str | None = None,
     android_version_code: int | None = None,
+    components_manifest_in: Path | None = None,
     download_base_url: str | None = None,
     output_feed: Path,
     summary_out: Path | None = None,
@@ -406,12 +406,33 @@ def generate_release_feed(
         }
         if android_version_code is not None and android_version_code > 0:
             android_entry['version_code'] = int(android_version_code)
+        if seed is not None:
+            apk_sig = sum_mod.ed25519_sign(seed, sum_mod.canonical_manifest_payload(apk_ver, apk_sha, apk_url))
+            android_entry['signature'] = base64.b64encode(apk_sig).decode('ascii')
         platforms['android-arm64-v8a'] = android_entry
         artifacts_summary['android'] = {
             'path': str(android_apk),
             'filename': android_apk.name,
             **android_entry,
         }
+
+    feed_components: list[dict] | None = None
+    if components_manifest_in is not None and components_manifest_in.is_file():
+        cm = json.loads(components_manifest_in.read_text(encoding='utf-8-sig'))
+        raw_comps = cm.get('components') or []
+        if isinstance(raw_comps, list) and raw_comps:
+            feed_components = []
+            for item in raw_comps:
+                if not isinstance(item, dict):
+                    continue
+                comp_copy = dict(item)
+                comp_url = str(comp_copy.get('url_template') or '').strip()
+                comp_sha = str(comp_copy.get('sha256') or '').strip()
+                comp_ver = str(comp_copy.get('version') or ver).strip()
+                if seed is not None and comp_url and comp_sha:
+                    csig = sum_mod.ed25519_sign(seed, sum_mod.canonical_manifest_payload(comp_ver, comp_sha, comp_url))
+                    comp_copy['signature'] = base64.b64encode(csig).decode('ascii')
+                feed_components.append(comp_copy)
 
     assert primary_entry is not None
     ts_utc = (pub_date or '').strip() or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -426,6 +447,8 @@ def generate_release_feed(
     }
     if 'signature' in primary_entry:
         feed['signature'] = primary_entry['signature']
+    if feed_components:
+        feed['components'] = feed_components
 
     signature_verified = False
     if pub_key is not None:
@@ -488,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--android-apk', type=Path, default=None, help='Optional path to Android arm64-v8a release APK')
     parser.add_argument('--android-version', default=None, help='Optional Android versionName (e.g. 0.1.29)')
     parser.add_argument('--android-version-code', type=int, default=None, help='Optional Android versionCode (e.g. 29)')
+    parser.add_argument('--components-manifest', type=Path, default=None, help='Optional packaged Slim runtime-components.json to embed in latest.json')
     parser.add_argument('--download-base-url', default=None, help='Base HTTPS download URL for installers')
     parser.add_argument('--output-feed', type=Path, required=True, help='Output path for updater feed JSON (e.g. latest.json)')
     parser.add_argument('--summary-out', type=Path, default=None, help='Optional path for structured summary JSON')
@@ -515,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
             android_apk=args.android_apk,
             android_version=args.android_version,
             android_version_code=args.android_version_code,
+            components_manifest_in=args.components_manifest,
             download_base_url=args.download_base_url,
             output_feed=args.output_feed,
             summary_out=args.summary_out,

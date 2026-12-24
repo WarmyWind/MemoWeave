@@ -245,7 +245,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--installer', type=Path, default=None, help='Full Windows NSIS installer path')
     parser.add_argument('--slim-installer', type=Path, default=None, help='Slim Windows NSIS installer path')
     parser.add_argument('--android-apk', type=Path, default=None, help='Android arm64-v8a release APK path')
+    parser.add_argument('--component-zip', type=Path, action='append', default=[], help='Optional Slim runtime component .zip archive to attach to the Release (repeatable)')
+    parser.add_argument('--components-manifest', type=Path, default=None, help='Optional packaged runtime-components.json to embed into latest.json')
     parser.add_argument('--output-dir', type=Path, default=ROOT / '.local/release-staging', help='Staging output directory for ASCII assets & latest.json')
+    parser.add_argument('--ci-preserve-full', action='store_true', help='In CI runs, avoid overwriting an existing Full installer or signed latest.json already published for the tag')
     parser.add_argument('--publish', action='store_true', help='Create/update GitHub Release and upload Full + Slim + APK + latest.json')
     args = parser.parse_args(argv)
 
@@ -262,14 +265,27 @@ def main(argv: list[str] | None = None) -> int:
     staged_full = _stage_ascii_copy(full_src, assets_dir, canonical_ascii_asset_name('full', version)) if full_src and full_src.is_file() else None
     staged_slim = _stage_ascii_copy(slim_src, assets_dir, canonical_ascii_asset_name('slim', version)) if slim_src and slim_src.is_file() else None
     staged_apk = _stage_ascii_copy(apk_src, assets_dir, canonical_ascii_asset_name('android', version, android_ver)) if apk_src and apk_src.is_file() else None
+    staged_components: list[Path] = []
+    for comp_zip in (args.component_zip or []):
+        if comp_zip and comp_zip.is_file():
+            staged_components.append(_stage_ascii_copy(comp_zip, assets_dir, comp_zip.name))
 
     download_base = f'https://github.com/{args.repo}/releases/download/{tag}'
     feed_path = assets_dir / 'latest.json'
     summary_path = assets_dir / 'release-summary.json'
 
+    default_local_priv = ROOT / '.local/release-keys/ed25519-private.b64'
+    sign_env = dict(os.environ)
+    if (
+        not (sign_env.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_FILE') or '').strip()
+        and not (sign_env.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_B64') or '').strip()
+        and default_local_priv.is_file()
+    ):
+        sign_env['MEMOWEAVE_UPDATER_PRIVATE_KEY_FILE'] = str(default_local_priv)
+
     has_sign_key = bool(
-        (os.environ.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_FILE') or '').strip()
-        or (os.environ.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_B64') or '').strip()
+        (sign_env.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_FILE') or '').strip()
+        or (sign_env.get('MEMOWEAVE_UPDATER_PRIVATE_KEY_B64') or '').strip()
     )
     summary = grf.generate_release_feed(
         version=version,
@@ -278,11 +294,13 @@ def main(argv: list[str] | None = None) -> int:
         android_apk=staged_apk,
         android_version=android_ver,
         android_version_code=android_code,
+        components_manifest_in=args.components_manifest,
         download_base_url=download_base,
         output_feed=feed_path,
         summary_out=summary_path,
         notes=notes,
         unsigned_preview=not has_sign_key,
+        env=sign_env,
     )
 
     if not args.publish:
@@ -310,7 +328,23 @@ def main(argv: list[str] | None = None) -> int:
 
     upload_tpl = rel['upload_url']
     existing_assets = {a['name']: a['id'] for a in rel.get('assets', [])}
-    to_upload = [p for p in (staged_full, staged_slim, staged_apk, feed_path) if p is not None and p.is_file()]
+    full_name = canonical_ascii_asset_name('full', version)
+    preserve_existing_feed = (
+        args.ci_preserve_full
+        and staged_full is None
+        and full_name in existing_assets
+        and 'latest.json' in existing_assets
+    )
+    to_upload = [
+        p for p in (
+            staged_full,
+            staged_slim,
+            staged_apk,
+            *staged_components,
+            None if preserve_existing_feed else feed_path,
+        )
+        if p is not None and p.is_file()
+    ]
 
     uploaded = []
     for asset in to_upload:

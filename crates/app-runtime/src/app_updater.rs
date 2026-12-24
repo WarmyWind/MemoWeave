@@ -2,6 +2,7 @@
 use crate::{
     backup_recovery::current_app_version,
     desktop_root::DesktopRoot,
+    download_mirrors,
     runtime_distribution::{default_install_dir, default_runtimes_dir},
     winhttp_client,
 };
@@ -17,6 +18,8 @@ use std::{
 };
 
 pub const OFFICIAL_GITHUB_REPO: &str = "WarmyWind/MemoWeave";
+pub const OFFICIAL_EMBEDDED_ED25519_PUBKEY_B64: &str =
+    "VQP7e5R1aZuVQDsgY5TW/Xay89jdfgieK3eyKQbLwJI=";
 pub const DEFAULT_GITHUB_FEED_URL: &str =
     "https://github.com/WarmyWind/MemoWeave/releases/latest/download/latest.json";
 pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
@@ -275,12 +278,27 @@ pub(crate) fn load_updater_config(install_dir: &Path, explicit: Option<&Path>) -
                     .replace("{{arch}}", "x86_64")
             })
             .filter(|s| !s.is_empty());
+        let resolved_pk = decode_ed25519_pubkey(pubkey_raw)
+            .or_else(|| decode_ed25519_pubkey(OFFICIAL_EMBEDDED_ED25519_PUBKEY_B64));
         return UpdaterConfig {
-            pubkey_bytes: decode_ed25519_pubkey(pubkey_raw),
+            pubkey_bytes: resolved_pk,
             feed_url: feed_raw,
         };
     }
-    UpdaterConfig::default()
+    UpdaterConfig {
+        pubkey_bytes: decode_ed25519_pubkey(OFFICIAL_EMBEDDED_ED25519_PUBKEY_B64),
+        feed_url: None,
+    }
+}
+
+fn is_slim_installation(install_dir: &Path) -> bool {
+    fs::read_to_string(install_dir.join("local-workers.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .is_some_and(|v| {
+            v.get("schema_version").and_then(|x| x.as_u64()) == Some(3)
+                || v.get("distribution_mode").and_then(|x| x.as_str()) == Some("slim")
+        })
 }
 
 pub(crate) fn check_app_update_with_config(
@@ -300,36 +318,23 @@ pub(crate) fn check_app_update_with_config(
         .filter(|s| !is_placeholder_feed_url(s))
         .map(str::to_owned);
 
-    let (primary_feed, fallback_github_api) = if let Some(url) = explicit {
+    let (primary_feed, fallback_github_api) = if let Some(url) = explicit.clone() {
         (url, None)
     } else if let Some(url) = configured_feed {
-        let fb = if !updater_configured && url == DEFAULT_GITHUB_FEED_URL {
+        let fb = if url == DEFAULT_GITHUB_FEED_URL {
             Some(DEFAULT_GITHUB_RELEASES_API_URL.to_owned())
         } else {
             None
         };
         (url, fb)
-    } else if !updater_configured {
+    } else {
         (
             DEFAULT_GITHUB_FEED_URL.to_owned(),
             Some(DEFAULT_GITHUB_RELEASES_API_URL.to_owned()),
         )
-    } else {
-        return Ok(AppUpdateCheckResult {
-            current_version: current_version.to_owned(),
-            latest_version: None,
-            update_available: false,
-            signature_verified: false,
-            updater_configured,
-            pub_date: None,
-            release_notes: None,
-            download_url: None,
-            sha256: None,
-            message: "当前构建尚未配置签名更新源，请配置发布源地址或手动下载新版安装包。".into(),
-        });
     };
 
-    let fetch_json = |url: &str| -> Result<(u16, Vec<u8>), UiError> {
+    let fetch_json = |url: &str, timeout_ms: i32| -> Result<(u16, Vec<u8>), UiError> {
         winhttp_client::parse_and_validate_remote_url(url)
             .map_err(|msg| error("invalid_update_url", &msg))?;
         let (status, _, body) = winhttp_client::send_request_with_body(
@@ -342,101 +347,201 @@ pub(crate) fn check_app_update_with_config(
                 ("X-GitHub-Api-Version", "2022-11-28"),
             ],
             None,
-            15_000,
+            timeout_ms,
             512 * 1024,
         )
         .map_err(|msg| error("update_fetch_failed", &msg))?;
         Ok((status, body))
     };
 
-    let (mut status, mut body) = fetch_json(&primary_feed)?;
-    if status == 404
-        && let Some(api_url) = fallback_github_api.as_deref()
-    {
-        let (fb_status, fb_body) = fetch_json(api_url)?;
-        status = fb_status;
-        body = fb_body;
-    }
-    if status == 404 && fallback_github_api.is_some() {
+    let prefer_slim = is_slim_installation(&default_install_dir());
+    let routes = download_mirrors::build_routes_for_url(&primary_feed, true);
+    let mut last_err: Option<UiError> = None;
+    let mut saw_404 = false;
+
+    for route in &routes {
+        let timeout_ms = if route.is_direct { 15_000 } else { 8_000 };
+        let (status, body) = match fetch_json(&route.url, timeout_ms) {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if status == 404 {
+            saw_404 = true;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            last_err = Some(error(
+                "update_fetch_failed",
+                &format!("检查更新失败（{} HTTP {status}）。", route.node_label),
+            ));
+            continue;
+        }
+        let manifest = match parse_update_payload(&body) {
+            Ok(m) => m,
+            Err(e) => {
+                if !route.is_direct {
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        let win_plat = manifest.platforms.as_ref().and_then(|p| {
+            if prefer_slim {
+                p.get("windows-x86_64-slim")
+                    .or_else(|| p.get("windows-x86_64"))
+                    .or_else(|| p.values().next())
+            } else {
+                p.get("windows-x86_64").or_else(|| p.values().next())
+            }
+        });
+        let dl_url = win_plat
+            .map(|p| p.url.clone())
+            .or_else(|| manifest.url.clone())
+            .unwrap_or_default();
+        let sha256 = win_plat
+            .and_then(|p| p.sha256.clone())
+            .or_else(|| manifest.sha256.clone())
+            .unwrap_or_default();
+        let sig = win_plat
+            .and_then(|p| p.signature.clone())
+            .or_else(|| manifest.signature.clone());
+        if !dl_url.is_empty()
+            && let Err(msg) = winhttp_client::parse_and_validate_remote_url(&dl_url)
+        {
+            if !route.is_direct {
+                last_err = Some(error("invalid_update_url", &msg));
+                continue;
+            }
+            return Err(error("invalid_update_url", &msg));
+        }
+        let signature_verified = if let Some(pk) = &cfg.pubkey_bytes {
+            match sig.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sig_val) => {
+                    if !verify_manifest_ed25519(pk, &manifest.version, &sha256, &dl_url, sig_val) {
+                        let sig_err = error(
+                            "invalid_update_signature",
+                            "更新清单 Ed25519 签名校验失败，内容可能已被篡改，已拒绝更新。",
+                        );
+                        if !route.is_direct {
+                            last_err = Some(sig_err);
+                            continue;
+                        }
+                        return Err(sig_err);
+                    }
+                    true
+                }
+                None => {
+                    // Untrusted mirrors must NEVER supply unsigned manifests when a pubkey is configured.
+                    if !route.is_direct {
+                        last_err = Some(error(
+                            "invalid_update_signature",
+                            "镜像节点返回的更新清单缺少 Ed25519 签名，已跳过该节点并回退官方源。",
+                        ));
+                        continue;
+                    }
+                    if explicit.is_some() {
+                        return Err(error(
+                            "invalid_update_signature",
+                            "更新清单缺少 Ed25519 签名，已拒绝此更新。",
+                        ));
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let update_available = is_newer_version(&manifest.version, current_version);
+        let route_note = if download_mirrors::is_github_acceleratable_url(&primary_feed) {
+            format!("（节点：{}）", route.node_label)
+        } else {
+            String::new()
+        };
+        let message = if update_available {
+            format!(
+                "发现新版本 v{}（当前 v{}）{route_note}。",
+                manifest.version.trim(),
+                current_version
+            )
+        } else {
+            format!("当前已是最新版本（v{}）{route_note}。", current_version)
+        };
         return Ok(AppUpdateCheckResult {
             current_version: current_version.to_owned(),
-            latest_version: Some(current_version.to_owned()),
-            update_available: false,
-            signature_verified: false,
+            latest_version: Some(manifest.version),
+            update_available,
+            signature_verified,
             updater_configured,
-            pub_date: None,
-            release_notes: None,
-            download_url: Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_owned()),
-            sha256: None,
-            message: format!(
-                "当前已是最新版本（v{current_version}），GitHub 官方仓库（{OFFICIAL_GITHUB_REPO}）暂无更高版本发布。"
-            ),
+            pub_date: manifest.pub_date,
+            release_notes: manifest.notes,
+            download_url: (!dl_url.is_empty()).then_some(dl_url),
+            sha256: (!sha256.is_empty()).then_some(sha256),
+            mirror_node_label: Some(route.node_label.clone()),
+            message,
         });
     }
-    if !(200..300).contains(&status) {
-        return Err(error(
-            "update_fetch_failed",
-            &format!("检查更新失败（HTTP {status}）。"),
-        ));
-    }
-    let manifest = parse_update_payload(&body)?;
-    let win_plat = manifest
-        .platforms
-        .as_ref()
-        .and_then(|p| p.get("windows-x86_64").or_else(|| p.values().next()));
-    let dl_url = manifest
-        .url
-        .clone()
-        .or_else(|| win_plat.map(|p| p.url.clone()))
-        .unwrap_or_default();
-    let sha256 = manifest
-        .sha256
-        .clone()
-        .or_else(|| win_plat.and_then(|p| p.sha256.clone()))
-        .unwrap_or_default();
-    let sig = manifest
-        .signature
-        .clone()
-        .or_else(|| win_plat.and_then(|p| p.signature.clone()));
-    if !dl_url.is_empty() {
-        winhttp_client::parse_and_validate_remote_url(&dl_url)
-            .map_err(|msg| error("invalid_update_url", &msg))?;
-    }
-    let signature_verified = if let Some(pk) = &cfg.pubkey_bytes {
-        let Some(sig_val) = sig.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(error(
-                "invalid_update_signature",
-                "更新清单缺少 Ed25519 签名，已拒绝此更新。",
-            ));
-        };
-        if !verify_manifest_ed25519(pk, &manifest.version, &sha256, &dl_url, sig_val) {
-            return Err(error(
-                "invalid_update_signature",
-                "更新清单 Ed25519 签名校验失败，内容可能已被篡改，已拒绝更新。",
-            ));
+
+    if let Some(api_url) = fallback_github_api.as_deref() {
+        let (fb_status, fb_body) = fetch_json(api_url, 15_000)?;
+        if fb_status == 404 {
+            return Ok(AppUpdateCheckResult {
+                current_version: current_version.to_owned(),
+                latest_version: Some(current_version.to_owned()),
+                update_available: false,
+                signature_verified: false,
+                updater_configured,
+                pub_date: None,
+                release_notes: None,
+                download_url: Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_owned()),
+                sha256: None,
+                mirror_node_label: Some("GitHub 官方 API".into()),
+                message: format!(
+                    "当前已是最新版本（v{current_version}），GitHub 官方仓库（{OFFICIAL_GITHUB_REPO}）暂无更高版本发布。"
+                ),
+            });
         }
-        true
-    } else {
-        false
-    };
-    let update_available = is_newer_version(&manifest.version, current_version);
-    let message = if update_available {
-        format!("发现新版本 v{}（当前 v{}）。", manifest.version.trim(), current_version)
-    } else {
-        format!("当前已是最新版本（v{}）。", current_version)
-    };
-    Ok(AppUpdateCheckResult {
-        current_version: current_version.to_owned(),
-        latest_version: Some(manifest.version),
-        update_available,
-        signature_verified,
-        updater_configured,
-        pub_date: manifest.pub_date,
-        release_notes: manifest.notes,
-        download_url: (!dl_url.is_empty()).then_some(dl_url),
-        sha256: (!sha256.is_empty()).then_some(sha256),
-        message,
-    })
+        if (200..300).contains(&fb_status) {
+            let manifest = parse_update_payload(&fb_body)?;
+            let dl_url = manifest.url.clone().unwrap_or_default();
+            let sha256 = manifest.sha256.clone().unwrap_or_default();
+            if !dl_url.is_empty() {
+                winhttp_client::parse_and_validate_remote_url(&dl_url)
+                    .map_err(|msg| error("invalid_update_url", &msg))?;
+            }
+            let update_available = is_newer_version(&manifest.version, current_version);
+            let message = if update_available {
+                format!(
+                    "发现新版本 v{}（当前 v{}）（节点：GitHub 官方 API）。",
+                    manifest.version.trim(),
+                    current_version
+                )
+            } else {
+                format!("当前已是最新版本（v{}）（节点：GitHub 官方 API）。", current_version)
+            };
+            return Ok(AppUpdateCheckResult {
+                current_version: current_version.to_owned(),
+                latest_version: Some(manifest.version),
+                update_available,
+                signature_verified: false,
+                updater_configured,
+                pub_date: manifest.pub_date,
+                release_notes: manifest.notes,
+                download_url: (!dl_url.is_empty()).then_some(dl_url),
+                sha256: (!sha256.is_empty()).then_some(sha256),
+                mirror_node_label: Some("GitHub 官方 API".into()),
+                message,
+            });
+        }
+    }
+
+    if saw_404 {
+        return Err(error("update_fetch_failed", "检查更新失败（HTTP 404）。"));
+    }
+    Err(last_err.unwrap_or_else(|| error("update_fetch_failed", "所有更新源均连接失败，请检查网络或切换加速节点。")))
 }
 
 pub(crate) fn download_and_install_update_into(
@@ -456,11 +561,13 @@ pub(crate) fn download_and_install_update_into(
     let short = &clean_sha[..12];
     let part_path = updates_dir.join(format!("memoweave-update-{short}.exe.part"));
     let final_path = updates_dir.join(format!("memoweave-update-{short}.exe"));
-    winhttp_client::download_to_part_file_resumable(
+    let dl = download_mirrors::download_resumable_with_mirrors(
         download_url.trim(),
         &part_path,
-        120_000,
-        512 * 1024 * 1024,
+        90_000,
+        600 * 1024 * 1024,
+        None,
+        |_| {},
         |_, _| {},
     )
     .map_err(|msg| error("update_download_failed", &msg))?;
@@ -488,15 +595,21 @@ pub(crate) fn download_and_install_update_into(
         false
     };
     let display = clean_path(&final_path);
-    let message = if launched {
-        "安装包 SHA-256 校验通过，已启动静默更新安装程序。".into()
+    let route_suffix = if download_mirrors::is_github_acceleratable_url(download_url) {
+        format!("（已通过 {} 下载）", dl.node_label)
     } else {
-        "安装包已下载并通过 SHA-256 完整性校验，可随时安装。".into()
+        String::new()
+    };
+    let message = if launched {
+        format!("安装包 SHA-256 校验通过{route_suffix}，已启动静默更新安装程序。")
+    } else {
+        format!("安装包已下载并通过 SHA-256 完整性校验{route_suffix}，可随时安装。")
     };
     Ok(AppUpdateInstallResult {
         installer_path: display,
         sha256: actual_sha,
         launched,
+        mirror_node_label: Some(dl.node_label),
         message,
     })
 }

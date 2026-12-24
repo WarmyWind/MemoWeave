@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-24T06:00:00Z",
+  "probe_url": "https://github.com/WarmyWind/MemoWeave/releases/latest/download/latest.json",
+  "nodes": [
+    {
+      "id": "cn-edgeone",
+      "label": "中国大陆加速 · EdgeOne",
+      "region": "cn",
+      "kind": "github_prefix",
+      "prefix": "https://edgeone.gh-proxy.org/",
+      "priority": 10
+    },
+    {
+      "id": "cn-ghproxy-org",
+      "label": "中国大陆加速 · 主线",
+      "region": "cn",
+      "kind": "github_prefix",
+      "prefix": "https://gh-proxy.org/",
+      "priority": 20
+    },
+    {
+      "id": "cn-cdn",
+      "label": "中国大陆加速 · CDN",
+      "region": "cn",
+      "kind": "github_prefix",
+      "prefix": "https://cdn.gh-proxy.org/",
+      "priority": 30
+    },
+    {
+      "id": "cn-hk",
+      "label": "中国香港加速节点",
+      "region": "cn",
+      "kind": "github_prefix",
+      "prefix": "https://hk.gh-proxy.org/",
+      "priority": 40
+    },
+    {
+      "id": "cn-ghproxy-com",
+      "label": "中国大陆加速 · 备用",
+      "region": "cn",
+      "kind": "github_prefix",
+      "prefix": "https://gh-proxy.com/",
+      "priority": 50
+    },
+    {
+      "id": "github-direct",
+      "label": "GitHub 官方直连",
+      "region": "global",
+      "kind": "direct",
+      "prefix": "",
+      "priority": 100
+    }
+  ]
+}

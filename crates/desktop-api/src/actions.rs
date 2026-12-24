@@ -884,6 +884,17 @@ pub enum DesktopAction {
         #[serde(default)]
         launch_installer: Option<bool>,
     },
+    GetDownloadMirrorStatus {
+        #[serde(default)]
+        probe_now: Option<bool>,
+    },
+    SaveDownloadMirrorConfig {
+        mode: String,
+        #[serde(default)]
+        custom_prefix: Option<String>,
+        #[serde(default)]
+        probe_now: Option<bool>,
+    },
     GetSystemErgonomics {},
     SaveSystemErgonomics {
         launch_at_login: bool,

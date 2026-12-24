@@ -1,12 +1,16 @@
-import { ArrowDownToLine, CheckCircle2, ExternalLink, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { ArrowDownToLine, CheckCircle2, ExternalLink, Gauge, Globe, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   checkAppUpdate,
   downloadAndInstallUpdate,
+  getDownloadMirrorStatus,
+  saveDownloadMirrorConfig,
   type AppUpdateCheckResult,
   type AppUpdateInstallResult,
+  type DownloadMirrorStatus,
 } from '../../bridge';
+import { UiSelect } from '../../components/ui/Select';
 import { UiSwitch } from '../../components/ui/Switch';
 import {
   OFFICIAL_GITHUB_RELEASES_URL,
@@ -54,7 +58,93 @@ export function AppUpdaterCard({
   const [localError, setLocalError] = useState('');
   const [localAutoCheck, setLocalAutoCheck] = useState(() => readAutoUpdatePrefs().autoCheckEnabled);
   const [localLastChecked, setLocalLastChecked] = useState(() => readAutoUpdatePrefs().lastCheckedAtMs);
+  const [mirrorStatus, setMirrorStatus] = useState<DownloadMirrorStatus | null>(null);
+  const [mirrorMode, setMirrorMode] = useState('auto');
+  const [customMirrorPrefix, setCustomMirrorPrefix] = useState('');
+  const [mirrorBusy, setMirrorBusy] = useState(false);
   const lockRef = useRef(false);
+  const aliveRef = useRef(true);
+
+  const loadMirrorStatus = useCallback(async (probeNow = false) => {
+    if (!connected) return;
+    setMirrorBusy(true);
+    try {
+      const next = await getDownloadMirrorStatus(probeNow);
+      if (aliveRef.current) {
+        setMirrorStatus(next);
+        setMirrorMode(next.mode || 'auto');
+        setCustomMirrorPrefix(next.custom_prefix || '');
+      }
+      if (probeNow) {
+        const ms = next.active_latency_ms ? ` · ${next.active_latency_ms}ms` : '';
+        toast.success(`已优选下载节点：${next.active_node_label}${ms}`);
+      }
+    } catch (e) {
+      if (probeNow && aliveRef.current) {
+        setLocalError((e as Error).message || '测速优选下载节点失败。');
+      }
+    } finally {
+      if (aliveRef.current) setMirrorBusy(false);
+    }
+  }, [connected]);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    if (connected) void loadMirrorStatus(false);
+    return () => { aliveRef.current = false; };
+  }, [connected, loadMirrorStatus]);
+
+  async function handleMirrorModeChange(nextMode: string) {
+    setMirrorMode(nextMode);
+    setLocalError('');
+    if (nextMode === 'custom') return;
+    if (!connected || mirrorBusy) return;
+    setMirrorBusy(true);
+    try {
+      const next = await saveDownloadMirrorConfig({
+        mode: nextMode,
+        custom_prefix: customMirrorPrefix.trim() || undefined,
+        probe_now: nextMode === 'auto',
+      });
+      if (aliveRef.current) {
+        setMirrorStatus(next);
+        setMirrorMode(next.mode || nextMode);
+      }
+      toast.success(`下载节点已切换：${next.active_node_label}`);
+    } catch (e) {
+      if (aliveRef.current) setLocalError((e as Error).message || '保存下载加速节点失败。');
+    } finally {
+      if (aliveRef.current) setMirrorBusy(false);
+    }
+  }
+
+  async function handleSaveCustomMirror() {
+    const clean = customMirrorPrefix.trim();
+    if (!clean.startsWith('https://') || clean.length < 12) {
+      setLocalError('自定义镜像前缀必须以 https:// 开头（例如 https://mirror.example.com/）。');
+      return;
+    }
+    if (!connected || mirrorBusy) return;
+    setMirrorBusy(true);
+    setLocalError('');
+    try {
+      const next = await saveDownloadMirrorConfig({
+        mode: 'custom',
+        custom_prefix: clean,
+        probe_now: false,
+      });
+      if (aliveRef.current) {
+        setMirrorStatus(next);
+        setMirrorMode(next.mode || 'custom');
+        setCustomMirrorPrefix(next.custom_prefix || clean);
+      }
+      toast.success('已保存自定义下载镜像前缀');
+    } catch (e) {
+      if (aliveRef.current) setLocalError((e as Error).message || '保存自定义镜像前缀失败。');
+    } finally {
+      if (aliveRef.current) setMirrorBusy(false);
+    }
+  }
 
   const checking = autoUpdate ? autoUpdate.checking : localChecking;
   const installing = autoUpdate ? autoUpdate.installing : localInstalling;
@@ -184,6 +274,74 @@ export function AppUpdaterCard({
           ariaLabel="自动检查并推送新版本"
           onCheckedChange={handleToggleAutoCheck}
         />
+      </div>
+
+      <div className="rdist-mirror-box" data-testid="download-mirror-panel">
+        <div className="rdist-mirror-head">
+          <div className="rdist-mirror-copy">
+            <strong>
+              <Globe size={13} aria-hidden="true" />
+              下载加速节点（软件更新与轻量版组件包共用）
+            </strong>
+            <small>
+              {mirrorStatus
+                ? `当前优选：${mirrorStatus.active_node_label}${mirrorStatus.active_latency_ms ? `（${mirrorStatus.active_latency_ms}ms）` : ''} · 失败自动切换并断点续传`
+                : '中国大陆网络自动优选低延迟加速节点，所有文件强制校验 SHA-256。'}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary bkp-action-btn"
+            disabled={!connected || mirrorBusy}
+            onClick={() => void loadMirrorStatus(true)}
+          >
+            <Gauge size={13} className={mirrorBusy ? 'spin' : undefined} aria-hidden="true" />
+            <span>{mirrorBusy ? '测速中…' : '测速优选'}</span>
+          </button>
+        </div>
+        <div className="rdist-mirror-controls">
+          <UiSelect
+            ariaLabel="下载加速节点模式"
+            value={mirrorMode}
+            disabled={!connected || mirrorBusy}
+            onValueChange={v => void handleMirrorModeChange(v)}
+            options={[
+              { value: 'auto', label: '自动优选（中国大陆自动加速）' },
+              { value: 'direct', label: '仅 GitHub 官方直连' },
+              ...(mirrorStatus?.nodes ?? [])
+                .filter(n => n.kind !== 'direct')
+                .map(n => ({
+                  value: `node:${n.id}`,
+                  label: n.latency_ms
+                    ? `${n.label}（${n.latency_ms}ms）`
+                    : n.reachable === false
+                      ? `${n.label}（暂不可达）`
+                      : n.label,
+                })),
+              { value: 'custom', label: '自定义 HTTPS 镜像前缀…' },
+            ]}
+          />
+        </div>
+        {mirrorMode === 'custom' && (
+          <div className="bkp-input-row rdist-mirror-custom">
+            <input
+              type="url"
+              aria-label="自定义加速镜像前缀"
+              placeholder="例如 https://mirror.example.com/"
+              disabled={!connected || mirrorBusy}
+              value={customMirrorPrefix}
+              onChange={e => { setCustomMirrorPrefix(e.target.value); setLocalError(''); }}
+            />
+            <button
+              type="button"
+              className="btn-primary bkp-action-btn"
+              disabled={!connected || mirrorBusy || !customMirrorPrefix.trim()}
+              onClick={() => void handleSaveCustomMirror()}
+            >
+              应用镜像
+            </button>
+          </div>
+        )}
       </div>
 
       <details className="settings-disclosure rdist-feed-disclosure">

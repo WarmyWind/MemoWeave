@@ -138,6 +138,8 @@ fun AppUpdateSettingsCard(
     onDownloadAndInstall: () -> Unit,
     onOpenReleasePage: () -> Unit,
     onDismissVersion: () -> Unit,
+    onSelectMirrorMode: (String) -> Unit = {},
+    onProbeMirrors: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = MemoWeaveTheme.colors
@@ -221,6 +223,76 @@ fun AppUpdateSettingsCard(
                             uncheckedTrackColor = colors.switchUncheckedTrack,
                         ),
                     )
+                }
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = colors.surfaceMuted,
+                border = BorderStroke(1.dp, colors.border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "中国大陆加速节点",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textPrimary,
+                                ),
+                            )
+                            Text(
+                                "当前：${state.activeMirrorLabel}${state.activeMirrorLatencyMs?.let { "（${it}ms）" } ?: ""} · 强制 SHA-256 校验",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onProbeMirrors,
+                            enabled = !state.probingMirrors && !state.downloading,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                        ) {
+                            Text(
+                                if (state.probingMirrors) "测速中…" else "测速优选",
+                                style = MaterialTheme.typography.labelSmall.copy(color = colors.textPrimary),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val quickModes = listOf(
+                            "auto" to "自动优选",
+                            "direct" to "官方直连",
+                            "node:cn-ghproxy-org" to "大陆主线",
+                        )
+                        quickModes.forEach { (modeKey, label) ->
+                            val selected = state.mirrorMode == modeKey
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectMirrorMode(modeKey) },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = colors.brandSoft,
+                                    selectedLabelColor = colors.brandDark,
+                                    labelColor = colors.textSecondary,
+                                ),
+                            )
+                        }
+                    }
                 }
             }
 

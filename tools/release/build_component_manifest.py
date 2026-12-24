@@ -7,9 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TAURI_CONF = ROOT / 'apps/windows/src-tauri/tauri.conf.json'
-DEFAULT_WORKERS = ROOT / '.local/windows-workers-029'
+DEFAULT_WORKERS = ROOT / '.local/windows-workers-033'
 DEFAULT_PI = ROOT / '.local/windows-pi-020'
-DEFAULT_URL_BASE = 'https://releases.memoweave.local/components'
+DEFAULT_URL_BASE = 'https://github.com/WarmyWind/MemoWeave/releases/download'
 
 
 def _read_json(path: Path) -> dict:
@@ -64,7 +64,7 @@ def _describe_component(
         'sha256': sha256,
         'bytes': total_bytes,
         'file_count': file_count,
-        'url_template': f'{base}/v{app_version}/{comp_id}-{version}-win64.zip',
+        'url_template': f'{base}/v{app_version}/MemoWeave_{app_version}_{comp_id}-win64.zip',
     }
 
 

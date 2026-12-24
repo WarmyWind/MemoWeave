@@ -149,6 +149,8 @@ pub(crate) fn allowed_while_stopped(action: &memoweave_desktop::DesktopAction) -
                 | "cancel_runtime_hydration"
                 | "check_app_update"
                 | "download_and_install_update"
+                | "get_download_mirror_status"
+                | "save_download_mirror_config"
                 | "get_system_ergonomics"
                 | "save_system_ergonomics"
                 | "list_post_meeting_summaries"

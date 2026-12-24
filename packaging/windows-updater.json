@@ -22,7 +22,7 @@
   "plugins": {
     "updater": {
       "active": true,
-      "pubkey": "REPLACE_IN_CI_WITH_TAURI_SIGNING_PUBLIC_KEY",
+      "pubkey": "VQP7e5R1aZuVQDsgY5TW/Xay89jdfgieK3eyKQbLwJI=",
       "endpoints": [
         "https://github.com/WarmyWind/MemoWeave/releases/latest/download/latest.json"
       ],

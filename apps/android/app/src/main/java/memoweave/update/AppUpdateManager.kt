@@ -40,6 +40,11 @@ data class AppUpdateUiState(
     val lastCheckedAtMs: Long = 0L,
     val error: String? = null,
     val statusNotice: String? = null,
+    val mirrorMode: String = "auto",
+    val activeMirrorLabel: String = "自动优选（中国大陆加速）",
+    val activeMirrorLatencyMs: Long? = null,
+    val mirrorNodes: List<MirrorNodeInfo> = DownloadMirrorRouter.builtinNodes,
+    val probingMirrors: Boolean = false,
 ) {
     val hasPendingUpdate: Boolean
         get() = info?.updateAvailable == true && !info.latestVersion.isBlank()
@@ -74,12 +79,61 @@ object AppUpdateManager {
     fun ensureLoaded(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val nodes = DownloadMirrorRouter.loadCatalog(context, allowRemoteRefresh = false)
+        val mode = DownloadMirrorRouter.readMode(context)
+        val (activeLabel, activeLat) = DownloadMirrorRouter.currentActiveLabel(context, nodes)
         mutableState.update {
             it.copy(
                 autoCheckEnabled = prefs.getBoolean(KEY_AUTO_CHECK, true),
                 dismissedVersion = prefs.getString(KEY_DISMISSED_VER, null),
                 lastCheckedAtMs = prefs.getLong(KEY_LAST_CHECKED_MS, 0L),
+                mirrorMode = mode,
+                activeMirrorLabel = activeLabel,
+                activeMirrorLatencyMs = activeLat,
+                mirrorNodes = nodes,
             )
+        }
+    }
+
+    fun setMirrorMode(context: Context, mode: String, customPrefix: String? = null) {
+        ensureLoaded(context)
+        DownloadMirrorRouter.saveMode(context, mode, customPrefix)
+        val nodes = DownloadMirrorRouter.loadCatalog(context, allowRemoteRefresh = false)
+        val (activeLabel, activeLat) = DownloadMirrorRouter.currentActiveLabel(context, nodes)
+        mutableState.update {
+            it.copy(
+                mirrorMode = mode,
+                activeMirrorLabel = activeLabel,
+                activeMirrorLatencyMs = activeLat,
+                mirrorNodes = nodes,
+                statusNotice = "下载加速模式已切换：$activeLabel",
+            )
+        }
+        if (mode == "auto") {
+            probeMirrors(context)
+        }
+    }
+
+    fun probeMirrors(context: Context) {
+        ensureLoaded(context)
+        val appCtx = context.applicationContext
+        mutableState.update { it.copy(probingMirrors = true) }
+        scope.launch {
+            runCatching {
+                val (nodes, snap) = DownloadMirrorRouter.probeNodes(appCtx, force = true)
+                val (activeLabel, activeLat) = DownloadMirrorRouter.currentActiveLabel(appCtx, nodes, snap)
+                mutableState.update {
+                    it.copy(
+                        probingMirrors = false,
+                        mirrorNodes = nodes,
+                        activeMirrorLabel = activeLabel,
+                        activeMirrorLatencyMs = activeLat,
+                        statusNotice = "已优选下载节点：$activeLabel${activeLat?.let { ms -> "（${ms}ms）" } ?: ""}",
+                    )
+                }
+            }.onFailure {
+                mutableState.update { it.copy(probingMirrors = false) }
+            }
         }
     }
 
@@ -131,17 +185,22 @@ object AppUpdateManager {
         scope.launch {
             try {
                 val info = fetchLatestUpdateInfo(
+                    context = appCtx,
                     currentVersion = BuildConfig.VERSION_NAME,
                     currentVersionCode = BuildConfig.VERSION_CODE,
                 )
                 val now = System.currentTimeMillis()
                 val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 prefs.edit().putLong(KEY_LAST_CHECKED_MS, now).apply()
+                val nodes = DownloadMirrorRouter.loadCatalog(appCtx, allowRemoteRefresh = false)
+                val (activeLabel, activeLat) = DownloadMirrorRouter.currentActiveLabel(appCtx, nodes)
                 mutableState.update {
                     it.copy(
                         checking = false,
                         info = info,
                         lastCheckedAtMs = now,
+                        activeMirrorLabel = info.mirrorNodeLabel ?: activeLabel,
+                        activeMirrorLatencyMs = activeLat,
                         error = null,
                         statusNotice = if (!silent) info.message else it.statusNotice,
                     )
@@ -192,33 +251,82 @@ object AppUpdateManager {
                 val finalFile = File(updatesDir, "memoweave-update.apk")
                 if (partFile.exists()) partFile.delete()
 
-                val conn = openSecureConnection(apkUrl!!)
-                val status = conn.responseCode
-                if (status !in 200..299) {
-                    conn.disconnect()
-                    throw IllegalStateException("HTTP $status")
-                }
-                val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: info.apkSizeBytes ?: -1L
-                val digest = MessageDigest.getInstance("SHA-256")
-                var readTotal = 0L
-                conn.inputStream.use { input ->
-                    partFile.outputStream().use { out ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            digest.update(buf, 0, n)
-                            readTotal += n
-                            if (totalBytes > 0L) {
-                                val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                mutableState.update { it.copy(downloadProgress = pct) }
+                val routes = DownloadMirrorRouter.buildRoutesForUrl(appCtx, apkUrl!!, allowProbe = true)
+                var succeededRoute: ResolvedMirrorRoute? = null
+                var lastErr: Exception? = null
+                for ((idx, route) in routes.withIndex()) {
+                    try {
+                        val existingBytes = if (partFile.exists()) partFile.length() else 0L
+                        val notice = if (idx == 0) {
+                            "正在通过 ${route.nodeLabel} 下载更新包…"
+                        } else {
+                            "已自动切换至 ${route.nodeLabel} 断点续传…"
+                        }
+                        mutableState.update {
+                            it.copy(
+                                activeMirrorLabel = route.nodeLabel,
+                                statusNotice = notice,
+                            )
+                        }
+                        val headers = if (existingBytes > 0L) {
+                            mapOf("Range" to "bytes=$existingBytes-")
+                        } else {
+                            emptyMap()
+                        }
+                        val conn = openSecureConnection(route.url, headers)
+                        val status = conn.responseCode
+                        if (status == 416 && existingBytes > 0L) {
+                            conn.disconnect()
+                            succeededRoute = route
+                            break
+                        }
+                        if (status !in listOf(200, 206)) {
+                            conn.disconnect()
+                            throw IllegalStateException("HTTP $status")
+                        }
+                        val append = status == 206 && existingBytes > 0L
+                        var readTotal = if (append) existingBytes else 0L
+                        val contentLen = conn.contentLengthLong
+                        val totalBytes = when {
+                            append && contentLen > 0L -> existingBytes + contentLen
+                            !append && contentLen > 0L -> contentLen
+                            else -> info.apkSizeBytes ?: -1L
+                        }
+                        conn.inputStream.use { input ->
+                            java.io.FileOutputStream(partFile, append).use { out ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                    readTotal += n
+                                    if (totalBytes > 0L) {
+                                        val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                        mutableState.update { it.copy(downloadProgress = pct) }
+                                    }
+                                }
                             }
                         }
+                        conn.disconnect()
+                        succeededRoute = route
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
                     }
                 }
-                conn.disconnect()
+                if (succeededRoute == null) {
+                    throw lastErr ?: IllegalStateException("所有加速节点与官方源均下载失败")
+                }
 
+                val digest = MessageDigest.getInstance("SHA-256")
+                partFile.inputStream().use { input ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                    }
+                }
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 val expectedSha = info.expectedSha256?.lowercase()
                 if (expectedSha != null && actualSha != expectedSha) {
@@ -233,7 +341,7 @@ object AppUpdateManager {
                         downloading = false,
                         downloadProgress = 100,
                         downloadedApkPath = finalFile.absolutePath,
-                        statusNotice = "更新包已下载并校验完成，正在拉起安装程序…",
+                        statusNotice = "已通过 ${succeededRoute.nodeLabel} 下载并校验完成，正在拉起安装程序…",
                     )
                 }
                 launchApkInstaller(appCtx, finalFile)
@@ -284,10 +392,34 @@ object AppUpdateManager {
         appCtx.startActivity(installIntent)
     }
 
-    private fun fetchLatestUpdateInfo(currentVersion: String, currentVersionCode: Int): AppUpdateInfo {
-        val primary = httpGetJson(OfficialUpdateChannel.DEFAULT_FEED_URL)
-        if (primary.first in 200..299 && primary.second != null) {
-            return parseAndroidUpdatePayload(primary.second!!, currentVersion, currentVersionCode)
+    private fun fetchLatestUpdateInfo(
+        context: Context,
+        currentVersion: String,
+        currentVersionCode: Int,
+    ): AppUpdateInfo {
+        val routes = DownloadMirrorRouter.buildRoutesForUrl(
+            context,
+            OfficialUpdateChannel.DEFAULT_FEED_URL,
+            allowProbe = true,
+        )
+        for (route in routes) {
+            val res = runCatching { httpGetJson(route.url) }.getOrNull() ?: continue
+            if (res.first in 200..299 && res.second != null) {
+                val parsed = runCatching {
+                    parseAndroidUpdatePayload(res.second!!, currentVersion, currentVersionCode)
+                }.getOrNull() ?: continue
+                // Reject invalid or unsigned manifests coming from third-party mirrors.
+                if (parsed.signature != null && !parsed.signatureVerified) {
+                    continue
+                }
+                if (!route.isDirect && parsed.apkDownloadUrl != null && !parsed.signatureVerified) {
+                    continue
+                }
+                return parsed.copy(
+                    mirrorNodeLabel = route.nodeLabel,
+                    message = "${parsed.message}（节点：${route.nodeLabel}）",
+                )
+            }
         }
         val fallback = httpGetJson(OfficialUpdateChannel.DEFAULT_RELEASES_API_URL)
         if (fallback.first == 404) {
@@ -295,6 +427,7 @@ object AppUpdateManager {
         }
         if (fallback.first in 200..299 && fallback.second != null) {
             return parseAndroidUpdatePayload(fallback.second!!, currentVersion, currentVersionCode)
+                .copy(mirrorNodeLabel = "GitHub 官方 API")
         }
         throw IllegalStateException("HTTP ${fallback.first}")
     }

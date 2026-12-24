@@ -105,4 +105,53 @@ class AppUpdateCheckerTest {
         assertFalse(AppUpdateUiState(info = info, dismissedVersion = "v0.1.30").bannerVisible)
         assertTrue(AppUpdateUiState(info = info, dismissedVersion = "0.1.29").bannerVisible)
     }
+
+    @Test
+    fun downloadMirrorRouterRewritesGithubAndSelectsFastestChinaNode() {
+        val cnNode = DownloadMirrorRouter.builtinNodes.first { it.id == "cn-edgeone" }
+        val apkUrl = "https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.67/MemoWeave_0.1.31_android-arm64-v8a.apk"
+        assertEquals(
+            "https://edgeone.gh-proxy.org/$apkUrl",
+            DownloadMirrorRouter.rewriteUrlForNode(apkUrl, cnNode),
+        )
+        assertNull(DownloadMirrorRouter.rewriteUrlForNode("https://intranet.corp.example/app.apk", cnNode))
+
+        val bucketNode = MirrorNodeInfo("cn-oss", "OSS", "cn", "release_base", "https://dl.memoweave.cn/releases/", 1)
+        assertEquals(
+            "https://dl.memoweave.cn/releases/v0.1.67/MemoWeave_0.1.31_android-arm64-v8a.apk",
+            DownloadMirrorRouter.rewriteUrlForNode(apkUrl, bucketNode),
+        )
+
+        // Direct < 650ms wins; slow direct in China selects fastest China mirror
+        assertEquals(
+            "github-direct",
+            DownloadMirrorRouter.selectBestAutoNode(
+                DownloadMirrorRouter.builtinNodes,
+                mapOf("github-direct" to 250L, "cn-hk" to 200L),
+                chinaHint = true,
+            ),
+        )
+        assertEquals(
+            "cn-hk",
+            DownloadMirrorRouter.selectBestAutoNode(
+                DownloadMirrorRouter.builtinNodes,
+                mapOf("github-direct" to 5100L, "cn-edgeone" to 880L, "cn-hk" to 390L),
+                chinaHint = true,
+            ),
+        )
+    }
+
+    @Test
+    fun ed25519VerifierRejectsInvalidSignature() {
+        val badSig = java.util.Base64.getEncoder().encodeToString(ByteArray(64) { 1 })
+        assertFalse(
+            Ed25519ManifestVerifier.verifyBase64(
+                OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+                "0.1.31",
+                "a".repeat(64),
+                "https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.67/MemoWeave_0.1.31_android-arm64-v8a.apk",
+                badSig,
+            ),
+        )
+    }
 }

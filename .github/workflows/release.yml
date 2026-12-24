@@ -92,12 +92,13 @@ jobs:
       - name: Stage unified latest.json and publish GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MEMOWEAVE_UPDATER_PRIVATE_KEY_B64: ${{ secrets.MEMOWEAVE_UPDATER_PRIVATE_KEY_B64 }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           SLIM="$(find release-artifacts/windows-installers -name '*slim-setup.exe' | head -n 1 || true)"
           FULL="$(find release-artifacts/windows-installers -name '*-setup.exe' ! -name '*slim-setup.exe' | head -n 1 || true)"
           APK="$(find release-artifacts/android-apk -name '*.apk' | head -n 1 || true)"
-          ARGS=(--tag "$TAG" --publish)
+          ARGS=(--tag "$TAG" --publish --ci-preserve-full)
           [ -n "$FULL" ] && ARGS+=(--installer "$FULL")
           [ -n "$SLIM" ] && ARGS+=(--slim-installer "$SLIM")
           [ -n "$APK" ] && ARGS+=(--android-apk "$APK")

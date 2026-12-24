@@ -207,6 +207,8 @@ pub struct AppUpdateCheckResult {
     pub download_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_node_label: Option<String>,
     pub message: String,
 }
 
@@ -215,7 +217,37 @@ pub struct AppUpdateInstallResult {
     pub installer_path: String,
     pub sha256: String,
     pub launched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_node_label: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadMirrorNodeStatus {
+    pub id: String,
+    pub label: String,
+    pub region: String,
+    pub kind: String,
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachable: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadMirrorStatus {
+    /// `"auto" | "direct" | "node:<id>" | "custom"`.
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_prefix: Option<String>,
+    pub active_node_id: String,
+    pub active_node_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_latency_ms: Option<u64>,
+    pub china_hint: bool,
+    pub mirrors_source: String,
+    pub nodes: Vec<DownloadMirrorNodeStatus>,
 }
 
 #[cfg(test)]
@@ -344,6 +376,23 @@ mod tests {
             launch_installer: Some(false),
         })
         .is_ok());
+        assert!(send(DesktopAction::GetDownloadMirrorStatus { probe_now: Some(false) }).is_ok());
+        assert!(send(DesktopAction::SaveDownloadMirrorConfig {
+            mode: "auto".into(),
+            custom_prefix: None,
+            probe_now: Some(false),
+        })
+        .is_ok());
+        assert_eq!(
+            send(DesktopAction::SaveDownloadMirrorConfig {
+                mode: "custom".into(),
+                custom_prefix: Some("http://evil.example.com/".into()),
+                probe_now: Some(false),
+            })
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
         assert_eq!(
             crate::SystemErgonomicsSettings::default().quick_search_shortcut,
             "Ctrl+Shift+Space"
