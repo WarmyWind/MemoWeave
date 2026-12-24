@@ -42,21 +42,38 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: apps/windows/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows frontend
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Windows frontend dependencies
+        shell: bash
         working-directory: apps/windows
-        run: |
-          npm ci
-          npm run build
-          node --test tests/*.test.mjs
-      - name: Build Windows Desktop release binary & Slim NSIS installer
+        run: npm ci
+      - name: Build Windows frontend
+        shell: bash
+        working-directory: apps/windows
+        run: npm run build
+      - name: Test Windows frontend
+        shell: bash
+        working-directory: apps/windows
+        run: node --test tests/*.test.mjs
+      - name: Build Windows Desktop release binaries
         shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') {
+            $env:OPENSSL_SRC_PERL = 'C:\Strawberry\perl\bin\perl.exe'
+            $env:PERL = 'C:\Strawberry\perl\bin\perl.exe'
+            $env:PERL_BADLANG = '0'
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+          }
           cargo build --release -p memoweave-desktop --bin memoweave-desktop
           cargo build --release -p memoweave-capture-screen-windows --bin screen-worker
           cargo build --release -p memoweave-execution --bin window-control-worker
-          npx --prefix apps/windows tauri build --no-bundle
-          npx --prefix apps/windows tauri bundle --bundles nsis
+      - name: Bundle Windows Slim NSIS installer
+        shell: pwsh
+        run: python tools/release/windows_bundle.py --slim --ci
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installers

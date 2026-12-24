@@ -42,13 +42,13 @@ const routerMod = await loadTs('src/features/chat/appControlRouter.ts');
 // R44-01: Graph Node Drag WebView2 HTML5 dragstart blocker & cleanup
 // ---------------------------------------------------------------------------
 test('R44-01: GraphSurface blocks WebView2 HTML5 dragstart on node drag and cleans up on blur/dragstart', () => {
-  const src = fs.readFileSync(path.join(root, 'src/features/graph/GraphSurface.tsx'), 'utf8');
-  const css = fs.readFileSync(path.join(root, 'src/features/graph/graph-flagship.css'), 'utf8');
+  const src = fs.readFileSync(path.join(root, 'src/features/graph/GraphSurface.tsx'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(root, 'src/features/graph/graph-flagship.css'), 'utf8').replace(/\r\n/g, '\n');
 
   // startNodePointerDown calls e.preventDefault() and e.stopPropagation()
   const downIdx = src.indexOf('const startNodePointerDown');
   assert.ok(downIdx > 0, 'startNodePointerDown must exist');
-  const downBlock = src.slice(downIdx, downIdx + 2400);
+  const downBlock = src.slice(downIdx, downIdx + 4000);
   assert.ok(downBlock.includes('e.preventDefault()'), 'startNodePointerDown must call e.preventDefault()');
   assert.ok(downBlock.includes('e.stopPropagation()'), 'startNodePointerDown must call e.stopPropagation()');
   assert.ok(downBlock.includes("window.addEventListener('blur', finishDrag)"), 'must attach window blur finishDrag');

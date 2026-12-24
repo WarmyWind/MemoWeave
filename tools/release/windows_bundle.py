@@ -49,6 +49,8 @@ def main() -> int:
                         help='Staged Pi runtime used to compute --slim runtime-components.json')
     parser.add_argument('--allow-bundled-models', action='store_true',
                         help='Allow bundling verified local model components into the standard installer')
+    parser.add_argument('--ci', action='store_true',
+                        help='Use CI-safe Tauri bundling (disable useLocalToolsDir and allow empty staged component inventories)')
     args = parser.parse_args()
 
     app = ROOT / 'apps/windows'
@@ -94,10 +96,24 @@ def main() -> int:
                 encoding='utf-8',
             )
             inventory[descriptor.as_posix()] = 'local-workers.json'
-            manifest = build_manifest(
-                worker_runtime=args.manifest_workers,
-                pi_runtime=args.manifest_pi,
-            )
+            if args.ci and (
+                not (args.manifest_workers / 'files.json').is_file()
+                or not (args.manifest_pi / 'files.json').is_file()
+            ):
+                ver = json.loads(
+                    (ROOT / 'apps/windows/src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig')
+                )['version']
+                manifest = {
+                    'schema_version': 1,
+                    'app_version': ver,
+                    'distribution_mode': 'slim',
+                    'components': [],
+                }
+            else:
+                manifest = build_manifest(
+                    worker_runtime=args.manifest_workers,
+                    pi_runtime=args.manifest_pi,
+                )
             comp_file = assembly / 'runtime-components.json'
             comp_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             inventory[comp_file.as_posix()] = 'runtime-components.json'
@@ -151,6 +167,8 @@ def main() -> int:
         bundle = {'resources': inventory}
         hooks = resolve_installer_hooks(bool(args.worker_runtime))
         bundle['windows'] = {'nsis': {'installerHooks': hooks.as_posix()}}
+        if args.ci:
+            bundle['useLocalToolsDir'] = False
         overrides['bundle'] = bundle
         command = [node, str(cli), 'bundle', '--ci', '--no-sign', '--no-binary-patching',
                    '--config', str(ROOT / 'packaging/windows-candidate.json'),
@@ -162,7 +180,15 @@ def main() -> int:
             ver = json.loads((ROOT / 'apps/windows/src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig'))['version']
             nsis_dir = ROOT / 'target' / build / 'bundle' / 'nsis'
             raw_setup = nsis_dir / f'织记_{ver}_x64-setup.exe'
-            slim_setup = nsis_dir / f'织记_{ver}_x64-slim-setup.exe'
+            if not raw_setup.is_file():
+                cands = sorted(
+                    p for p in nsis_dir.glob(f'*_{ver}_x64-setup.exe')
+                    if p.is_file() and 'slim' not in p.name.lower()
+                )
+                if cands:
+                    raw_setup = cands[0]
+            slim_name = f'MemoWeave_{ver}_x64-slim-setup.exe' if args.ci else f'织记_{ver}_x64-slim-setup.exe'
+            slim_setup = nsis_dir / slim_name
             if raw_setup.is_file():
                 shutil.move(str(raw_setup), str(slim_setup))
                 mb = slim_setup.stat().st_size / (1024 * 1024)
@@ -170,6 +196,9 @@ def main() -> int:
                 if mb >= 50.0:
                     print(f'[slim] ERROR: Slim installer exceeded 50 MiB limit ({mb:.2f} MiB)', file=sys.stderr)
                     return 2
+            else:
+                print(f'[slim] ERROR: Expected NSIS installer not found in {nsis_dir}', file=sys.stderr)
+                return 2
         return rc
 
 
