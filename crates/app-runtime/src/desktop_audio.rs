@@ -116,6 +116,11 @@ struct RetainedAudio {
     version: u64,
     progress: Arc<AudioProgress>,
 }
+struct AudioStopSignal {
+    capture_stop: Arc<AtomicBool>,
+    cancel_processing: Arc<AtomicBool>,
+    progress: Option<Arc<AudioProgress>>,
+}
 pub(crate) struct DesktopAudio {
     profile: Arc<LocalProfile>,
     sources: Arc<SourceStore>,
@@ -134,6 +139,9 @@ pub(crate) struct DesktopAudio {
     generation: Arc<AtomicU64>,
     choices: Mutex<BTreeMap<RunId, Choice>>,
     running: Mutex<BTreeMap<u8, Running>>,
+    /// Lightweight leaf-locked registry of active audio stop/cancel atomic flags;
+    /// never held across I/O, SQLite, or WASAPI calls so `restrict()` is always non-blocking.
+    stop_signals: Mutex<Vec<AudioStopSignal>>,
     serial: Mutex<()>,
     proactive_doc: Option<ProtectedDocument>,
     proactive_config: Mutex<ProactiveAudioConfig>,
@@ -201,6 +209,7 @@ impl DesktopAudio {
             generation: Arc::new(AtomicU64::new(1)),
             choices: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
+            stop_signals: Mutex::new(Vec::new()),
             serial: Mutex::new(()),
             proactive_doc,
             proactive_config: Mutex::new(initial_proactive),
@@ -934,12 +943,12 @@ impl DesktopAudio {
                 id: format!("root-audio:{}", RunId::new()),
             };
             let perception = GrantId::new();
+            let now = chrono::Utc::now();
             let mut grants = snapshot.grants;
-            if let Some(old) = running.get(&key(choice.option.input))
-                && let Some(previous) = grants.iter_mut().find(|g| g.id == old.perception)
-            {
-                previous.revoked = true;
+            if let Some(old) = running.get(&key(choice.option.input)) {
+                memoweave_policy::revoke_grant(&mut grants, old.perception, now);
             }
+            memoweave_policy::compact_grants(&mut grants, now);
             for (permission, id) in [
                 (Permission::Perception, perception),
                 (Permission::Memory, GrantId::new()),
@@ -951,7 +960,11 @@ impl DesktopAudio {
                     purposes: BTreeSet::from(["work_memory".into()]),
                     use_scope: UseScope::LongTerm,
                     external_providers: BTreeSet::new(),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::days(180)),
+                    expires_at: if permission == Permission::Memory {
+                        None
+                    } else {
+                        Some(now + chrono::Duration::days(180))
+                    },
                     revoked: false,
                 });
             }
@@ -1088,6 +1101,7 @@ impl DesktopAudio {
         });
         let proactive_mode = choice.proactive;
         let progress = retained_progress.unwrap_or_else(|| Arc::new(AudioProgress::default()));
+        self.register_stop_signal(&capture_stop, &cancel_processing, Some(&progress));
         progress.proactive_phase.store(
             if proactive_mode {
                 PROACTIVE_PHASE_STANDBY
@@ -1475,9 +1489,93 @@ impl DesktopAudio {
             activity: self.activity.clone(),
         }
     }
+    pub(super) fn register_stop_signal(
+        &self,
+        capture_stop: &Arc<AtomicBool>,
+        cancel_processing: &Arc<AtomicBool>,
+        progress: Option<&Arc<AudioProgress>>,
+    ) {
+        if let Ok(mut signals) = self.stop_signals.lock() {
+            signals.retain(|s| {
+                Arc::strong_count(&s.capture_stop) > 1
+                    || Arc::strong_count(&s.cancel_processing) > 1
+            });
+            signals.push(AudioStopSignal {
+                capture_stop: capture_stop.clone(),
+                cancel_processing: cancel_processing.clone(),
+                progress: progress.cloned(),
+            });
+        }
+    }
+    pub(crate) fn has_active_stop_targets(&self) -> bool {
+        if self.stop_signals.lock().is_ok_and(|signals| {
+            signals.iter().any(|s| {
+                !s.capture_stop.load(Ordering::Acquire)
+                    || !s.cancel_processing.load(Ordering::Acquire)
+            })
+        }) {
+            return true;
+        }
+        let remote_active = match self.meeting_remote.try_lock() {
+            Ok(mut slot) => slot.as_mut().is_some_and(|r| !r.control.poll().input_stopped),
+            Err(_) => true,
+        };
+        if remote_active {
+            return true;
+        }
+        match self.running.try_lock() {
+            Ok(mut rows) => rows.values_mut().any(|r| {
+                r.desired != DesiredState::Stopped || !r.control.poll().input_stopped
+            }),
+            Err(_) => true,
+        }
+    }
+    fn emit_idle_level_nonblocking(&self) {
+        let sensitivity = self.current_sensitivity();
+        let noise_floor_db = f32::from_bits(self.live_noise_floor_db.load(Ordering::Acquire));
+        let updated_ms = chrono::Utc::now().timestamp_millis();
+        let snapshot = AudioLiveLevel {
+            active: false,
+            device_name: None,
+            rms: 0.0,
+            db_fs: -96.0,
+            noise_floor_db,
+            vad_active: false,
+            clipping: false,
+            sensitivity,
+            updated_ms,
+        };
+        if let Ok(mut slot) = self.live_level.try_lock() {
+            *slot = snapshot.clone();
+        }
+        if let Ok(guard) = self.level_callback.try_lock()
+            && let Some(cb) = guard.as_ref()
+            && let Ok(val) = serde_json::to_value(&snapshot)
+        {
+            cb(val);
+        }
+    }
     pub fn restrict(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.detach_meeting_remote(false);
+        if let Ok(mut signals) = self.stop_signals.lock() {
+            for signal in signals.iter() {
+                signal.capture_stop.store(true, Ordering::Release);
+                signal.cancel_processing.store(true, Ordering::Release);
+                if let Some(progress) = &signal.progress {
+                    progress
+                        .proactive_phase
+                        .store(PROACTIVE_PHASE_OFF, Ordering::Release);
+                }
+            }
+            signals.retain(|s| {
+                Arc::strong_count(&s.capture_stop) > 1
+                    || Arc::strong_count(&s.cancel_processing) > 1
+            });
+        }
+        // Non-blocking stop only: NEVER call blocking SQLite `policy().replace_grants(...)`
+        // inside `restrict()`, honoring `DeletionCoordinator`'s non-blocking invalidator contract.
+        self.restrict_meeting_remote();
+        let mut emit_idle = false;
         if let Ok(mut running) = self.running.try_lock() {
             for r in running.values_mut() {
                 r.desired = DesiredState::Stopped;
@@ -1495,8 +1593,13 @@ impl DesktopAudio {
                     DesiredState::Stopped,
                 ));
             }
+            emit_idle = !running.values_mut().any(|r| {
+                r.desired == DesiredState::Active && !r.control.poll().input_stopped
+            });
         }
-        self.emit_idle_level_if_inactive();
+        if emit_idle {
+            self.emit_idle_level_nonblocking();
+        }
     }
     pub fn pause(&self, input: AudioInputKind) -> Result<DesktopView, UiError> {
         let _serial = self.serial.try_lock().map_err(|_| failed())?;
@@ -1595,14 +1698,7 @@ impl DesktopAudio {
         if let Some(id) = perception {
             let snapshot = self.profile.policy().snapshot().map_err(|_| failed())?;
             let mut grants = snapshot.grants;
-            let mut changed = false;
-            for grant in &mut grants {
-                if grant.id == id && !grant.revoked {
-                    grant.revoked = true;
-                    changed = true;
-                }
-            }
-            if changed {
+            if memoweave_policy::revoke_grant(&mut grants, id, chrono::Utc::now()) {
                 self.profile
                     .policy()
                     .replace_grants(snapshot.epochs.policy, grants, "explicit-native-audio-stop")
@@ -2078,5 +2174,136 @@ mod audio_telemetry_tests {
         );
         assert_eq!(clip.verdict, "clipping");
         assert!(clip.clipping);
+    }
+
+    #[test]
+    fn audio_restrict_flips_atomic_stop_flags_while_running_locked_and_never_blocks_on_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let audio = root.audio_for_test().clone();
+
+        // Seed an active meeting remote perception grant & synthetic MeetingRemoteStream.
+        let meeting_grant_id = GrantId::new();
+        let meeting_res = Resource {
+            channel: Channel::SystemAudio,
+            id: format!("meeting-remote:{}", RunId::new()),
+        };
+        {
+            let snap = root.profile().policy().snapshot().unwrap();
+            let mut grants = snap.grants;
+            grants.push(Grant {
+                id: meeting_grant_id,
+                permission: Permission::Perception,
+                resources: BTreeSet::from([meeting_res.clone()]),
+                purposes: BTreeSet::from(["work_memory".into()]),
+                use_scope: UseScope::LongTerm,
+                external_providers: BTreeSet::new(),
+                expires_at: None,
+                revoked: false,
+            });
+            root.profile()
+                .policy()
+                .replace_grants(snap.epochs.policy, grants, "test-meeting-remote-grant")
+                .unwrap();
+        }
+        let remote_stop = Arc::new(AtomicBool::new(false));
+        audio.register_stop_signal(&remote_stop, &remote_stop, None);
+        {
+            let control = CaptureLifecycle::new(meeting_res.id.clone(), audio.boot).unwrap();
+            *audio.meeting_remote.lock().unwrap() = Some(MeetingRemoteStream {
+                process_id: 9999,
+                resource: meeting_res,
+                perception: meeting_grant_id,
+                version: 1,
+                control,
+                stop: remote_stop.clone(),
+                sink: None,
+            });
+        }
+
+        // Also register an active primary capture/processing stop signal pair.
+        let capture_stop = Arc::new(AtomicBool::new(false));
+        let cancel_processing = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AudioProgress::default());
+        progress
+            .proactive_phase
+            .store(PROACTIVE_PHASE_RECORDING, Ordering::Release);
+        audio.register_stop_signal(&capture_stop, &cancel_processing, Some(&progress));
+        assert!(audio.has_active_stop_targets());
+
+        // Hold BOTH the SQLite writer lock AND `audio.running` lock simultaneously!
+        let writer = root.profile().storage().module_writer("STO").unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let epochs = root.profile().policy().cache_stamp().unwrap().epochs;
+        let db_holder = std::thread::spawn(move || {
+            writer
+                .command(
+                    &memoweave_storage::CommandSpec {
+                        idempotency_key: "test-hold-sto-during-restrict".into(),
+                        input_hash: "a".repeat(64),
+                        epochs,
+                        compare_and_swap: vec![],
+                    },
+                    || Ok(()),
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(serde_json::json!(true))
+                    },
+                )
+                .unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _running_guard = audio.running.lock().unwrap();
+
+        let started = Instant::now();
+        let audio_bg = audio.clone();
+        let restrict_handle = std::thread::spawn(move || {
+            audio_bg.restrict();
+        });
+        restrict_handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "audio.restrict() must never block on self.running or SQLite writer!"
+        );
+
+        assert!(capture_stop.load(Ordering::Acquire));
+        assert!(cancel_processing.load(Ordering::Acquire));
+        assert!(remote_stop.load(Ordering::Acquire));
+        assert_eq!(
+            progress.proactive_phase.load(Ordering::Acquire),
+            PROACTIVE_PHASE_OFF
+        );
+
+        drop(_running_guard);
+        release_tx.send(()).unwrap();
+        db_holder.join().unwrap();
+
+        // `meeting_grant_id` must NOT have been revoked during non-blocking restrict().
+        let snap_after_restrict = root.profile().policy().snapshot().unwrap();
+        let meeting_grant_after_restrict = snap_after_restrict
+            .grants
+            .iter()
+            .find(|g| g.id == meeting_grant_id)
+            .expect("meeting grant must still exist after non-blocking restrict()");
+        assert!(
+            !meeting_grant_after_restrict.revoked,
+            "non-blocking restrict() must not perform synchronous SQLite revocation on meeting_grant_id"
+        );
+
+        // Deferred cleanup in detach_meeting_remote() still revokes the grant cleanly afterward!
+        let epoch_before_detach = snap_after_restrict.epochs.policy;
+        audio.detach_meeting_remote(false);
+        let snap_after_detach = root.profile().policy().snapshot().unwrap();
+        assert!(snap_after_detach.epochs.policy > epoch_before_detach);
+        assert!(
+            snap_after_detach
+                .grants
+                .iter()
+                .find(|g| g.id == meeting_grant_id)
+                .map_or(true, |g| g.revoked),
+            "detach_meeting_remote() must revoke or prune meeting_grant_id"
+        );
     }
 }

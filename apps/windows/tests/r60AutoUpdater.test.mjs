@@ -30,6 +30,7 @@ async function loadTs(relPath) {
 }
 
 const autoUpdateMod = await loadTs('src/features/updates/useAppAutoUpdate.ts');
+const updaterHelpersMod = await loadTs('src/features/settings/updaterHelpers.ts');
 const settingsMetaMod = await loadTs('src/features/settings/settingsMeta.tsx');
 
 test('R60-T1: Auto-update helpers target WarmyWind/MemoWeave, throttle checks, and honor dismissed versions', () => {
@@ -74,4 +75,42 @@ test('R60-T2: Software update & auto-push settings are searchable and wired in m
   const updaterCardSrc = fs.readFileSync(path.resolve(root, 'src/features/settings/AppUpdaterCard.tsx'), 'utf8');
   assert.ok(updaterCardSrc.includes('自动检查并推送新版本'), 'AppUpdaterCard must render auto-push switch');
   assert.ok(updaterCardSrc.includes('OFFICIAL_GITHUB_REPO'), 'AppUpdaterCard must display official GitHub repo');
+});
+
+test('R60-T3: describeAppUpdateStatus strictly requires signature_verified === true for one-click install and PhoneSyncPane surfaces sas_code', () => {
+  const validSha = 'a'.repeat(64);
+  const unsignedAvail = updaterHelpersMod.describeAppUpdateStatus({
+    current_version: '0.1.68',
+    latest_version: '0.1.69',
+    update_available: true,
+    signature_verified: false,
+    updater_configured: true,
+    download_url: 'https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.69/MemoWeave_0.1.69_x64-setup.exe',
+    sha256: validSha,
+    message: '发现新版本',
+  });
+  assert.equal(unsignedAvail.canInstall, false, 'unsigned update must NEVER allow one-click auto-install');
+  assert.equal(unsignedAvail.signatureVerified, false);
+  assert.match(unsignedAvail.signatureLabel, /GitHub/);
+
+  const signedAvail = updaterHelpersMod.describeAppUpdateStatus({
+    current_version: '0.1.68',
+    latest_version: '0.1.69',
+    update_available: true,
+    signature_verified: true,
+    updater_configured: true,
+    download_url: 'https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.69/MemoWeave_0.1.69_x64-setup.exe',
+    sha256: validSha,
+    message: '发现新版本',
+  });
+  assert.equal(signedAvail.canInstall, true, 'Ed25519-signed update with valid HTTPS URL + SHA-256 enables one-click install');
+  assert.equal(signedAvail.signatureVerified, true);
+
+  const coreTypesSrc = fs.readFileSync(path.resolve(root, 'src/bridge/coreTypes.ts'), 'utf8');
+  assert.ok(coreTypesSrc.includes('export interface PhonePairApproval'), 'coreTypes.ts must define PhonePairApproval');
+  assert.ok(coreTypesSrc.includes('sas_code?:string|null;'), 'PhonePairApproval must expose optional sas_code');
+
+  const phonePaneSrc = fs.readFileSync(path.resolve(root, 'src/features/settings/PhoneSyncPane.tsx'), 'utf8');
+  assert.ok(phonePaneSrc.includes('pending.sas_code'), 'PhoneSyncPane must read pending.sas_code');
+  assert.ok(phonePaneSrc.includes('安全校验码：'), 'PhoneSyncPane must display 安全校验码 label on pending approval cards');
 });

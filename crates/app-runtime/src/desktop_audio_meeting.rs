@@ -28,6 +28,21 @@ impl DesktopAudio {
         st
     }
 
+    pub(super) fn restrict_meeting_remote(&self) {
+        if let Ok(mut slot) = self.meeting_remote.try_lock()
+            && let Some(remote) = slot.as_mut()
+        {
+            remote.stop.store(true, Ordering::Release);
+            remote.version = remote.version.saturating_add(1);
+            let _ = remote.control.control(&intent(
+                self.boot,
+                remote.resource.id.clone(),
+                remote.version,
+                DesiredState::Stopped,
+            ));
+        }
+    }
+
     pub(crate) fn detach_meeting_remote(&self, join_worker: bool) {
         let detached = self
             .meeting_remote
@@ -52,14 +67,7 @@ impl DesktopAudio {
         }
         if let Ok(snapshot) = self.profile.policy().snapshot() {
             let mut grants = snapshot.grants;
-            let mut changed = false;
-            for g in &mut grants {
-                if g.id == remote.perception && !g.revoked {
-                    g.revoked = true;
-                    changed = true;
-                }
-            }
-            if changed {
+            if memoweave_policy::revoke_grant(&mut grants, remote.perception, chrono::Utc::now()) {
                 let _ = self.profile.policy().replace_grants(
                     snapshot.epochs.policy,
                     grants,
@@ -197,7 +205,9 @@ impl DesktopAudio {
             id: format!("meeting-remote:{}", RunId::new()),
         };
         let perception = GrantId::new();
+        let now = chrono::Utc::now();
         let mut grants = snapshot.grants;
+        memoweave_policy::compact_grants(&mut grants, now);
         for (permission, id) in [
             (Permission::Perception, perception),
             (Permission::Memory, GrantId::new()),
@@ -209,7 +219,11 @@ impl DesktopAudio {
                 purposes: BTreeSet::from(["work_memory".into()]),
                 use_scope: UseScope::LongTerm,
                 external_providers: BTreeSet::new(),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::days(180)),
+                expires_at: if permission == Permission::Memory {
+                    None
+                } else {
+                    Some(now + chrono::Duration::days(180))
+                },
                 revoked: false,
             });
         }
@@ -221,6 +235,7 @@ impl DesktopAudio {
             .map_err(|_| failed())?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        self.register_stop_signal(&stop, &stop, None);
         let denied = stop.clone();
         let exact = route.clone();
         let signals = session.signals.clone();

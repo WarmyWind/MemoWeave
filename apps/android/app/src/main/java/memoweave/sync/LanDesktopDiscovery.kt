@@ -25,6 +25,7 @@ const val LAN_DISCOVERY_ANNOUNCE_KIND = "memoweave_announce_v1"
 const val LAN_DISCOVERY_MAX_PROBE_BYTES = 512
 const val LAN_DISCOVERY_MAX_ANNOUNCE_BYTES = 4096
 const val LAN_NSD_SERVICE_TYPE = "_memoweave._tcp."
+const val DEFAULT_PAIRING_COLLECTION_WINDOW_MS = 600L
 
 @Serializable
 data class LanDiscoverProbe(
@@ -169,14 +170,19 @@ object LanDesktopDiscovery {
         return out.values.toList()
     }
 
+    internal fun discoveryDedupeKey(desktop: DiscoveredDesktop): String =
+        "${desktop.hostDeviceId.trim()}|${desktop.endpoint.trim().lowercase()}|${desktop.certificateSha256.orEmpty().trim().lowercase()}"
+
     fun discoverDesktopsUdp(
         expectedDeviceId: String? = null,
         timeoutMs: Long = 1800L,
         udpPort: Int = LAN_DISCOVERY_UDP_PORT,
         targets: List<InetAddress>? = null,
         stopOnPairingActive: Boolean = false,
+        pairingCollectionWindowMs: Long = DEFAULT_PAIRING_COLLECTION_WINDOW_MS,
     ): List<DiscoveredDesktop> {
         val boundedTimeout = timeoutMs.coerceIn(200L, 10_000L)
+        val boundedPairingWindow = pairingCollectionWindowMs.coerceIn(250L, boundedTimeout)
         val nonce = generateNonce()
         val probeBytes = encodeDiscoverProbe(nonce)
         val sendTargets = targets?.takeIf { it.isNotEmpty() } ?: collectBroadcastTargets()
@@ -197,23 +203,27 @@ object LanDesktopDiscovery {
                 }
             }
             val started = System.currentTimeMillis()
-            val deadline = started + boundedTimeout
+            var deadline = started + boundedTimeout
             val retryAt = started + (boundedTimeout / 3L).coerceAtLeast(250L)
             var retried = false
+            var pairingWindowArmed = false
             broadcastOnce()
             val buf = ByteArray(LAN_DISCOVERY_MAX_ANNOUNCE_BYTES)
             while (true) {
-                val remaining = deadline - System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                val remaining = deadline - now
                 if (remaining <= 0L) break
-                if (!retried && System.currentTimeMillis() >= retryAt && found.isEmpty()) {
+                if (!retried && now >= retryAt && found.isEmpty()) {
                     retried = true
                     broadcastOnce()
                 }
-                socket.soTimeout = remaining.coerceAtMost(300L).toInt().coerceAtLeast(50)
+                socket.soTimeout = remaining.coerceAtMost(200L).toInt().coerceAtLeast(50)
                 val packet = DatagramPacket(buf, buf.size)
                 try {
                     socket.receive(packet)
                 } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: java.net.PortUnreachableException) {
                     continue
                 } catch (_: Exception) {
                     break
@@ -234,12 +244,18 @@ object LanDesktopDiscovery {
                     certificateSha256 = announce.certificate_sha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
                     pairingActive = announce.pairing_active,
                 )
-                found[desktop.hostDeviceId] = desktop
+                found[discoveryDedupeKey(desktop)] = desktop
                 if (!expectedDeviceId.isNullOrBlank() && isMatchingPairedHost(announce, expectedDeviceId)) {
                     break
                 }
-                if (stopOnPairingActive && desktop.pairingActive && desktop.hasValidCertPin) {
-                    break
+                if (stopOnPairingActive && desktop.pairingActive && desktop.hasValidCertPin && !pairingWindowArmed) {
+                    // Never stop immediately on the first pairing_active UDP packet (anti-MITM race protection):
+                    // keep listening for a bounded collection window so all responding LAN hosts are collected.
+                    pairingWindowArmed = true
+                    val windowDeadline = System.currentTimeMillis() + boundedPairingWindow
+                    if (windowDeadline < deadline) {
+                        deadline = windowDeadline
+                    }
                 }
             }
         } finally {
@@ -300,7 +316,8 @@ object LanDesktopDiscovery {
                                 certificateSha256 = certSha256,
                                 pairingActive = pairingActive,
                             )
-                            if (collected.none { it.hostDeviceId == devId }) {
+                            val dedupeKey = discoveryDedupeKey(desktop)
+                            if (collected.none { discoveryDedupeKey(it) == dedupeKey }) {
                                 collected.add(desktop)
                             }
                             if (!expectedDeviceId.isNullOrBlank() && devId == expectedDeviceId.trim()) {
@@ -358,11 +375,11 @@ object LanDesktopDiscovery {
         try {
             val merged = linkedMapOf<String, DiscoveredDesktop>()
             discoverDesktopsUdp(expectedDeviceId = null, timeoutMs = timeoutMs).forEach {
-                merged[it.hostDeviceId] = it
+                merged[discoveryDedupeKey(it)] = it
             }
             if (merged.isEmpty() && context != null) {
                 discoverDesktopsNsd(context = context, expectedDeviceId = null, timeoutMs = minOf(timeoutMs, 1200L)).forEach {
-                    merged.putIfAbsent(it.hostDeviceId, it)
+                    merged.putIfAbsent(discoveryDedupeKey(it), it)
                 }
             }
             return merged.values.toList()
@@ -371,14 +388,23 @@ object LanDesktopDiscovery {
         }
     }
 
-    fun selectPairingCandidate(candidates: List<DiscoveredDesktop>): DiscoveredDesktop? {
-        val withCert = candidates.filter { it.hasValidCertPin }
-        return withCert.firstOrNull { it.pairingActive } ?: withCert.firstOrNull()
+    fun pairingCandidates(candidates: List<DiscoveredDesktop>): List<DiscoveredDesktop> {
+        val unique = linkedMapOf<String, DiscoveredDesktop>()
+        for (candidate in candidates) {
+            if (!candidate.hasValidCertPin) continue
+            unique[discoveryDedupeKey(candidate)] = candidate
+        }
+        val active = unique.values.filter { it.pairingActive }
+        return if (active.isNotEmpty()) active else unique.values.toList()
     }
+
+    fun selectPairingCandidate(candidates: List<DiscoveredDesktop>): DiscoveredDesktop? =
+        pairingCandidates(candidates).singleOrNull()
 
     fun discoverPairingDesktopsOnLan(
         context: Context? = null,
         timeoutMs: Long = 2400L,
+        pairingCollectionWindowMs: Long = DEFAULT_PAIRING_COLLECTION_WINDOW_MS,
     ): List<DiscoveredDesktop> {
         val lock = acquireMulticastLock(context)
         return try {
@@ -386,6 +412,7 @@ object LanDesktopDiscovery {
                 expectedDeviceId = null,
                 timeoutMs = timeoutMs,
                 stopOnPairingActive = true,
+                pairingCollectionWindowMs = pairingCollectionWindowMs,
             )
         } finally {
             releaseMulticastLock(lock)

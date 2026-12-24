@@ -79,6 +79,10 @@ pub(crate) struct DesktopScreen {
     worker: Mutex<Option<(PathBuf, String)>>,
     choices: Mutex<BTreeMap<RunId, Choice>>,
     running: Mutex<Option<Running>>,
+    /// Lightweight leaf-locked registry of active (paused, stop) atomic flag pairs;
+    /// never held across I/O, SQLite, or Win32 calls so `restrict()` never misses a stop.
+    stop_signals: Mutex<Vec<(Arc<AtomicBool>, Arc<AtomicBool>)>>,
+    stale_empty_resources: Mutex<Vec<Resource>>,
     serial: Mutex<()>,
     cleanup_stop: Arc<AtomicBool>,
     cleanup_thread: Mutex<Option<JoinHandle<()>>>,
@@ -141,6 +145,8 @@ impl DesktopScreen {
             worker: Mutex::new(None),
             choices: Mutex::new(BTreeMap::new()),
             running: Mutex::new(None),
+            stop_signals: Mutex::new(Vec::new()),
+            stale_empty_resources: Mutex::new(Vec::new()),
             serial: Mutex::new(()),
             cleanup_stop,
             cleanup_thread: Mutex::new(Some(cleanup)),
@@ -291,10 +297,22 @@ impl DesktopScreen {
         if let Some(t) = thread {
             let _ = t.join();
         }
+        let mut empty_resource = None;
         if let Ok(mut running) = self.running.lock()
             && running.as_ref().is_some_and(|r| r.is_auto)
         {
-            *running = None;
+            if let Some(prev) = running.take()
+                && prev.progress.stored.load(Ordering::Acquire) == 0
+            {
+                empty_resource = Some(prev.resource);
+            }
+        }
+        if let Some(res) = empty_resource
+            && let Ok(mut stale) = self.stale_empty_resources.lock()
+        {
+            if stale.len() < 256 {
+                stale.push(res);
+            }
         }
         if let Some(c) = self.coalescer.get() {
             c.flush_screen();
@@ -444,22 +462,25 @@ impl DesktopScreen {
             };
             let perception = GrantId::new();
             let mut grants = snapshot.grants;
-            for (permission, id) in [
-                (Permission::Perception, perception),
-                (Permission::Memory, GrantId::new()),
-            ] {
-                grants.push(Grant {
-                    id,
-                    permission,
-                    resources: BTreeSet::from([resource.clone()]),
-                    purposes: BTreeSet::from(["work_memory".into()]),
-                    use_scope: UseScope::LongTerm,
-                    external_providers: BTreeSet::new(),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::days(180)),
-                    revoked: false,
-                })
-            }
-            crate::agent_background::extend(&mut grants, &resource);
+            let mut unused_resources = self
+                .stale_empty_resources
+                .lock()
+                .map(|mut s| std::mem::take(&mut *s))
+                .unwrap_or_default();
+            let prev_perception = running.as_ref().map(|old| {
+                if old.progress.stored.load(Ordering::Acquire) == 0 {
+                    unused_resources.push(old.resource.clone());
+                }
+                old.perception
+            });
+            prepare_screen_start_grants(
+                &mut grants,
+                &unused_resources,
+                prev_perception,
+                resource.clone(),
+                perception,
+                chrono::Utc::now(),
+            );
             let epochs = self
                 .profile
                 .policy()
@@ -469,6 +490,7 @@ impl DesktopScreen {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        self.register_stop_signal(&paused, &stop);
         let capture_paused = paused.clone();
         let denied = stop.clone();
         let signals = session.signals.clone();
@@ -631,13 +653,43 @@ impl DesktopScreen {
         drop(running);
         self.status()
     }
+    fn register_stop_signal(&self, paused: &Arc<AtomicBool>, stop: &Arc<AtomicBool>) {
+        if let Ok(mut signals) = self.stop_signals.lock() {
+            signals.retain(|(_, s)| Arc::strong_count(s) > 1);
+            signals.push((paused.clone(), stop.clone()));
+        }
+    }
+    pub(crate) fn has_active_stop_targets(&self) -> bool {
+        if self.stop_signals.lock().is_ok_and(|signals| {
+            signals.iter().any(|(paused, stop)| {
+                !stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire)
+            })
+        }) {
+            return true;
+        }
+        match self.running.try_lock() {
+            Ok(running) => running.as_ref().is_some_and(|r| {
+                !r.stop.load(Ordering::Acquire)
+                    || r.paused.load(Ordering::Acquire)
+                    || r.thread.as_ref().is_some_and(|t| !t.is_finished())
+            }),
+            Err(_) => true,
+        }
+    }
     pub fn restrict(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut signals) = self.stop_signals.lock() {
+            for (paused, stop) in signals.iter() {
+                paused.store(false, Ordering::Release);
+                stop.store(true, Ordering::Release);
+            }
+            signals.retain(|(_, stop)| Arc::strong_count(stop) > 1);
+        }
         if let Ok(mut running) = self.running.try_lock()
             && let Some(r) = running.as_mut()
         {
             r.paused.store(false, Ordering::Release);
-            r.stop.store(true, Ordering::Release)
+            r.stop.store(true, Ordering::Release);
         }
     }
     pub fn pause(&self) -> Result<DesktopView, UiError> {
@@ -686,13 +738,7 @@ impl DesktopScreen {
         if let Some(id) = grant {
             let snapshot = self.profile.policy().snapshot().map_err(|_| failed())?;
             let mut grants = snapshot.grants;
-            let mut changed = false;
-            for g in &mut grants {
-                if g.id == id && !g.revoked {
-                    g.revoked = true;
-                    changed = true;
-                }
-            }
+            let changed = memoweave_policy::revoke_grant(&mut grants, id, chrono::Utc::now());
             if changed {
                 self.profile
                     .policy()
@@ -779,6 +825,7 @@ impl DesktopScreen {
         }
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        self.register_stop_signal(&paused, &stop);
         let progress = Arc::new(ScreenProgress::default());
         *progress.state.lock().unwrap() = "waiting_window";
         let worker_paused = paused.clone();
@@ -831,6 +878,70 @@ impl DesktopScreen {
             .ok()
             .is_none_or(|r| r.as_ref().is_none_or(|x| x.is_auto && x.stop.load(Ordering::Acquire)))
     }
+}
+
+fn prepare_screen_start_grants(
+    grants: &mut Vec<Grant>,
+    unused_resources: &[Resource],
+    prev_perception: Option<GrantId>,
+    resource: Resource,
+    perception: GrantId,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if let Some(prev_id) = prev_perception {
+        memoweave_policy::revoke_grant(grants, prev_id, now);
+    }
+    if !unused_resources.is_empty() {
+        for grant in grants.iter_mut() {
+            if grant.permission == Permission::Memory
+                && grant.use_scope == UseScope::LongTerm
+                && !grant.revoked
+            {
+                for unused in unused_resources {
+                    grant.resources.remove(unused);
+                }
+            }
+        }
+        grants.retain(|g| !g.resources.is_empty());
+    }
+    memoweave_policy::compact_grants(grants, now);
+    grants.push(Grant {
+        id: perception,
+        permission: Permission::Perception,
+        resources: BTreeSet::from([resource.clone()]),
+        purposes: BTreeSet::from(["work_memory".into()]),
+        use_scope: UseScope::LongTerm,
+        external_providers: BTreeSet::new(),
+        expires_at: Some(now + chrono::Duration::days(180)),
+        revoked: false,
+    });
+    if let Some(existing_mem) = grants.iter_mut().find(|g| {
+        !g.revoked
+            && g.permission == Permission::Memory
+            && g.use_scope == UseScope::LongTerm
+            && g.external_providers.is_empty()
+            && g.expires_at.is_none()
+            && g.purposes.len() == 1
+            && g.purposes.contains("work_memory")
+            && !g.resources.is_empty()
+            && g.resources
+                .iter()
+                .all(|r| r.channel == Channel::Window && r.id.starts_with("root-screen:"))
+    }) {
+        existing_mem.resources.insert(resource.clone());
+    } else {
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: BTreeSet::from([resource.clone()]),
+            purposes: BTreeSet::from(["work_memory".into()]),
+            use_scope: UseScope::LongTerm,
+            external_providers: BTreeSet::new(),
+            expires_at: None,
+            revoked: false,
+        });
+    }
+    crate::agent_background::extend(grants, &resource);
 }
 
 fn screen_source_status(input: Option<&ScreenCaptureState>) -> SourceStatus {
@@ -1075,5 +1186,129 @@ mod tests {
 
         let blocked = screen_source_status(Some(&sample("storage_blocked", true, false)));
         assert_eq!(blocked.state, Readiness::Failed);
+    }
+
+    #[test]
+    fn repeated_screen_window_switches_keep_grants_bounded_and_memory_valid_past_180_days() {
+        let now = chrono::Utc::now();
+        let mut grants = Vec::new();
+        let mut prev_perception: Option<GrantId> = None;
+        let mut stored_resources = Vec::new();
+        let mut empty_resources = Vec::new();
+        let mut pending_unused = Vec::new();
+
+        for i in 0..50usize {
+            let res = Resource {
+                channel: Channel::Window,
+                id: format!("root-screen:session-{i}"),
+            };
+            let perc = GrantId::new();
+            prepare_screen_start_grants(
+                &mut grants,
+                &pending_unused,
+                prev_perception,
+                res.clone(),
+                perc,
+                now,
+            );
+            pending_unused.clear();
+            // Simulate stop before next window switch.
+            assert!(memoweave_policy::revoke_grant(&mut grants, perc, now));
+            prev_perception = Some(perc);
+            if i % 5 == 0 {
+                // Window stored frames: keep its memory authorization!
+                stored_resources.push(res);
+            } else {
+                // Window stored 0 frames: mark for cleanup on next switch.
+                empty_resources.push(res.clone());
+                pending_unused.push(res);
+            }
+        }
+        // Final switch flushes remaining pending_unused.
+        let final_res = Resource {
+            channel: Channel::Window,
+            id: "root-screen:session-final".into(),
+        };
+        let final_perc = GrantId::new();
+        prepare_screen_start_grants(
+            &mut grants,
+            &pending_unused,
+            prev_perception,
+            final_res.clone(),
+            final_perc,
+            now,
+        );
+
+        // Total Grant entries stay strictly bounded: 1 active Perception + <= MAX_RETAINED_REVOKED_GRANTS revoked + 1 consolidated Memory.
+        assert!(
+            grants.len() <= memoweave_policy::MAX_RETAINED_REVOKED_GRANTS + 2,
+            "grants grew unboundedly after 50 window switches: len={}",
+            grants.len()
+        );
+        let mem_grants: Vec<&Grant> = grants
+            .iter()
+            .filter(|g| g.permission == Permission::Memory && !g.revoked)
+            .collect();
+        assert_eq!(mem_grants.len(), 1);
+        assert_eq!(mem_grants[0].expires_at, None);
+        for res in &empty_resources {
+            assert!(!mem_grants[0].resources.contains(res));
+        }
+
+        // Stored screen window resources remain valid past 180 days (365d & 3650d), while empty ones were pruned.
+        let snap = PolicySnapshot {
+            epochs: Epochs {
+                policy: 51,
+                deletion: 1,
+            },
+            grants,
+        };
+        for res in &stored_resources {
+            let q = ScopeQuery {
+                stage: Stage::QueryDisplay,
+                resource: res.clone(),
+                purpose: "work_memory".into(),
+                use_scope: UseScope::LongTerm,
+                route: DataRoute::LocalProcess,
+                epochs: snap.epochs.clone(),
+            };
+            assert!(snap.decide(&q, now + chrono::Duration::days(365)).allowed);
+            assert!(snap.decide(&q, now + chrono::Duration::days(3650)).allowed);
+        }
+    }
+
+    #[test]
+    fn screen_restrict_flips_atomic_stop_signal_even_while_running_mutex_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let screen = root.screen_for_test().clone();
+        screen.arm_waiting_window_for_test("busy-lock-window");
+
+        // Hold `self.running` lock so `try_lock()` inside `restrict()` fails.
+        let guard = screen.running.lock().unwrap();
+        let r = guard.as_ref().unwrap();
+        r.paused.store(true, Ordering::Release);
+        let stop_ref = r.stop.clone();
+        let paused_ref = r.paused.clone();
+
+        let screen_bg = screen.clone();
+        let started = Instant::now();
+        let t = std::thread::spawn(move || {
+            screen_bg.restrict();
+        });
+        t.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "restrict() must never block on self.running"
+        );
+        assert!(
+            stop_ref.load(Ordering::Acquire),
+            "restrict() must set stop=true via atomic stop_signals even when self.running is busy"
+        );
+        assert!(
+            !paused_ref.load(Ordering::Acquire),
+            "restrict() must clear paused=false via atomic stop_signals"
+        );
+        drop(guard);
     }
 }

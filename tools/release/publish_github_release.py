@@ -253,6 +253,27 @@ def _stage_ascii_copy(src: Path, staging_dir: Path, target_name: str) -> Path:
     return dst
 
 
+def should_skip_existing_asset(
+    asset_name: str,
+    size_bytes: int,
+    existing_asset: dict | None,
+    *,
+    preserve_existing_feed: bool = False,
+) -> bool:
+    """Decide whether an already-uploaded release asset must be kept untouched.
+
+    When `--ci-preserve-full` sees a locally published Full installer + signed
+    `latest.json`, CI MUST also preserve any already-uploaded Slim/APK/component
+    assets even if CI's rebuild differs in byte size — otherwise CI would replace
+    them with binaries whose SHA-256 no longer matches the preserved `latest.json`.
+    """
+    if existing_asset is None or asset_name == 'latest.json':
+        return False
+    if existing_asset.get('state') != 'uploaded':
+        return False
+    return preserve_existing_feed or existing_asset.get('size') == size_bytes
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', default=DEFAULT_REPO, help='Target GitHub repo owner/name')
@@ -369,13 +390,14 @@ def main(argv: list[str] | None = None) -> int:
         size_bytes = asset.stat().st_size
         mb = size_bytes / (1024 * 1024)
         old = existing_assets.get(asset.name)
-        if (
-            old is not None
-            and asset.name != 'latest.json'
-            and old.get('state') == 'uploaded'
-            and old.get('size') == size_bytes
+        if should_skip_existing_asset(
+            asset.name,
+            size_bytes,
+            old,
+            preserve_existing_feed=preserve_existing_feed,
         ):
-            print(f'[skip] {asset.name} already uploaded ({size_bytes} B)', flush=True)
+            reason = 'preserved with existing signed latest.json' if preserve_existing_feed else f'{old.get("size")} B'
+            print(f'[skip] {asset.name} already uploaded ({reason})', flush=True)
             uploaded.append({'name': asset.name, 'size': old.get('size'), 'url': old.get('browser_download_url')})
             continue
         print(f'[upload] {asset.name} ({mb:.2f} MiB)...', flush=True)

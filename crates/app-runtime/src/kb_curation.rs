@@ -908,6 +908,60 @@ pub(crate) fn nodes_explicitly_disambiguated(a: &KbGraphNode, b: &KbGraphNode) -
     false
 }
 
+const COMMON_ZH_SURNAMES: &str = "王李张刘陈杨黄赵周吴徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤";
+
+/// Returns true when two person nodes carry 3-char Chinese full names with DIFFERENT surnames
+/// (e.g. `王小明` vs `李小明`) and neither explicitly lists the other's full name as an alias/hint.
+pub(crate) fn persons_conflict_by_surname(a: &KbGraphNode, b: &KbGraphNode) -> bool {
+    if a.kind != "person" || b.kind != "person" {
+        return false;
+    }
+    let (core_a, hint_a) = parse_person_tokens(&a.label);
+    let (core_b, hint_b) = parse_person_tokens(&b.label);
+    if !is_chinese_word(&core_a) || !is_chinese_word(&core_b) {
+        return false;
+    }
+    let ca: Vec<char> = core_a.chars().collect();
+    let cb: Vec<char> = core_b.chars().collect();
+    if ca.len() == 3 && cb.len() == 3 && ca[0] != cb[0] {
+        let explicit_alias = hint_a.as_deref().is_some_and(|h| h == core_b)
+            || hint_b.as_deref().is_some_and(|h| h == core_a)
+            || a.aliases.iter().any(|x| x.trim() == core_b)
+            || b.aliases.iter().any(|x| x.trim() == core_a);
+        return !explicit_alias;
+    }
+    false
+}
+
+/// Unified pairwise merge-conflict predicate used by conflict-checked component clustering.
+pub(crate) fn nodes_merge_conflict(a: &KbGraphNode, b: &KbGraphNode) -> bool {
+    nodes_explicitly_disambiguated(a, b) || persons_conflict_by_surname(a, b)
+}
+
+fn has_nickname_match_context(
+    short_node: &KbGraphNode,
+    short_core: &str,
+    short_hint: Option<&str>,
+    full_node: &KbGraphNode,
+    full_core: &str,
+) -> bool {
+    let Some(first_ch) = short_core.chars().next() else {
+        return false;
+    };
+    // Explicit nickname prefixes (`小`/`老`/`阿`/`大`) or non-surname leading chars (e.g. `知微`)
+    // are strong given-name/nickname signals.
+    if matches!(first_ch, '小' | '老' | '阿' | '大') || !COMMON_ZH_SURNAMES.contains(first_ch) {
+        return true;
+    }
+    // Otherwise `short_core` starts with a common Chinese family surname (e.g. `张伟` vs `李张伟`):
+    // require explicit nickname/co-occurrence context before treating it as a short alias!
+    short_hint.is_some()
+        || !short_node.verified
+        || (short_node.project_id.is_some() && short_node.project_id == full_node.project_id)
+        || short_node.summary.contains(full_core)
+        || full_node.summary.contains(short_core)
+}
+
 pub(crate) fn detect_duplicate_groups(nodes: &[KbGraphNode]) -> Vec<KbDuplicateGroup> {
     let active: Vec<&KbGraphNode> = nodes
         .iter()
@@ -917,7 +971,19 @@ pub(crate) fn detect_duplicate_groups(nodes: &[KbGraphNode]) -> Vec<KbDuplicateG
         return vec![];
     }
 
-    // Union-Find over indices of `active`
+    // Pre-index distinct 3-char Chinese person full names by their 2-char suffix so an ambiguous
+    // 2-char nickname/given-name (e.g. `小明` matching BOTH `王小明` and `李小明`) is never blindly merged.
+    let mut three_char_by_suffix: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for node in &active {
+        if node.kind == "person" {
+            let (core, _) = parse_person_tokens(&node.label);
+            if is_chinese_word(&core) && core.chars().count() == 3 {
+                let suf: String = core.chars().skip(1).collect();
+                three_char_by_suffix.entry(suf).or_default().insert(core);
+            }
+        }
+    }
+
     let n = active.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], x: usize) -> usize {
@@ -927,14 +993,16 @@ pub(crate) fn detect_duplicate_groups(nodes: &[KbGraphNode]) -> Vec<KbDuplicateG
         p[x] = find(p, p[x]);
         p[x]
     }
-    let mut reasons: BTreeMap<(usize, usize), String> = BTreeMap::new();
 
+    // Collect candidate merge edges with priority tier (lower = stronger evidence):
+    // 0: explicit hint/alias match, 1: exact same core name, 2: unambiguous 2-char suffix match.
+    let mut candidates: Vec<(u8, usize, usize, String)> = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
             if active[i].kind != active[j].kind {
                 continue;
             }
-            if nodes_explicitly_disambiguated(active[i], active[j]) {
+            if nodes_merge_conflict(active[i], active[j]) {
                 continue;
             }
             let (core_i, hint_i) = parse_person_tokens(&active[i].label);
@@ -942,13 +1010,12 @@ pub(crate) fn detect_duplicate_groups(nodes: &[KbGraphNode]) -> Vec<KbDuplicateG
             let li = core_i.to_lowercase();
             let lj = core_j.to_lowercase();
 
-            let mut matched_reason: Option<String> = None;
             if !li.is_empty() && li == lj {
-                matched_reason = Some(format!("同名实体重复（{}）", core_i));
+                candidates.push((1, i, j, format!("同名实体重复（{}）", core_i)));
             } else if hint_i.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&core_j) || h == active[j].label)
                 || hint_j.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&core_i) || h == active[i].label)
             {
-                matched_reason = Some("原文明确标注为同一人别名".into());
+                candidates.push((0, i, j, "原文明确标注为同一人别名".into()));
             } else if active[i]
                 .aliases
                 .iter()
@@ -958,27 +1025,57 @@ pub(crate) fn detect_duplicate_groups(nodes: &[KbGraphNode]) -> Vec<KbDuplicateG
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(&core_i) || a.eq_ignore_ascii_case(&active[i].label))
             {
-                matched_reason = Some("别名匹配同一实体".into());
+                candidates.push((0, i, j, "别名匹配同一实体".into()));
             } else if active[i].kind == "person"
                 && is_chinese_word(&core_i)
                 && is_chinese_word(&core_j)
             {
                 let ci = core_i.chars().count();
                 let cj = core_j.chars().count();
-                if (ci == 2 && cj == 3 && core_j.ends_with(&core_i))
-                    || (cj == 2 && ci == 3 && core_i.ends_with(&core_j))
-                {
-                    matched_reason = Some(format!("简称与全名高度疑似同一人（{} / {}）", core_i, core_j));
+                let suffix_pair = if ci == 2 && cj == 3 && core_j.ends_with(&core_i) {
+                    Some((active[i], core_i.as_str(), hint_i.as_deref(), active[j], core_j.as_str()))
+                } else if cj == 2 && ci == 3 && core_i.ends_with(&core_j) {
+                    Some((active[j], core_j.as_str(), hint_j.as_deref(), active[i], core_i.as_str()))
+                } else {
+                    None
+                };
+                if let Some((short_n, short_core, short_hint, full_n, full_core)) = suffix_pair {
+                    let ambiguous_suffix = three_char_by_suffix
+                        .get(short_core)
+                        .is_some_and(|s| s.len() > 1);
+                    if !ambiguous_suffix
+                        && has_nickname_match_context(short_n, short_core, short_hint, full_n, full_core)
+                    {
+                        candidates.push((
+                            2,
+                            i,
+                            j,
+                            format!("简称与全名高度疑似同一人（{} / {}）", core_i, core_j),
+                        ));
+                    }
                 }
             }
-            if let Some(reason) = matched_reason {
-                let ri = find(&mut parent, i);
-                let rj = find(&mut parent, j);
-                if ri != rj {
-                    parent[rj] = ri;
-                }
-                reasons.insert((i, j), reason);
-            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut reasons: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    for (_, i, j, reason) in candidates {
+        let ri = find(&mut parent, i);
+        let rj = find(&mut parent, j);
+        if ri == rj {
+            reasons.entry((i, j)).or_insert(reason);
+            continue;
+        }
+        // Conflict-checked component merge: refuse to union R1 and R2 if ANY cross-component pair conflicts!
+        let comp_i: Vec<usize> = (0..n).filter(|&k| find(&mut parent, k) == ri).collect();
+        let comp_j: Vec<usize> = (0..n).filter(|&k| find(&mut parent, k) == rj).collect();
+        let has_conflict = comp_i
+            .iter()
+            .any(|&u| comp_j.iter().any(|&v| nodes_merge_conflict(active[u], active[v])));
+        if !has_conflict {
+            parent[rj] = ri;
+            reasons.insert((i, j), reason);
         }
     }
 
@@ -1316,9 +1413,10 @@ impl DesktopRoot {
                                kind: &str,
                                title: &str,
                                summary: &str,
-                               tags: Vec<String>,
+                               mut tags: Vec<String>,
                                project_id: Option<String>,
                                evidence_ids: Vec<String>,
+                               doc_work_ms: Option<i64>,
                                created_nodes: &mut Vec<KbGraphNode>,
                                created_ids: &mut BTreeSet<String>|
          -> Result<String, UiError> {
@@ -1357,14 +1455,69 @@ impl DesktopRoot {
                 if old.summary.trim().is_empty() && !summary.trim().is_empty() {
                     old.summary = summary.to_owned();
                 }
+                // Preserve real historical `updated_ms` — never clobber an older node to `now_ms()`!
+                if let Some(w) = doc_work_ms
+                    && w >= crate::folder_organizer::MIN_VALID_WORK_MS
+                {
+                    if old.updated_ms >= crate::folder_organizer::MIN_VALID_WORK_MS {
+                        old.updated_ms = old.updated_ms.max(w);
+                    } else {
+                        old.updated_ms = w;
+                    }
+                } else if old.updated_ms < crate::folder_organizer::MIN_VALID_WORK_MS {
+                    old.updated_ms = ts;
+                }
+                if let Some(w) = doc_work_ms
+                    && let Some((y, m, _, _, _)) = crate::folder_organizer::shanghai_ymd_hm(w)
+                {
+                    let ym = format!("{y:04}-{m:02}");
+                    let zh = format!("{y}年{m}月");
+                    if !tags.iter().any(|x| x == &ym) {
+                        tags.push(ym);
+                    }
+                    if !tags.iter().any(|x| x == &zh) {
+                        tags.push(zh);
+                    }
+                }
+                if old.updated_ms >= crate::folder_organizer::MIN_VALID_WORK_MS
+                    && ts.saturating_sub(old.updated_ms) > crate::folder_organizer::HISTORICAL_AGE_MS
+                {
+                    if !tags.iter().any(|x| x == "历史阶段资料") {
+                        tags.push("历史阶段资料".into());
+                    }
+                } else {
+                    // Active newer doc updated this node into the recent window: don't attach historical tag.
+                    tags.retain(|x| !crate::kb_context::is_historical_tag(x));
+                }
                 for t in &tags {
                     if !old.tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
                         old.tags.push(t.clone());
                     }
                 }
-                old.updated_ms = ts;
                 self.kb.upsert_node(&old)?;
                 return Ok(id);
+            }
+
+            let node_ts = doc_work_ms
+                .filter(|&w| w >= crate::folder_organizer::MIN_VALID_WORK_MS)
+                .unwrap_or(ts);
+            if doc_work_ms.is_some()
+                && let Some((y, m, _, _, _)) = crate::folder_organizer::shanghai_ymd_hm(node_ts)
+            {
+                let ym = format!("{y:04}-{m:02}");
+                let zh = format!("{y}年{m}月");
+                if !tags.iter().any(|x| x == &ym) {
+                    tags.push(ym);
+                }
+                if !tags.iter().any(|x| x == &zh) {
+                    tags.push(zh);
+                }
+            }
+            if doc_work_ms.is_some()
+                && ts.saturating_sub(node_ts) > crate::folder_organizer::HISTORICAL_AGE_MS
+                && !tags.iter().any(|x| x == "历史阶段资料")
+            {
+                tags.push("历史阶段资料".into());
             }
 
             let stored = StoredKbNode {
@@ -1380,8 +1533,8 @@ impl DesktopRoot {
                 verified: true,
                 origin: "curated".into(),
                 evidence_ids: evidence_ids.clone(),
-                created_ms: ts,
-                updated_ms: ts,
+                created_ms: node_ts,
+                updated_ms: node_ts,
                 deleted: false,
             };
             self.kb.upsert_node(&stored)?;
@@ -1444,6 +1597,40 @@ impl DesktopRoot {
         for (source, display_name, body) in &docs {
             let source_node_id = format!("source:{}", source.idempotency_key());
             let meta = extract_doc_business_meta(display_name, body);
+            let doc_work_ms: Option<i64> = meta
+                .occurred_date
+                .as_deref()
+                .and_then(|d| parse_occurred_ms(d, &meta.occurred_time).ok())
+                .filter(|&w| w >= crate::folder_organizer::MIN_VALID_WORK_MS)
+                .or_else(|| {
+                    let mtime_raw = self
+                        .modules
+                        .sources
+                        .imported_modified_at(source)
+                        .map(|m| m.utc.timestamp_millis());
+                    crate::folder_organizer::effective_file_work_ms(
+                        mtime_raw,
+                        display_name,
+                        display_name,
+                        ts,
+                    )
+                })
+                .or_else(|| {
+                    self.modules
+                        .sources
+                        .current(source, &UseScope::LongTerm)
+                        .ok()
+                        .and_then(|rec| match rec.time.occurred {
+                            memoweave_domain::OccurrenceTime::Known { at } => {
+                                Some(at.utc.timestamp_millis())
+                            }
+                            memoweave_domain::OccurrenceTime::Interval { range } => {
+                                Some(range.start.utc.timestamp_millis())
+                            }
+                            memoweave_domain::OccurrenceTime::Unknown { .. } => None,
+                        })
+                        .filter(|&w| w >= crate::folder_organizer::MIN_VALID_WORK_MS)
+                });
             let mut doc_project_ids = Vec::new();
             for proj in &meta.projects {
                 let default_pid = format!("kb-project:{}", short_hash(proj));
@@ -1455,6 +1642,7 @@ impl DesktopRoot {
                     vec!["智能梳理".into(), "项目".into()],
                     None,
                     vec![source_node_id.clone()],
+                    doc_work_ms,
                     &mut created_nodes,
                     &mut created_ids,
                 )?;
@@ -1474,6 +1662,7 @@ impl DesktopRoot {
                     vec!["决策".into()],
                     primary_proj.clone(),
                     vec![source_node_id.clone()],
+                    doc_work_ms,
                     &mut created_nodes,
                     &mut created_ids,
                 )?;
@@ -1492,6 +1681,7 @@ impl DesktopRoot {
                     vec!["主题".into()],
                     primary_proj.clone(),
                     vec![source_node_id.clone()],
+                    doc_work_ms,
                     &mut created_nodes,
                     &mut created_ids,
                 )?;
@@ -1512,17 +1702,37 @@ impl DesktopRoot {
                     }
                 }
             }
-            // Materialize extracted todos into KB timeline
-            let todo_date = meta.occurred_date.clone().unwrap_or_else(|| {
-                chrono::Utc::now()
+            // Materialize extracted todos into KB timeline anchored to the source's real work date
+            let (todo_date, todo_occurred_ms) = if let Some(ref d) = meta.occurred_date {
+                (d.clone(), parse_occurred_ms(d, "10:00").unwrap_or(ts))
+            } else if let Some(w) = doc_work_ms
+                && let Some((_, _, _, d, _)) = crate::folder_organizer::shanghai_ymd_hm(w)
+            {
+                let ms = parse_occurred_ms(&d, "10:00").unwrap_or(w);
+                (d, ms)
+            } else {
+                let d = chrono::Utc::now()
                     .with_timezone(&chrono_tz::Asia::Shanghai)
                     .format("%Y-%m-%d")
-                    .to_string()
-            });
+                    .to_string();
+                let ms = parse_occurred_ms(&d, "10:00").unwrap_or(ts);
+                (d, ms)
+            };
+            let todo_is_historical =
+                ts.saturating_sub(todo_occurred_ms) > crate::folder_organizer::HISTORICAL_AGE_MS;
             for (todo_text, done) in meta.todos.iter().take(8) {
                 let dk = format!("todo:{}:{}", source.idempotency_key(), short_hash(todo_text));
                 if self.kb.find_timeline_by_dedupe(&dk)?.is_none() {
-                    let occurred_ms = parse_occurred_ms(&todo_date, "10:00").unwrap_or(ts);
+                    let mut todo_tags = vec!["待办".into(), "智能梳理".into()];
+                    if todo_is_historical {
+                        if let Some((y, m, _, _, _)) =
+                            crate::folder_organizer::shanghai_ymd_hm(todo_occurred_ms)
+                        {
+                            todo_tags.push(format!("{y:04}-{m:02}"));
+                            todo_tags.push(format!("{y}年{m}月"));
+                        }
+                        todo_tags.push("历史阶段资料".into());
+                    }
                     let entry = StoredTimelineEntry {
                         id: EntityId::new(),
                         entry_type: "todo".into(),
@@ -1531,8 +1741,8 @@ impl DesktopRoot {
                         body: format!("智能梳理自资料《{}》", meta.title),
                         occurred_date: todo_date.clone(),
                         occurred_time: "10:00".into(),
-                        occurred_ms,
-                        tags: vec!["待办".into(), "智能梳理".into()],
+                        occurred_ms: todo_occurred_ms,
+                        tags: todo_tags,
                         project_id: primary_proj.clone(),
                         person_ids: people_nodes
                             .iter()

@@ -57,15 +57,34 @@ fn mask_token(token: &str) -> String {
 }
 
 fn atomic_write_json(path: &Path, value: &serde_json::Value) -> Result<(), UiError> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("local_mcp_io_error", "无法确定本地 MCP 配置目录。"))?;
+    fs::create_dir_all(parent)
+        .map_err(|_| error("local_mcp_io_error", "无法创建本地 MCP 配置目录。"))?;
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|_| error("local_mcp_io_error", "无法序列化本地 MCP 配置文件。"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)
-        .and_then(|_| fs::rename(&tmp, path))
-        .map_err(|_| error("local_mcp_io_error", "无法写入本地 MCP 配置文件。"))
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local-mcp");
+    let tmp = parent.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(error("local_mcp_io_error", "无法写入本地 MCP 配置文件。"));
+    }
+    Ok(())
 }
 
 impl LocalMcpManager {
@@ -213,5 +232,41 @@ impl DesktopRoot {
 
     pub(crate) fn stop_local_mcp_if_running(&self) {
         self.local_mcp_manager().stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_01_atomic_write_json_uses_randomized_temp_file_and_ignores_predictable_tmp_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(LOCAL_MCP_DISCOVERY_FILE);
+        // Pre-create a blocking directory at the old predictable `local-mcp-bridge.json.tmp` path.
+        let predictable = target.with_extension("json.tmp");
+        fs::create_dir_all(&predictable).unwrap();
+
+        let payload1 = json!({"url": "http://127.0.0.1:41234", "token": "a".repeat(64)});
+        atomic_write_json(&target, &payload1).unwrap();
+        let read1: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(read1, payload1);
+
+        // Overwrite atomically with rotated credentials.
+        let payload2 = json!({"url": "http://127.0.0.1:41235", "token": "b".repeat(64)});
+        atomic_write_json(&target, &payload2).unwrap();
+        let read2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(read2, payload2);
+
+        // Zero leftover randomized `.tmp` files in directory (only target + planted directory).
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "no randomized temp files may remain: {entries:?}");
+        assert!(entries.contains(&LOCAL_MCP_DISCOVERY_FILE.to_owned()));
     }
 }

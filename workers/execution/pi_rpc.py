@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 
-from agy_acp import _extract_json_object
+from agy_acp import _extract_json_object, _is_memoweave_acp_name
 from codex_appserver import ProtocolFailure, is_rate_limit_text, sanitize_error_detail
 from process_job import JobProcess, child_environment
 
@@ -584,9 +584,14 @@ class PiRpcServer:
         elif self.execution_mode == 'request_approval':
             tools_arg = 'read,grep,find,ls,memoweave_*' if self.retrieval_bridge else 'read,grep,find,ls'
             args.extend(['--tools', tools_arg])
+        env.pop('MEMOWEAVE_RETRIEVAL_URL', None)
+        env.pop('MEMOWEAVE_RETRIEVAL_TOKEN', None)
         if self.retrieval_bridge:
             ext_path = Path(__file__).resolve().parent / 'pi_memoweave_ext.mjs'
             if ext_path.is_file():
+                # Pi loads `pi_memoweave_ext.mjs` in-process inside the Node runtime (unlike
+                # Codex/AGY/Hermes where `memoweave_mcp.py` runs as an isolated MCP subprocess),
+                # so the bridge credentials are scoped exclusively to this extension launch.
                 args.extend(['-e', str(ext_path)])
                 env['MEMOWEAVE_RETRIEVAL_URL'] = str(self.retrieval_bridge['url'])
                 env['MEMOWEAVE_RETRIEVAL_TOKEN'] = str(self.retrieval_bridge['token'])
@@ -947,7 +952,7 @@ class PiRpcServer:
                 tool_name = str(msg.get('toolName') or '')
                 tool_id = str(msg.get('toolCallId') or '')
                 if not self.allow_tools:
-                    if not (getattr(self, 'retrieval_bridge', None) and tool_name.startswith('memoweave_')):
+                    if not (getattr(self, 'retrieval_bridge', None) and _is_memoweave_acp_name(tool_name)):
                         self.native_items += 1
                         self._cancel_active_turn()
                         raise ProtocolFailure('unexpected_native_item')
@@ -964,7 +969,10 @@ class PiRpcServer:
                 tool_id = str(msg.get('toolCallId') or '')
                 if not self.allow_tools:
                     allowed_ids = getattr(self, '_allowed_bridge_tool_ids', ())
-                    if not (getattr(self, 'retrieval_bridge', None) and (tool_name.startswith('memoweave_') or (tool_id and tool_id in allowed_ids))):
+                    if not (
+                        getattr(self, 'retrieval_bridge', None)
+                        and (_is_memoweave_acp_name(tool_name) or (not tool_name and tool_id and tool_id in allowed_ids))
+                    ):
                         self.native_items += 1
                         self._cancel_active_turn()
                         raise ProtocolFailure('unexpected_native_item')

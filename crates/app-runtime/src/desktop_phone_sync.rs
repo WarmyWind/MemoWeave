@@ -34,7 +34,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -129,21 +129,48 @@ fn detect_windows_lan_ipv4() -> Option<std::net::Ipv4Addr> {
     const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
     const IF_TYPE_IEEE80211: u32 = 71;
     const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+    const MAX_TABLE_BYTES: u32 = 1_048_576;
 
     let mut size: u32 = 0;
     let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
-    if (first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR) || size < 4 || size > 1_048_576 {
+    if (first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR)
+        || size < 4
+        || size > MAX_TABLE_BYTES
+    {
         return None;
     }
-    let mut buf = vec![0u8; size as usize];
-    let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) };
-    if rc != NO_ERROR {
+    let mut words = Vec::<u32>::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        if size < 4 || size > MAX_TABLE_BYTES {
+            return None;
+        }
+        words.resize((size as usize).div_ceil(4), 0u32);
+        let mut out_size = (words.len() * std::mem::size_of::<u32>()) as u32;
+        let rc = unsafe { GetIpAddrTable(words.as_mut_ptr() as *mut u8, &mut out_size, 0) };
+        if rc == NO_ERROR {
+            size = out_size;
+            ok = true;
+            break;
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        size = out_size;
+    }
+    if !ok {
         return None;
     }
-    let count = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+    let buf_bytes = words.len() * std::mem::size_of::<u32>();
+    let valid_bytes = (size as usize).min(buf_bytes);
+    if valid_bytes < 4 {
+        return None;
+    }
+    let count = words[0] as usize;
     let row_size = std::mem::size_of::<MibIpAddrRow>();
-    let max_rows = (buf.len().saturating_sub(4)) / row_size;
+    let max_rows = valid_bytes.saturating_sub(4) / row_size;
     let count = count.min(max_rows);
+    let base_ptr = words.as_ptr() as *const u8;
 
     let virtual_keywords = [
         "vethernet",
@@ -171,7 +198,7 @@ fn detect_windows_lan_ipv4() -> Option<std::net::Ipv4Addr> {
     let mut best: Option<(i32, std::net::Ipv4Addr)> = None;
     for i in 0..count {
         let offset = 4 + i * row_size;
-        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibIpAddrRow) };
+        let row = unsafe { std::ptr::read_unaligned(base_ptr.add(offset) as *const MibIpAddrRow) };
         let ip = std::net::Ipv4Addr::from(row.dw_addr.to_ne_bytes());
         if !ip.is_private() || ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
             continue;
@@ -216,10 +243,10 @@ fn detect_windows_lan_ipv4() -> Option<std::net::Ipv4Addr> {
     best.map(|(_, ip)| ip)
 }
 
-pub(crate) fn detect_local_lan_address() -> Option<String> {
+fn detect_local_lan_ipv4() -> Option<std::net::Ipv4Addr> {
     #[cfg(windows)]
     if let Some(ip) = detect_windows_lan_ipv4() {
-        return Some(format!("{ip}:37277"));
+        return Some(ip);
     }
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     // UDP connect does not transmit any packets; the OS routing table selects the active LAN IPv4.
@@ -227,13 +254,38 @@ pub(crate) fn detect_local_lan_address() -> Option<String> {
         if socket.connect(target).is_ok()
             && let Ok(std::net::SocketAddr::V4(local)) = socket.local_addr()
         {
-            let ip = local.ip();
+            let ip = *local.ip();
             if ip.is_private() && !ip.is_loopback() && !ip.is_unspecified() {
-                return Some(format!("{ip}:37277"));
+                return Some(ip);
             }
         }
     }
     None
+}
+
+pub(crate) fn detect_local_lan_address() -> Option<String> {
+    detect_local_lan_ipv4().map(|ip| format!("{ip}:37277"))
+}
+
+fn is_lan_ipv4(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
+}
+
+fn advertised_addr_for(
+    bound: SocketAddr,
+    live_lan_ip: Option<std::net::Ipv4Addr>,
+    fallback_ip: Option<std::net::IpAddr>,
+) -> String {
+    if !bound.ip().is_unspecified() {
+        return bound.to_string();
+    }
+    if let Some(ip) = live_lan_ip {
+        return SocketAddr::new(std::net::IpAddr::V4(ip), bound.port()).to_string();
+    }
+    if let Some(ip) = fallback_ip {
+        return SocketAddr::new(ip, bound.port()).to_string();
+    }
+    bound.to_string()
 }
 
 /// Android heartbeats every 15s while recording (`CAPTURE_CONTROL_INTERVAL_MS`).
@@ -581,7 +633,9 @@ pub(crate) struct DesktopPhoneSync {
     state: Arc<PhoneControlState>,
     transfers: Arc<TransferStore>,
     boot_id: BootId,
+    listening_flag: AtomicBool,
     host: Mutex<Option<PrimaryHost>>,
+    advertised_fallback_ip: Mutex<Option<std::net::IpAddr>>,
     lan_discovery: Mutex<Option<LanDiscoveryResponder>>,
     processing: Option<processing::PhoneAudioWorker>,
     work_view: WorkViewProvider,
@@ -597,6 +651,26 @@ fn retention_devices(bindings: &[DeviceBinding]) -> Vec<RetentionDevice> {
     }).collect();
     devices.sort_unstable();
     devices
+}
+
+/// Checks `listening_flag` INSIDE the `lan_discovery` mutex critical section so `close()`
+/// cannot race between the flag check and slot installation and leak a zombie UDP responder.
+/// Returns any responder that must be stopped and dropped OUTSIDE the mutex.
+fn install_lan_discovery_if_listening<T>(
+    listening_flag: &AtomicBool,
+    slot: &Mutex<Option<T>>,
+    responder: T,
+) -> Option<T> {
+    match slot.lock() {
+        Ok(mut disc) => {
+            if listening_flag.load(Ordering::Acquire) {
+                disc.replace(responder)
+            } else {
+                Some(responder)
+            }
+        }
+        Err(_) => Some(responder),
+    }
 }
 
 const LISTENER_PREF_DOC: &str = "phone-sync-listener.aead";
@@ -835,7 +909,9 @@ impl DesktopPhoneSync {
             state,
             transfers,
             boot_id: BootId::new(),
+            listening_flag: AtomicBool::new(false),
             host: Mutex::new(None),
+            advertised_fallback_ip: Mutex::new(None),
             lan_discovery: Mutex::new(None),
             processing,
             work_view,
@@ -1075,23 +1151,23 @@ impl DesktopPhoneSync {
     }
 
     pub fn settings(&self) -> Result<DesktopView, UiError> {
-        let host = self.host.lock().map_err(|_| unavailable())?;
-        let paired = self.state.trust.paired_devices().map_err(trust_error)?;
-        let context = self.state.context().ok();
-        let receipts = self.state.receipts.lock().map_err(|_| unavailable())?;
-        let now_instant = Instant::now();
-        let settings = PhoneSyncSettings {
-            listener: host.as_ref().map(|h| h.address().to_string()),
-            suggested_listener: detect_local_lan_address(),
-            certificate_sha256: host.as_ref().map(PrimaryHost::certificate_sha256),
-            can_pair: host.is_some() && !self.state.global.blocked(),
-            can_grant_capture: self.state.admission.capture_allowed()
-                && self
-                    .state
-                    .profile
-                    .memory_allowed(memoweave_policy::Stage::Persist),
-            policy_revision: context.as_ref().map(|(epochs, _)| epochs.policy),
-            pending_approval: match host.as_ref() {
+        // Resolve live LAN interface OUTSIDE `self.host` and `self.state.receipts` locks
+        // so Windows IP table / routing probes never contend with sync status mutexes.
+        let live_lan_ip = detect_local_lan_ipv4();
+        let suggested_listener = live_lan_ip.map(|ip| format!("{ip}:37277"));
+        let fallback_ip = self
+            .advertised_fallback_ip
+            .lock()
+            .ok()
+            .and_then(|slot| *slot);
+        let (listener, certificate_sha256, has_host, pending_approval) = {
+            let host = self.host.lock().map_err(|_| unavailable())?;
+            let listener = host
+                .as_ref()
+                .map(|h| advertised_addr_for(h.address(), live_lan_ip, fallback_ip));
+            let certificate_sha256 = host.as_ref().map(PrimaryHost::certificate_sha256);
+            let has_host = host.is_some();
+            let pending_approval = match host.as_ref() {
                 Some(host) if !self.state.global.blocked() => host
                     .pending_approval()
                     .map_err(trust_error)?
@@ -1099,9 +1175,28 @@ impl DesktopPhoneSync {
                         request: p.request,
                         device: p.device,
                         public_key_sha256: p.public_key_sha256,
+                        sas_code: p.sas_code,
                     }),
                 _ => None,
-            },
+            };
+            (listener, certificate_sha256, has_host, pending_approval)
+        };
+        let paired = self.state.trust.paired_devices().map_err(trust_error)?;
+        let context = self.state.context().ok();
+        let receipts = self.state.receipts.lock().map_err(|_| unavailable())?;
+        let now_instant = Instant::now();
+        let settings = PhoneSyncSettings {
+            listener,
+            suggested_listener,
+            certificate_sha256,
+            can_pair: has_host && !self.state.global.blocked(),
+            can_grant_capture: self.state.admission.capture_allowed()
+                && self
+                    .state
+                    .profile
+                    .memory_allowed(memoweave_policy::Stage::Persist),
+            policy_revision: context.as_ref().map(|(epochs, _)| epochs.policy),
+            pending_approval,
             devices: paired
                 .into_iter()
                 .map(|device| {
@@ -1145,7 +1240,7 @@ impl DesktopPhoneSync {
                                 };
                                 PhoneControlObservation {
                                     observed,
-                                    matches_current: host.is_some()
+                                    matches_current: has_host
                                         && context.as_ref().is_some_and(|(epochs, stop)| {
                                             proof.version.epochs == *epochs
                                                 && proof.restriction == *stop
@@ -1170,13 +1265,31 @@ impl DesktopPhoneSync {
         let address: SocketAddr = address
             .parse()
             .map_err(|_| error("phone_address_invalid", "请输入本机 IP 地址和端口。"))?;
+        let live_lan_ip = detect_local_lan_ipv4();
+        let use_lan_wildcard = is_lan_ipv4(address.ip());
         let mut host = self.host.lock().map_err(|_| unavailable())?;
         if let Some(existing) = host.as_ref() {
             let bound = existing.address();
-            if bound == address || (address.port() == 0 && bound.ip() == address.ip()) {
-                let bound_str = bound.to_string();
+            let same_endpoint = bound == address
+                || (address.port() == 0 && bound.ip() == address.ip())
+                || (bound.ip().is_unspecified()
+                    && use_lan_wildcard
+                    && (address.port() == 0 || bound.port() == address.port()));
+            if same_endpoint {
+                let fallback_ip = if use_lan_wildcard {
+                    if let Ok(mut slot) = self.advertised_fallback_ip.lock() {
+                        *slot = Some(address.ip());
+                    }
+                    Some(address.ip())
+                } else {
+                    self.advertised_fallback_ip
+                        .lock()
+                        .ok()
+                        .and_then(|slot| *slot)
+                };
+                let advertised = advertised_addr_for(bound, live_lan_ip, fallback_ip);
                 drop(host);
-                save_listener_pref(&self.state.profile, true, Some(bound_str));
+                save_listener_pref(&self.state.profile, true, Some(advertised));
                 return self.settings();
             }
             return Err(error(
@@ -1215,38 +1328,87 @@ impl DesktopPhoneSync {
         let on_paired_state = self.state.clone();
         let cert_der_b64 = URL_SAFE_NO_PAD.encode(identity.certificate());
         let cert_sha256 = identity.fingerprint();
-        let started = PrimaryHost::start_auto_approve(
-            address,
-            identity,
-            self.state.trust.clone(),
-            session,
-            Arc::new(|| true),
-            Arc::new(move |receipt| observer.observe(receipt)),
-            Some(Arc::new(move |device, generation| {
+        let on_paired_hook: memoweave_sync::transport::OnPairedHook =
+            Arc::new(move |device, generation| {
                 if on_paired_state.auto_grant_persistent_capture(device, generation) {
                     save_listener_pref(&on_paired_state.profile, true, None);
                 }
                 on_paired_state.notify_state_changed();
-            })),
-        )
+            });
+        // Bind `0.0.0.0:<port>` with strict LAN-only peer IP filtering when the requested
+        // address is a private/link-local LAN IPv4 so Desktop survives live DHCP/Wi-Fi IP
+        // changes without restart; keep loopback requests strictly loopback-bound.
+        let started = if use_lan_wildcard {
+            PrimaryHost::start_auto_approve_lan_wildcard(
+                address.port(),
+                identity,
+                self.state.trust.clone(),
+                session,
+                Arc::new(|| true),
+                Arc::new(move |receipt| observer.observe(receipt)),
+                Some(on_paired_hook),
+            )
+        } else {
+            PrimaryHost::start_auto_approve(
+                address,
+                identity,
+                self.state.trust.clone(),
+                session,
+                Arc::new(|| true),
+                Arc::new(move |receipt| observer.observe(receipt)),
+                Some(on_paired_hook),
+            )
+        }
         .map_err(trust_error)?;
-        let bound_addr = started.address().to_string();
+        let pending_notify = self.state.clone();
+        started.set_on_pending_approval(Arc::new(move || {
+            pending_notify.notify_state_changed();
+        }));
+        let fallback_ip = use_lan_wildcard.then_some(address.ip());
+        if let Ok(mut slot) = self.advertised_fallback_ip.lock() {
+            *slot = fallback_ip;
+        }
+        let advertised_addr = advertised_addr_for(started.address(), live_lan_ip, fallback_ip);
         let sync_port = started.address().port();
         let pairing_probe = started.pairing_active_probe();
         let host_device_id = profile.identity().device.to_string();
-        *host = Some(started);
+        let prior_host = host.replace(started);
+        self.listening_flag.store(true, Ordering::Release);
         drop(host);
-        save_listener_pref(&self.state.profile, true, Some(bound_addr));
+        if let Some(old_host) = prior_host {
+            old_host.stop();
+            drop(old_host);
+        }
+        save_listener_pref(&self.state.profile, true, Some(advertised_addr));
         self.state.hydrate_persistent_leases();
-        if let Ok(mut disc) = self.lan_discovery.lock() {
-            let info = LanDiscoveryInfo::with_default_features(
-                host_device_id,
-                local_host_name(),
-                sync_port,
-            )
-            .with_certificate(cert_der_b64, cert_sha256)
-            .with_pairing_active_provider(pairing_probe);
-            *disc = LanDiscoveryResponder::try_start(info);
+        // Take and drop any prior LAN discovery responder OUTSIDE the mutex so worker joins never deadlock.
+        let prior_disc = self
+            .lan_discovery
+            .lock()
+            .ok()
+            .and_then(|mut disc| disc.take());
+        if let Some(old_disc) = prior_disc {
+            old_disc.stop();
+            drop(old_disc);
+        }
+        let info = LanDiscoveryInfo::with_default_features(
+            host_device_id,
+            local_host_name(),
+            sync_port,
+        )
+        .with_certificate(cert_der_b64, cert_sha256)
+        .with_pairing_active_provider(pairing_probe);
+        let new_disc = LanDiscoveryResponder::try_start(info);
+        if let Some(responder) = new_disc {
+            let replaced = install_lan_discovery_if_listening(
+                &self.listening_flag,
+                &self.lan_discovery,
+                responder,
+            );
+            if let Some(old) = replaced {
+                old.stop();
+                drop(old);
+            }
         }
         self.settings()
     }
@@ -1317,7 +1479,7 @@ impl DesktopPhoneSync {
     }
 
     pub(crate) fn listening(&self) -> bool {
-        self.host.try_lock().map_or(true, |host| host.is_some())
+        self.listening_flag.load(Ordering::Acquire)
     }
 
     /// Explicit user stop (`StopPhoneSync`): persists `auto_start = false` before closing.
@@ -1327,15 +1489,20 @@ impl DesktopPhoneSync {
     }
 
     pub fn close(&self) {
-        if let Ok(mut disc) = self.lan_discovery.lock()
-            && let Some(responder) = disc.take()
-        {
+        self.listening_flag.store(false, Ordering::Release);
+        // Always release mutex guards BEFORE stopping/joining background worker threads
+        // to prevent AB-BA deadlocks when worker threads inspect phone_sync state during shutdown.
+        let responder = self
+            .lan_discovery
+            .lock()
+            .ok()
+            .and_then(|mut disc| disc.take());
+        if let Some(responder) = responder {
             responder.stop();
             drop(responder);
         }
-        if let Ok(mut host) = self.host.lock()
-            && let Some(active) = host.take()
-        {
+        let active = self.host.lock().ok().and_then(|mut host| host.take());
+        if let Some(active) = active {
             active.stop();
             drop(active);
         }
@@ -1463,11 +1630,16 @@ impl DesktopPhoneSync {
         self.state
             .grant_capture(device, generation, policy, minutes, persistent)?;
         if persistent || minutes == 0 {
-            let active_addr = self
-                .host
+            let live_lan_ip = detect_local_lan_ipv4();
+            let fallback_ip = self
+                .advertised_fallback_ip
                 .lock()
                 .ok()
-                .and_then(|h| h.as_ref().map(|active| active.address().to_string()));
+                .and_then(|slot| *slot);
+            let active_addr = self.host.lock().ok().and_then(|h| {
+                h.as_ref()
+                    .map(|active| advertised_addr_for(active.address(), live_lan_ip, fallback_ip))
+            });
             save_listener_pref(&self.state.profile, true, active_addr);
         }
         self.state.notify_state_changed();
@@ -1494,14 +1666,20 @@ impl DesktopPhoneSync {
     }
 
     pub fn create_code(&self) -> Result<DesktopView, UiError> {
+        let live_lan_ip = detect_local_lan_ipv4();
+        let fallback_ip = self
+            .advertised_fallback_ip
+            .lock()
+            .ok()
+            .and_then(|slot| *slot);
         let host = self.host.lock().map_err(|_| unavailable())?;
         if self.state.global.blocked() {
             return Err(trust_error(TrustError::Rejected));
         }
-        let mut grant = host
-            .as_ref()
-            .ok_or_else(unavailable)?
-            .issue_pairing()
+        let active = host.as_ref().ok_or_else(unavailable)?;
+        let endpoint = advertised_addr_for(active.address(), live_lan_ip, fallback_ip);
+        let mut grant = active
+            .issue_pairing_for_endpoint(endpoint)
             .map_err(trust_error)?;
         let code = serde_json::to_string(&grant);
         let short_code = grant.short_code.clone();
@@ -1624,7 +1802,7 @@ mod tests {
             &cert_der,
             &grant.certificate_sha256,
             &phone,
-            Some(&grant.short_code),
+            Some(&grant.token),
         )
         .unwrap();
         drop(_ch);
@@ -1708,5 +1886,558 @@ mod tests {
         let root5 = DesktopRoot::open(&profile_dir, None)
             .expect("stale unbindable preferred_address must never fail DesktopRoot::open");
         let _ = phone_settings(&root5);
+    }
+
+    #[test]
+    fn p0_02_close_drops_host_lock_before_joining_workers_without_abba_deadlock() {
+        use memoweave_sync::{
+            ControlVersion, DeviceIdentity, DeviceRole, StopPosition, SyncBody, SyncMessage,
+            mobile_chat::MOBILE_CHAT_FEATURE,
+        };
+        use std::sync::{
+            Barrier, Weak,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct ReentrantStatusCompanion {
+            phone_sync: Weak<DesktopPhoneSync>,
+            entered: Arc<Barrier>,
+            saw_not_listening: Arc<AtomicBool>,
+        }
+        impl MobileCompanionProvider for ReentrantStatusCompanion {
+            fn chat(
+                &self,
+                _device: DeviceId,
+                _session_id: &str,
+                _message: &str,
+                _reference_date: Option<&str>,
+            ) -> Result<(String, String, Option<String>), TransferError> {
+                self.entered.wait();
+                let sync = self.phone_sync.upgrade().ok_or(TransferError::Denied)?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    // Previously deadlocked AB-BA because close() held self.host.lock()
+                    // across PrimaryHost::drop(worker.join()) while this worker called source_status().
+                    let _ = sync.source_status();
+                    if !sync.listening() {
+                        self.saw_not_listening.store(true, Ordering::Release);
+                        return Ok(("已取消".into(), "test".into(), None));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(("timeout".into(), "test".into(), None))
+            }
+            fn sync_drafts(
+                &self,
+                _device: DeviceId,
+                _drafts: &[memoweave_sync::mobile_chat::MobileDraftItem],
+            ) -> Result<
+                (
+                    Vec<String>,
+                    Vec<memoweave_sync::mobile_chat::MobileChatSessionSummary>,
+                ),
+                TransferError,
+            > {
+                Ok((vec![], vec![]))
+            }
+            fn work_tasks(
+                &self,
+                _device: DeviceId,
+            ) -> Result<
+                (
+                    Vec<memoweave_sync::mobile_chat::MobileTaskItem>,
+                    Option<String>,
+                    bool,
+                ),
+                TransferError,
+            > {
+                Ok((vec![], None, true))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::open(&dir.path().join("profile")).unwrap();
+        let storage = profile.storage();
+        let lifecycle = Arc::new(
+            DeletionCoordinator::new(
+                storage.module_writer("LIF").unwrap(),
+                storage.read_view(),
+                Arc::new(memoweave_lifecycle::ParticipantRegistry::default()),
+                Arc::new(|_, _| true),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let global = DesktopGlobalControl::open(profile.clone()).unwrap();
+        let sources = Arc::new(SourceStore::new(
+            storage.module_writer("ING").unwrap(),
+            storage.read_view(),
+            Arc::new(profile.blobs().unwrap()),
+            Arc::new(|_, _| true),
+        ));
+        let admission = CaptureAdmission::new();
+        let writer = storage.module_writer("SYN").unwrap();
+        let reader = storage.read_view();
+        let trust = Arc::new(DeviceTrust::open(writer.clone(), storage.read_view()).unwrap());
+        let ledger = ControlLedger::open(writer.clone(), &reader).unwrap();
+        let cache_receipts = CacheReceiptLedger::new(writer.clone(), storage.read_view());
+        let purges = PurgeLedger::open(writer.clone(), &reader).unwrap();
+        let state = Arc::new(PhoneControlState {
+            profile,
+            lifecycle,
+            global,
+            trust,
+            ledger,
+            cache_receipts,
+            purges,
+            admission,
+            capture_edits: Mutex::new(()),
+            leases: Mutex::new(BTreeMap::new()),
+            paused_devices: Mutex::new(BTreeSet::new()),
+            receipts: Mutex::new(BTreeMap::new()),
+            global_stop: Mutex::new(None),
+            capture_pause: Mutex::new(None),
+            active_receipt_ttl_ms: AtomicU64::new(ACTIVE_RECEIPT_TTL_MS),
+            state_changed: Arc::new(Mutex::new(None)),
+        });
+        let transfers = Arc::new(TransferStore::new(
+            writer,
+            reader,
+            sources,
+            Arc::new(|_| false),
+        ));
+        let phone_sync = Arc::new(DesktopPhoneSync {
+            state,
+            transfers,
+            boot_id: BootId::new(),
+            listening_flag: AtomicBool::new(false),
+            host: Mutex::new(None),
+            advertised_fallback_ip: Mutex::new(None),
+            lan_discovery: Mutex::new(None),
+            processing: None,
+            work_view: Arc::new(|_, _| Err(TransferError::Denied)),
+            timeline: None,
+            mobile_companion: Mutex::new(None),
+            perception: std::sync::OnceLock::new(),
+        });
+
+        let entered = Arc::new(Barrier::new(2));
+        let saw_not_listening = Arc::new(AtomicBool::new(false));
+        phone_sync.set_mobile_companion(Arc::new(ReentrantStatusCompanion {
+            phone_sync: Arc::downgrade(&phone_sync),
+            entered: entered.clone(),
+            saw_not_listening: saw_not_listening.clone(),
+        }));
+        phone_sync.start("127.0.0.1:0").unwrap();
+        let DesktopView::PhonePairCode { pairing } = phone_sync.create_code().unwrap() else {
+            panic!("pair code");
+        };
+        let grant: PairingQr = serde_json::from_str(&pairing.code).unwrap();
+        let phone_id = DeviceId::new();
+        let boot = BootId::new();
+        let phone = PhoneIdentity::generate(phone_id);
+        let cert_der = URL_SAFE_NO_PAD.decode(&grant.certificate_der).unwrap();
+        let mut ch = PhoneChannel::connect(
+            grant.endpoint.parse().unwrap(),
+            &cert_der,
+            &grant.certificate_sha256,
+            &phone,
+            Some(&grant.token),
+        )
+        .unwrap();
+
+        let sid = RunId::new();
+        let send = |c: &mut PhoneChannel, feats: Vec<String>, body: SyncBody| {
+            c.send(
+                &SyncMessage {
+                    schema_version: 1,
+                    message_id: RunId::new(),
+                    session_id: sid,
+                    device_id: phone_id,
+                    required_features: feats,
+                    body,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        send(
+            &mut ch,
+            vec![],
+            SyncBody::Hello {
+                identity: DeviceIdentity {
+                    device_id: phone_id,
+                    role: DeviceRole::Phone,
+                    certificate_sha256: "a".repeat(64),
+                },
+                boot_id: boot,
+                control: ControlVersion {
+                    version: 1,
+                    epochs: Epochs {
+                        policy: 1,
+                        deletion: 1,
+                    },
+                },
+            },
+        );
+        send(
+            &mut ch,
+            vec![],
+            SyncBody::ClockProbe {
+                probe_id: RunId::new(),
+                sender_time: TimeMark {
+                    utc: chrono::Utc::now(),
+                    original_timezone: "UTC".into(),
+                    uncertainty_ms: 1,
+                },
+                sender_boot: boot,
+            },
+        );
+        let _ = ch.receive().unwrap();
+        let SyncBody::ControlSnapshot { control, .. } =
+            SyncMessage::decode(&ch.receive().unwrap()).unwrap().body
+        else {
+            panic!("expected ControlSnapshot");
+        };
+        send(
+            &mut ch,
+            vec![],
+            SyncBody::ControlApplied {
+                control,
+                boot_id: boot,
+                positions: vec![StopPosition {
+                    source_id: format!("phone-microphone:{phone_id}"),
+                    observed: ObservedState::Paused,
+                    stopped_at: Some(memoweave_domain::MonotonicStamp {
+                        device_id: phone_id,
+                        boot_id: boot,
+                        elapsed_ms: 1,
+                    }),
+                    last_source: None,
+                }],
+                purge_receipts: vec![],
+            },
+        );
+        send(
+            &mut ch,
+            vec![MOBILE_CHAT_FEATURE.into()],
+            SyncBody::MobileChatSend {
+                request_id: RunId::new(),
+                session_id: "s1".into(),
+                message: "hello".into(),
+                reference_date: None,
+            },
+        );
+
+        // Wait until worker is inside MobileCompanionProvider::chat(), then call close().
+        entered.wait();
+        let close_started = Instant::now();
+        phone_sync.close();
+        let close_elapsed = close_started.elapsed();
+        assert!(
+            close_elapsed < Duration::from_secs(3),
+            "DesktopPhoneSync::close() stalled for {close_elapsed:?}"
+        );
+        assert!(
+            saw_not_listening.load(Ordering::Acquire),
+            "worker must observe !listening() and call source_status() without AB-BA deadlock"
+        );
+        assert!(!phone_sync.listening());
+        drop(ch);
+    }
+
+    #[test]
+    fn p0_04_short_code_requires_explicit_host_approval_with_sas_while_qr_auto_approves() {
+        use memoweave_sync::pairing::compute_sas_code;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(&dir.path().join("profile"), None).unwrap();
+        let policy = root.profile().policy().snapshot().unwrap().epochs.policy;
+        ask(
+            &root,
+            DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: policy,
+            },
+        )
+        .unwrap();
+        ask(
+            &root,
+            DesktopAction::StartPhoneSync {
+                address: "127.0.0.1:0".into(),
+            },
+        )
+        .unwrap();
+
+        let issue = || -> PairingQr {
+            let DesktopView::PhonePairCode { pairing } =
+                ask(&root, DesktopAction::CreatePhonePairCode {}).unwrap()
+            else {
+                panic!("expected pair code");
+            };
+            serde_json::from_str(&pairing.code).unwrap()
+        };
+
+        // 1. Rogue MITM short-code attempt rejected via explicit DecidePhonePairing(approved=false).
+        let grant_deny = issue();
+        let rogue_id = DeviceId::new();
+        let rogue = PhoneIdentity::generate(rogue_id);
+        let cert_der = URL_SAFE_NO_PAD.decode(&grant_deny.certificate_der).unwrap();
+        let expected_rogue_sas = compute_sas_code(
+            &grant_deny.certificate_sha256,
+            &rogue.public_key(),
+            &grant_deny.short_code,
+        );
+        std::thread::scope(|s| {
+            let ep: SocketAddr = grant_deny.endpoint.parse().unwrap();
+            let sha = grant_deny.certificate_sha256.clone();
+            let sc = grant_deny.short_code.clone();
+            let cert = &cert_der;
+            let dev = &rogue;
+            let client = s.spawn(move || PhoneChannel::connect(ep, cert, &sha, dev, Some(&sc)));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let pending = loop {
+                if let Some(p) = phone_settings(&root).pending_approval {
+                    break p;
+                }
+                assert!(Instant::now() < deadline, "short-code must surface pending approval");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(pending.device, rogue_id);
+            assert_eq!(pending.sas_code.as_deref(), Some(expected_rogue_sas.as_str()));
+            assert!(phone_settings(&root).devices.is_empty());
+            ask(
+                &root,
+                DesktopAction::DecidePhonePairing {
+                    request: pending.request,
+                    approved: false,
+                },
+            )
+            .unwrap();
+            assert!(client.join().unwrap().is_err());
+        });
+        assert!(
+            phone_settings(&root).devices.is_empty(),
+            "denied short-code pairing must never bind device or grant persistent capture"
+        );
+
+        // 2. Approved short-code attempt exposes deterministic SAS and binds only after confirmation.
+        let grant_ok = issue();
+        let phone_id = DeviceId::new();
+        let phone = PhoneIdentity::generate(phone_id);
+        let formatted = format!("{}-{}", &grant_ok.short_code[..3], &grant_ok.short_code[3..]);
+        let expected_sas = compute_sas_code(
+            &grant_ok.certificate_sha256,
+            &phone.public_key(),
+            &formatted,
+        );
+        std::thread::scope(|s| {
+            let ep: SocketAddr = grant_ok.endpoint.parse().unwrap();
+            let sha = grant_ok.certificate_sha256.clone();
+            let cert = &cert_der;
+            let dev = &phone;
+            let sc = formatted.clone();
+            let client = s.spawn(move || PhoneChannel::connect(ep, cert, &sha, dev, Some(&sc)));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let pending = loop {
+                if let Some(p) = phone_settings(&root).pending_approval {
+                    break p;
+                }
+                assert!(Instant::now() < deadline, "expected pending approval for short code");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(pending.device, phone_id);
+            assert_eq!(pending.sas_code.as_deref(), Some(expected_sas.as_str()));
+            ask(
+                &root,
+                DesktopAction::DecidePhonePairing {
+                    request: pending.request,
+                    approved: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(client.join().unwrap().unwrap().generation, 1);
+        });
+        let after_short = phone_settings(&root);
+        assert!(after_short.devices.iter().any(|d| d.device == phone_id));
+
+        // 3. Out-of-band 43-char QR token STILL auto-approves smoothly in 1 step!
+        let grant_qr = issue();
+        let qr_phone_id = DeviceId::new();
+        let qr_phone = PhoneIdentity::generate(qr_phone_id);
+        let ch = PhoneChannel::connect(
+            grant_qr.endpoint.parse().unwrap(),
+            &cert_der,
+            &grant_qr.certificate_sha256,
+            &qr_phone,
+            Some(&grant_qr.token),
+        )
+        .unwrap();
+        assert_eq!(ch.generation, 1);
+        drop(ch);
+        assert!(phone_settings(&root).pending_approval.is_none());
+        assert!(phone_settings(&root).devices.iter().any(|d| d.device == qr_phone_id));
+    }
+
+    #[test]
+    fn p1_19_p2_11_private_lan_bind_uses_wildcard_advertises_live_ip_and_keeps_loopback_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(&dir.path().join("profile"), None).unwrap();
+        let policy = root.profile().policy().snapshot().unwrap().epochs.policy;
+        ask(
+            &root,
+            DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: policy,
+            },
+        )
+        .unwrap();
+
+        // Public IPv4 must still be rejected.
+        assert!(
+            ask(
+                &root,
+                DesktopAction::StartPhoneSync {
+                    address: "203.0.113.99:0".into(),
+                }
+            )
+            .is_err()
+        );
+
+        // Private LAN IPv4 binds 0.0.0.0:<port> under the hood while advertising a reachable LAN IPv4.
+        let started = match ask(
+            &root,
+            DesktopAction::StartPhoneSync {
+                address: "192.168.1.42:0".into(),
+            },
+        )
+        .unwrap()
+        {
+            DesktopView::PhoneSyncSettings { settings } => settings,
+            _ => panic!("expected PhoneSyncSettings"),
+        };
+        let advertised: SocketAddr = started
+            .listener
+            .as_deref()
+            .expect("listener")
+            .parse()
+            .unwrap();
+        assert!(!advertised.ip().is_unspecified());
+        assert!(is_lan_ipv4(advertised.ip()));
+        assert_ne!(advertised.port(), 0);
+
+        // Pairing QR must advertise the reachable IPv4 (never 0.0.0.0).
+        let DesktopView::PhonePairCode { pairing } =
+            ask(&root, DesktopAction::CreatePhonePairCode {}).unwrap()
+        else {
+            panic!("expected pair code");
+        };
+        let grant: PairingQr = serde_json::from_str(&pairing.code).unwrap();
+        let qr_addr: SocketAddr = grant.endpoint.parse().unwrap();
+        assert_eq!(qr_addr, advertised);
+        assert!(!qr_addr.ip().is_unspecified());
+
+        // Phone can connect over local loopback to the wildcard-bound port cleanly!
+        let phone_id = DeviceId::new();
+        let phone = PhoneIdentity::generate(phone_id);
+        let cert_der = URL_SAFE_NO_PAD.decode(&grant.certificate_der).unwrap();
+        let ch = PhoneChannel::connect(
+            SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                qr_addr.port(),
+            ),
+            &cert_der,
+            &grant.certificate_sha256,
+            &phone,
+            Some(&grant.token),
+        )
+        .expect("phone must reach wildcard-bound listener");
+        assert_eq!(ch.generation, 1);
+        drop(ch);
+
+        // Live DHCP IP change re-invoking StartPhoneSync with a new LAN IP on same port succeeds idempotently.
+        assert!(
+            ask(
+                &root,
+                DesktopAction::StartPhoneSync {
+                    address: format!("10.0.0.88:{}", qr_addr.port()),
+                }
+            )
+            .is_ok()
+        );
+
+        // Stop and verify loopback binding stays strictly loopback-only.
+        ask(&root, DesktopAction::StopPhoneSync {}).unwrap();
+        let loopback = match ask(
+            &root,
+            DesktopAction::StartPhoneSync {
+                address: "127.0.0.1:0".into(),
+            },
+        )
+        .unwrap()
+        {
+            DesktopView::PhoneSyncSettings { settings } => settings,
+            _ => panic!("expected PhoneSyncSettings"),
+        };
+        let lb_addr: SocketAddr = loopback.listener.unwrap().parse().unwrap();
+        assert!(lb_addr.ip().is_loopback());
+
+        // Also verify advertised_addr_for prefers live detected LAN IP over stale fallback IP.
+        let wildcard_bound: SocketAddr = "0.0.0.0:37277".parse().unwrap();
+        assert_eq!(
+            advertised_addr_for(
+                wildcard_bound,
+                Some(std::net::Ipv4Addr::new(192, 168, 50, 9)),
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 42))),
+            ),
+            "192.168.50.9:37277"
+        );
+        assert_eq!(
+            advertised_addr_for(
+                wildcard_bound,
+                None,
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 42))),
+            ),
+            "192.168.1.42:37277"
+        );
+        // Exercise aligned GetIpAddrTable / LAN detection safely without holding locks.
+        let _ = detect_local_lan_address();
+    }
+
+    #[test]
+    fn lan_discovery_install_checks_listening_flag_inside_mutex_preventing_close_toctou() {
+        let listening = AtomicBool::new(false);
+        let slot: Mutex<Option<&'static str>> = Mutex::new(None);
+
+        // 1. If close() already cleared listening_flag before start() acquires lan_discovery lock,
+        //    the new responder MUST NOT be installed and MUST be returned for immediate stop/drop.
+        let rejected = install_lan_discovery_if_listening(&listening, &slot, "zombie-responder");
+        assert_eq!(rejected, Some("zombie-responder"));
+        assert!(slot.lock().unwrap().is_none());
+
+        // 2. While listening_flag is true, installation succeeds and returns any superseded responder.
+        listening.store(true, Ordering::Release);
+        assert_eq!(
+            install_lan_discovery_if_listening(&listening, &slot, "first-responder"),
+            None
+        );
+        assert_eq!(*slot.lock().unwrap(), Some("first-responder"));
+        assert_eq!(
+            install_lan_discovery_if_listening(&listening, &slot, "second-responder"),
+            Some("first-responder")
+        );
+        assert_eq!(*slot.lock().unwrap(), Some("second-responder"));
+
+        // 3. Simulated close(): clear flag then lock & take -> subsequent install sees false under lock.
+        listening.store(false, Ordering::Release);
+        let taken = slot.lock().unwrap().take();
+        assert_eq!(taken, Some("second-responder"));
+        let late_start = install_lan_discovery_if_listening(&listening, &slot, "late-responder");
+        assert_eq!(late_start, Some("late-responder"));
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "late responder after close() must never leak into lan_discovery slot"
+        );
     }
 }

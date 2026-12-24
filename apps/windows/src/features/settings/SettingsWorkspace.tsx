@@ -229,7 +229,7 @@ export function SettingsWorkspace({
    if(e.key!=='Escape'||e.defaultPrevented)return;
    const activeEl=document.activeElement;
    if(activeEl&&['INPUT','TEXTAREA','SELECT'].includes(activeEl.tagName))return;
-   if(document.querySelector('[aria-modal="true"]'))return;
+   if(document.querySelector('dialog[open], [aria-modal="true"]'))return;
    e.preventDefault();
    onClose();
   }

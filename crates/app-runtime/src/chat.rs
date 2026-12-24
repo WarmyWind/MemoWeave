@@ -76,6 +76,47 @@ fn append_thinking_capped(slot: &mut Option<String>, delta: &str) {
         buf.push(ch);
     }
 }
+/// Builds the KBG lookup query for a chat turn. When `history` is non-empty and the current
+/// question is short (`<= 32` chars) or contains anaphoric/follow-up cues (`它`/`其`/`这个`/
+/// `那个`/`上述`/`呢`/`由谁`/`多少`/`怎么`/`哪位`), prepends the immediately preceding turn's
+/// question topic so multi-turn follow-ups resolve entities in `kb_context`.
+pub(crate) fn build_multiturn_kb_query(
+    question: &str,
+    history: &[ChatHistoryTurn],
+) -> String {
+    let q = question.trim();
+    if q.is_empty() || history.is_empty() {
+        return q.to_owned();
+    }
+    if crate::kb_context::is_broad_recency_work_query(q)
+        || crate::kb_context::is_period_focused_query(q)
+    {
+        return q.to_owned();
+    }
+    const FOLLOWUP_MARKERS: &[&str] = &[
+        "它", "其", "这个", "那个", "上述", "呢", "由谁", "多少", "怎么", "哪位",
+        "前面", "上面", "刚才", "该项目", "那份", "它们",
+    ];
+    let is_followup =
+        q.chars().count() <= 32 || FOLLOWUP_MARKERS.iter().any(|m| q.contains(m));
+    if !is_followup {
+        return q.to_owned();
+    }
+    let Some(prev_q) = history
+        .iter()
+        .rev()
+        .map(|t| t.question.trim())
+        .find(|pq| !pq.is_empty())
+    else {
+        return q.to_owned();
+    };
+    let prev_topic: String = prev_q.chars().take(120).collect();
+    if q.contains(prev_topic.as_str()) {
+        return q.to_owned();
+    }
+    format!("{prev_topic} {q}")
+}
+
 pub struct ChatConfig {
     pub authority: ChatAuthorityPort,
     pub begin_run: BeginChatRun,
@@ -839,8 +880,9 @@ impl RootChatService {
             let semantic =
                 (self.config.semantic_provider)(&request, cancel.clone(), owned.cloned())?;
             let allow_kb = request.query.lexical.query.use_scope == UseScope::LongTerm;
+            let raw_kb_question = request.query.lexical.query.text.clone();
             let kb_query_text = if allow_kb {
-                request.query.lexical.query.text.clone()
+                build_multiturn_kb_query(&raw_kb_question, history)
             } else {
                 String::new()
             };
@@ -1212,7 +1254,7 @@ impl RootChatService {
             let mut kb_context = kb_subgraph
                 .as_ref()
                 .and_then(|sub| serde_json::to_value(sub).ok());
-            if allow_kb && crate::kb_context::query_has_recency_intent(&kb_query_text) {
+            if allow_kb && crate::kb_context::query_has_recency_intent(&raw_kb_question) {
                 let today = crate::kb_context::current_shanghai_date();
                 let has_recent = kb_subgraph.as_ref().is_some_and(|sub| {
                     sub.nodes

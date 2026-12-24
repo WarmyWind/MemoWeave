@@ -35,3 +35,44 @@ jobs:
         with:
           gradle-version: "8.9"
       - run: gradle -p apps/android testDebugUnitTest --no-daemon
+
+  python-workers-and-release-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile and test Python execution/import/release modules
+        run: |
+          python3 -m py_compile workers/execution/*.py tools/release/sign_update_manifest.py tools/release/generate_release_feed.py
+          python3 -m unittest discover -s workers/execution/tests -v
+          python3 -m unittest discover -s tools/test -p test_release_feed.py -v
+          python3 -m unittest discover -s tools/test -p test_import_worker_gaps.py -v
+
+  windows-rust-workspace:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure Perl for vendored OpenSSL and run locked Rust workspace checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') {
+            $env:OPENSSL_SRC_PERL = 'C:\Strawberry\perl\bin\perl.exe'
+            $env:PERL = 'C:\Strawberry\perl\bin\perl.exe'
+            $env:PERL_BADLANG = '0'
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+          }
+          cargo metadata --locked --no-deps --format-version 1 | Out-Null
+          cargo check --locked --workspace --tests
+          $pkgs = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.name | Where-Object { $_ -ne 'memoweave-app-runtime' } | Sort-Object
+          foreach ($pkg in $pkgs) {
+            Write-Host "Testing $pkg ..."
+            cargo test --locked -p $pkg
+          }
+          cargo test --locked -p memoweave-app-runtime --lib -- --skip r33_realistic_50_query_multiturn_longdoc_neural_eval

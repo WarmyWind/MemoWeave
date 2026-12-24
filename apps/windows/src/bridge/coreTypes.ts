@@ -42,10 +42,16 @@ export interface PhoneSyncDevice {
   confirmed_purge_batches:number;
   latest_control:{version:number;observed:string;received_at:{utc:string};matches_current:boolean;last_sequence:number|null}|null;
 }
+export interface PhonePairApproval {
+  request:string;
+  device:string;
+  public_key_sha256:string;
+  sas_code?:string|null;
+}
 export interface PhoneSyncSettings {
   listener:string|null;suggested_listener?:string|null;certificate_sha256:string|null;
   can_pair:boolean;can_grant_capture:boolean;policy_revision:number|null;
-  pending_approval:{request:string;device:string;public_key_sha256:string}|null;
+  pending_approval:PhonePairApproval|null;
   devices:PhoneSyncDevice[];
 }
 export type PhoneSyncAction =

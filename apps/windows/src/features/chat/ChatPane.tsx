@@ -220,13 +220,20 @@ export function ChatPane({
   const draft = useRef<HTMLTextAreaElement>(null);
   const attachmentRefs = useRef(attachments);
   const mounted = useRef(true);
+  const sessionEpochRef = useRef(0);
   const composing = useRef(false);
   const pickingWorkspaceRef = useRef(false);
   const lastSavedSig = useRef('');
+  const approvingIdRef = useRef(approvingId);
+  const submittingRef = useRef(submitting);
+  const onModelSettingsRef = useRef(onModelSettings);
   itemsRef.current = items;
   thinkingByTurnRef.current = thinkingByTurn;
   savedSessionsRef.current = savedSessions;
   attachmentRefs.current = attachments;
+  approvingIdRef.current = approvingId;
+  submittingRef.current = submitting;
+  onModelSettingsRef.current = onModelSettings;
 
   const llmEntries = useMemo(
     () => items.filter((i): i is Extract<ChatTimelineItem, { kind: 'llm' }> => i.kind === 'llm').map(i => i.entry),
@@ -234,6 +241,8 @@ export function ChatPane({
   );
   const activePending = llmEntries.find(e => e.pending && !e.closed);
   const hasPending = Boolean(activePending);
+  const hasPendingRef = useRef(hasPending);
+  hasPendingRef.current = hasPending;
   const lastItem = items.at(-1);
   const activeThinkingLen = activePending ? (thinkingByTurn[activePending.id]?.length ?? 0) : 0;
   const follow = useStickyAutoScroll(
@@ -518,6 +527,7 @@ export function ChatPane({
   }
 
   function startNewSession(options?: { silent?: boolean; preserveGraphContext?: boolean; preserveFolderImport?: boolean }) {
+    sessionEpochRef.current += 1;
     const hadSessionState = Boolean(
       itemsRef.current.length > 0 ||
         folderImportActive ||
@@ -558,6 +568,7 @@ export function ChatPane({
     setError('');
     setErrorCode('');
     setSubmitting(false);
+    setApprovingId(null);
     lastSavedSig.current = '';
     if (hadSessionState && !options?.silent) {
       toast.success('已开启新会话');
@@ -610,6 +621,7 @@ export function ChatPane({
   }, [graphChatContext]);
 
   function openSavedSession(session: SavedChatSession) {
+    sessionEpochRef.current += 1;
     dropOverlay.reset();
     streamedIdsRef.current.clear();
     for (const it of itemsRef.current) {
@@ -635,6 +647,8 @@ export function ChatPane({
     setAdjust(null);
     setError('');
     setErrorCode('');
+    setSubmitting(false);
+    setApprovingId(null);
     const sigTurns = serializeTimelineItems(hydrated, model || harnessName);
     lastSavedSig.current = JSON.stringify([session.id, sigTurns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.thinking_summary?.length ?? 0, t.workspace_view ?? null])]);
   }
@@ -771,12 +785,14 @@ export function ChatPane({
     }
   }
 
-  async function decideApproval(entryId: string, requestId: string, approve: boolean) {
-    if (approvingId) return;
+  const decideApproval = useCallback(async (entryId: string, requestId: string, approve: boolean) => {
+    if (approvingIdRef.current) return;
+    const originEpoch = sessionEpochRef.current;
     setApprovingId(requestId);
     setError('');
     try {
       const res = await request({ kind: 'decide_codex_approval', id: entryId, request_id: requestId, approve });
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       if (res.kind === 'chat_message') {
         setItems(old =>
           old.map(it =>
@@ -787,15 +803,16 @@ export function ChatPane({
         );
       }
     } catch (e) {
-      setError((e as Error).message);
+      if (mounted.current && sessionEpochRef.current === originEpoch) setError((e as Error).message);
     } finally {
-      setApprovingId(null);
+      if (mounted.current && sessionEpochRef.current === originEpoch) setApprovingId(null);
     }
-  }
+  }, []);
 
   async function submitPrompt(overrideText?: string, baseItems?: ChatTimelineItem[]) {
     const question = (overrideText ?? input).trim();
     if (composing.current || submitting || attachmentBusy || attachments.some(f => !f.units) || !question || hasPending) return;
+    const originEpoch = sessionEpochRef.current;
     const isFromComposer = overrideText === undefined;
     const rawComposerVal = input;
     const id = crypto.randomUUID();
@@ -812,7 +829,7 @@ export function ChatPane({
         attachmentsCount: attachments.length,
         appControlHost,
       });
-      if (!mounted.current) return;
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       if (localTurn) {
         setItems(prev => [...(baseItems ?? prev), { kind: 'local', id: localTurn.id, createdAtMs, turn: localTurn }]);
         if (isFromComposer) setInput('', rawComposerVal);
@@ -824,9 +841,9 @@ export function ChatPane({
       let canSend = ready;
       if (!canSend) {
         const deadline = Date.now() + 12000;
-        while (mounted.current) {
+        while (mounted.current && sessionEpochRef.current === originEpoch) {
           const probe = await request({ kind: 'get_agent_selection' }).catch(() => null);
-          if (!mounted.current) return;
+          if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
           if (probe?.kind === 'agent_selection') {
             if (probe.ready) {
               canSend = true;
@@ -843,8 +860,10 @@ export function ChatPane({
             break;
           }
           await new Promise(resolve => setTimeout(resolve, 250));
+          if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
         }
       }
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       if (!canSend) {
         setError(`当前 ${harnessName} 尚未就绪，可点击上方代理胶囊一键启用或检测，也可直接输入本地控制指令。`);
         return;
@@ -867,12 +886,15 @@ export function ChatPane({
             ? { kind: 'chat_send_with_inputs' as const, text: payloadText, event_refs: refs, input_ids: attachments.map(f => f.id) }
             : { kind: 'chat_send' as const, text: payloadText, event_refs: refs };
       const view = await request(action, id);
-      if (view.kind !== 'chat_accepted' || view.run_id !== id) throw Error('问题接收回执不匹配。');
-      if (shouldInjectGraphContext) setGraphContextApplied(true);
-      if (!mounted.current) {
-        void request({ kind: 'chat_close', id }).catch(() => {});
+      const accepted = view.kind === 'chat_accepted' && view.run_id === id;
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) {
+        if (accepted) {
+          void request({ kind: 'chat_close', id }).catch(() => {});
+        }
         return;
       }
+      if (!accepted) throw Error('问题接收回执不匹配。');
+      if (shouldInjectGraphContext) setGraphContextApplied(true);
       const newEntry: ChatEntry = {
         id,
         question,
@@ -906,42 +928,43 @@ export function ChatPane({
       if (isFromComposer) setInput('', rawComposerVal);
       onRemoveQuote();
     } catch (failure) {
-      if (mounted.current) {
-        const msg = (failure as Error).message || '本轮对话未能完成，请重试。';
-        const code = (failure as { code?: string }).code ?? '';
-        setError(msg);
-        setErrorCode(code);
-        const failedEntry: ChatEntry = {
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
+      const msg = (failure as Error).message || '本轮对话未能完成，请重试。';
+      const code = (failure as { code?: string }).code ?? '';
+      setError(msg);
+      setErrorCode(code);
+      const failedEntry: ChatEntry = {
+        id,
+        question,
+        pending: false,
+        closed: true,
+        createdAtMs,
+        modelLabel: model || harnessName,
+        message: {
           id,
-          question,
-          pending: false,
-          closed: true,
-          createdAtMs,
-          modelLabel: model || harnessName,
-          message: {
-            id,
-            state: 'failed',
-            detail: msg,
-            error_code: code || undefined,
-            answer: null,
-            markdown: null,
-            execution_mode: codexMode,
-            tool_steps: [],
-            pending_approval: null,
-            citations: [],
-            query_revision: 1,
-            can_adjust: false,
-            scope_label: '',
-          },
-        };
-        setItems(old => [...(baseItems ?? old), { kind: 'llm', id, createdAtMs, entry: failedEntry }]);
-        if (isFromComposer) setInput('', rawComposerVal);
-        onRemoveQuote();
-      }
+          state: 'failed',
+          detail: msg,
+          error_code: code || undefined,
+          answer: null,
+          markdown: null,
+          execution_mode: codexMode,
+          tool_steps: [],
+          pending_approval: null,
+          citations: [],
+          query_revision: 1,
+          can_adjust: false,
+          scope_label: '',
+        },
+      };
+      setItems(old => [...(baseItems ?? old), { kind: 'llm', id, createdAtMs, entry: failedEntry }]);
+      if (isFromComposer) setInput('', rawComposerVal);
+      onRemoveQuote();
     } finally {
-      if (mounted.current) setSubmitting(false);
+      if (mounted.current && sessionEpochRef.current === originEpoch) setSubmitting(false);
     }
   }
+  const submitPromptRef = useRef(submitPrompt);
+  submitPromptRef.current = submitPrompt;
 
   async function stopActiveEntry(entry: ChatEntry) {
     if (entry.stopping || entry.closed) return;
@@ -979,7 +1002,8 @@ export function ChatPane({
     void request({ kind: 'chat_close', id: entry.id }).catch(() => {});
   }
 
-  function deleteTurnById(targetId: string) {
+  const deleteTurnById = useCallback((targetId: string) => {
+    const originEpoch = sessionEpochRef.current;
     const prevSnapshot = itemsRef.current;
     const hit = prevSnapshot.find(it => it.id === targetId);
     if (!hit) return;
@@ -990,26 +1014,43 @@ export function ChatPane({
     setDrawer(d => (d?.messageId === targetId ? null : d));
     toast('已删除该轮对话', {
       duration: 5000,
-      action: { label: '撤销', onClick: () => setItems(prevSnapshot) },
+      action: {
+        label: '撤销',
+        onClick: () => {
+          if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
+          setItems(prevSnapshot);
+        },
+      },
     });
-  }
+  }, []);
 
-  function regenerateTurn(targetId: string, promptText: string) {
+  const regenerateTurn = useCallback((targetId: string, promptText: string) => {
     const idx = itemsRef.current.findIndex(it => it.id === targetId);
-    if (idx < 0 || hasPending || submitting) return;
+    if (idx < 0 || hasPendingRef.current || submittingRef.current) return;
     const prefix = itemsRef.current.slice(0, idx);
     setDrawer(null);
-    void submitPrompt(promptText, prefix);
-  }
+    void submitPromptRef.current(promptText, prefix);
+  }, []);
 
-  function toggleSources(messageId: string, citations: ChatCitation[], activeId: string | null = null) {
+  const toggleSources = useCallback((messageId: string, citations: ChatCitation[], activeId: string | null = null) => {
     setDrawer(current => {
       if (current && current.messageId === messageId && activeId === null) return null;
       return { messageId, citations, activeId };
     });
-  }
+  }, []);
 
-  const phases = phaseLabels(harnessName);
+  const handleDecideApproval = useCallback(
+    (entryId: string, requestId: string, approve: boolean) => {
+      void decideApproval(entryId, requestId, approve);
+    },
+    [decideApproval],
+  );
+
+  const handleModelSettings = useCallback(() => {
+    onModelSettingsRef.current();
+  }, []);
+
+  const phases = useMemo(() => phaseLabels(harnessName), [harnessName]);
   const codexMode: CodexExecutionMode = effectiveSettings?.execution_mode ?? 'request_approval';
   const memoryConnected = !!effectiveSettings?.background_enabled && (effectiveSettings.memory_enabled ?? true);
   useEffect(() => { if (memoryConnected) setMemoryHintDismissed(false); }, [memoryConnected]);
@@ -1284,10 +1325,10 @@ export function ChatPane({
                         drawerMessageId={drawer?.messageId ?? null}
                         onRegenerate={regenerateTurn}
                         onDelete={deleteTurnById}
-                        onDecideApproval={(eid, rid, ok) => void decideApproval(eid, rid, ok)}
+                        onDecideApproval={handleDecideApproval}
                         onToggleSources={toggleSources}
                         onAdjust={setAdjust}
-                        onModelSettings={onModelSettings}
+                        onModelSettings={handleModelSettings}
                       />
                     );
                   })}

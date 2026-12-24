@@ -142,12 +142,12 @@ export function PhonePairCodeCard({
           {formattedShort && (
             <div className="phone-short-code-box" data-testid="phone-short-code-display" aria-label={`6 位同步码 ${formattedShort}`}>
               <span className="phone-short-code-digits">{formattedShort}</span>
-              <span className="settings-pill" data-tone="positive">一步配对 · 自动持久同步</span>
+              <span className="settings-pill" data-tone="positive">需在电脑端确认安全校验码</span>
             </div>
           )}
 
           <p className="capture-status-meta phone-pair-oneshot-caption">
-            在手机版织记输入 6 位同步码或扫码，即可一步完成配对并持久同步，无需二次确认。
+            手机版织记扫码可一步自动完成配对并持久同步；输入 6 位同步码后需在电脑端确认配对请求并核对安全校验码。
           </p>
 
           <details className="settings-disclosure phone-pair-raw">
@@ -528,7 +528,7 @@ export function PhoneSyncPane({connected, onChanged}: {connected: boolean; onCha
       <div className="settings-card-head">
         <div>
           <h2 id="phone-sync-title">手机配对与同步</h2>
-          <p>在同一局域网内扫码或输入 6 位同步码，一步完成配对并自动开启持久同步。</p>
+          <p>在同一局域网内扫码可一步自动配对；输入 6 位同步码后需在电脑端确认配对请求并核对安全校验码，配对后自动开启持久同步。</p>
         </div>
         {settings && (
           <span className="settings-pill" data-tone={settings.listener ? 'positive' : undefined}>
@@ -588,7 +588,7 @@ export function PhoneSyncPane({connected, onChanged}: {connected: boolean; onCha
               <div className="setting-row-block">
                 <div>
                   <strong>{settings.devices.length > 0 ? '添加新手机设备' : '生成配对二维码与 6 位同步码'}</strong>
-                  <small>手机端扫码或输入 6 位同步码即可一步配对并开启持久同步，无需二次确认。</small>
+                  <small>扫码可一步自动配对并持久同步；输入 6 位同步码后需在电脑端确认配对请求并核对安全校验码。</small>
                 </div>
                 <button
                   type="button"
@@ -645,6 +645,11 @@ export function PhoneSyncPane({connected, onChanged}: {connected: boolean; onCha
                   </button>
                 </div>
               </div>
+              {pending.sas_code && (
+                <p className="capture-status-meta" data-testid="phone-pending-sas-code">
+                  安全校验码：<code>{pending.sas_code}</code>
+                </p>
+              )}
               <p className="capture-status-meta">
                 核对手机上显示的指纹：<code>{fingerprint(pending.public_key_sha256)}</code>
               </p>

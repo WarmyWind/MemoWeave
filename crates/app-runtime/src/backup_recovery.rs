@@ -20,7 +20,9 @@ use memoweave_storage::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
+    io::Write as _,
     path::{Component, Path, PathBuf, Prefix},
 };
 use uuid::Uuid;
@@ -32,6 +34,9 @@ const REMOTE_CFG_DOC: &str = "backup-remote.aead";
 const REMOTE_CFG_PURPOSE: &str = "OPS-backup-remote-v1";
 const MANIFEST_REL_PATH: &str = "_meta/backup-manifest.json";
 const MAX_COMPANION_BYTES: u64 = 32 << 20;
+const MAX_SUBTREE_FILE_BYTES: u64 = 128 << 20;
+const MAX_TOTAL_BUNDLE_BYTES: u64 = 448 << 20;
+const MAX_SUBTREE_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BackupMeta {
@@ -117,6 +122,179 @@ fn should_include_companion(name: &str) -> bool {
         return false;
     }
     lower.ends_with(".aead") || lower.ends_with(".json")
+}
+
+fn is_windows_reserved_segment(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn is_safe_restore_rel_path(rel: &str) -> bool {
+    if validate_bundle_rel_path(rel).is_err() || rel.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    if lower == "profile.lock" || lower == "profile-key.dpapi" {
+        return false;
+    }
+    let mut depth = 0usize;
+    for seg in rel.split('/') {
+        depth += 1;
+        if depth > MAX_SUBTREE_DEPTH + 1
+            || seg.is_empty()
+            || seg.starts_with('.')
+            || seg.ends_with(' ')
+            || seg.ends_with('.')
+            || is_windows_reserved_segment(seg)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_safe_staged_dest(staging_root: &Path, rel: &str) -> Result<PathBuf, UiError> {
+    if !is_safe_restore_rel_path(rel) {
+        return Err(error("backup_invalid", "备份包含非法路径。"));
+    }
+    let mut cur = staging_root.to_path_buf();
+    let segments: Vec<&str> = rel.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(error("backup_invalid", "恢复目录不允许包含符号链接。"));
+        }
+        if idx + 1 < segments.len() {
+            fs::create_dir_all(&cur)
+                .map_err(|_| error("restore_io_error", "无法创建恢复子目录。"))?;
+        }
+    }
+    Ok(cur)
+}
+
+fn collect_subtree_files(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    remaining_budget: &mut u64,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), UiError> {
+    if depth > MAX_SUBTREE_DEPTH {
+        return Ok(());
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let read_dir = fs::read_dir(dir)
+        .map_err(|_| error("backup_io_error", "无法读取资料附属目录。"))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|_| error("backup_io_error", "无法遍历资料附属目录。"))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with('.')
+            || lower.ends_with(".tmp")
+            || lower.ends_with(".pending")
+            || lower.ends_with("-wal")
+            || lower.ends_with("-shm")
+            || lower.ends_with("-journal")
+        {
+            continue;
+        }
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in entries {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = format!("{rel_prefix}/{name}");
+        if !is_safe_restore_rel_path(&rel) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_subtree_files(&path, &rel, depth + 1, remaining_budget, out)?;
+        } else if meta.is_file() {
+            let file_len = meta.len();
+            if file_len > MAX_SUBTREE_FILE_BYTES {
+                return Err(error(
+                    "backup_too_large",
+                    "单个附属文件超过备份体积上限，无法打包。",
+                ));
+            }
+            let cost = file_len.saturating_add(rel.len() as u64 + 64);
+            if cost > *remaining_budget {
+                return Err(error(
+                    "backup_too_large",
+                    "资料备份总体积超过安全上限，请清理冗余媒体后再导出。",
+                ));
+            }
+            let bytes = fs::read(&path)
+                .map_err(|_| error("backup_io_error", "无法读取资料附属文件。"))?;
+            *remaining_budget = remaining_budget.saturating_sub(cost);
+            out.push((rel, bytes));
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), UiError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("restore_io_error", "缺少目标父目录。"))?;
+    let tmp_path = parent.join(format!(".{}.tmp", Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error("restore_io_error", "无法写入恢复标记临时文件。"));
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error("restore_io_error", "无法原子提交恢复标记文件。"));
+    }
+    Ok(())
 }
 
 fn extract_manifest_and_db_key(
@@ -267,11 +445,18 @@ impl DesktopRoot {
                 bytes: db_bytes,
             },
         ];
-        if let Ok(entries) = fs::read_dir(self.profile().directory()) {
+        let mut remaining_budget = MAX_TOTAL_BUNDLE_BYTES.saturating_sub(
+            files
+                .iter()
+                .map(|f| f.bytes.len() as u64 + f.rel_path.len() as u64 + 64)
+                .sum::<u64>(),
+        );
+        let profile_dir = self.profile().directory();
+        if let Ok(entries) = fs::read_dir(profile_dir) {
             let mut companions = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !should_include_companion(&name) {
+                if !should_include_companion(&name) || !is_safe_restore_rel_path(&name) {
                     continue;
                 }
                 let Ok(meta) = fs::symlink_metadata(entry.path()) else {
@@ -281,6 +466,8 @@ impl DesktopRoot {
                     continue;
                 }
                 if let Ok(bytes) = fs::read(entry.path()) {
+                    let cost = bytes.len() as u64 + name.len() as u64 + 64;
+                    remaining_budget = remaining_budget.saturating_sub(cost);
                     companions.push((name, bytes));
                 }
             }
@@ -288,6 +475,24 @@ impl DesktopRoot {
             for (name, bytes) in companions {
                 files.push(BundleFile { rel_path: name, bytes });
             }
+        }
+        let mut subtree_files = Vec::new();
+        collect_subtree_files(
+            &profile_dir.join("blobs"),
+            "blobs",
+            0,
+            &mut remaining_budget,
+            &mut subtree_files,
+        )?;
+        collect_subtree_files(
+            &profile_dir.join("primary-activation"),
+            "primary-activation",
+            0,
+            &mut remaining_budget,
+            &mut subtree_files,
+        )?;
+        for (rel_path, bytes) in subtree_files {
+            files.push(BundleFile { rel_path, bytes });
         }
         let (header, archive_bytes, sha256) = write_encrypted_archive(
             &out,
@@ -371,6 +576,31 @@ impl DesktopRoot {
         };
         let staging = tempfile::tempdir()
             .map_err(|_| error("backup_io_error", "无法创建校验临时目录。"))?;
+        let mut seen_paths = BTreeSet::new();
+        for file in &files {
+            if file.rel_path == MANIFEST_REL_PATH {
+                continue;
+            }
+            if !is_safe_restore_rel_path(&file.rel_path)
+                || !seen_paths.insert(file.rel_path.to_ascii_lowercase())
+            {
+                return Ok(EncryptedBackupVerification {
+                    valid: false,
+                    backup_id: Some(header.backup_id),
+                    created_at_ms: Some(header.created_at_ms),
+                    app_version: Some(header.app_version),
+                    file_count: header.file_count,
+                    total_bytes: header.plaintext_bytes,
+                    db_integrity_ok: false,
+                    error: Some("备份包含非法或重复路径。".into()),
+                });
+            }
+            if file.rel_path.to_ascii_lowercase().ends_with(".aead") {
+                let dest = resolve_safe_staged_dest(staging.path(), &file.rel_path)?;
+                fs::write(&dest, &file.bytes)
+                    .map_err(|_| error("backup_io_error", "无法写入临时校验受保护文件。"))?;
+            }
+        }
         let db_path = staging.path().join("main.db");
         fs::write(&db_path, &db_file.bytes)
             .map_err(|_| error("backup_io_error", "无法写入临时校验数据库。"))?;
@@ -380,16 +610,26 @@ impl DesktopRoot {
             .ok()
             .and_then(|k| verify_sqlite_file(&db_path, &k, false).ok())
             .is_some_and(|(ok, _)| ok);
+        let aead_res = if db_ok {
+            scheduler::verify_aead_files_in_dir(staging.path(), &profile_key)
+        } else {
+            Ok(())
+        };
+        let valid = db_ok && aead_res.is_ok();
         let total_bytes: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
         Ok(EncryptedBackupVerification {
-            valid: db_ok,
+            valid,
             backup_id: Some(header.backup_id),
             created_at_ms: Some(header.created_at_ms),
             app_version: Some(header.app_version),
             file_count: header.file_count,
             total_bytes,
             db_integrity_ok: db_ok,
-            error: (!db_ok).then(|| "数据库完整性校验未通过。".into()),
+            error: if !db_ok {
+                Some("数据库完整性校验未通过。".into())
+            } else {
+                aead_res.err()
+            },
         })
     }
 }
@@ -408,17 +648,15 @@ impl DesktopRoot {
         let staging = tempfile::tempdir()
             .map_err(|_| error("restore_io_error", "无法创建恢复临时目录。"))?;
         let mut restored_files = 0u32;
+        let mut seen_paths = BTreeSet::new();
         for file in &files {
             if file.rel_path == MANIFEST_REL_PATH {
                 continue;
             }
-            validate_bundle_rel_path(&file.rel_path)
-                .map_err(|_| error("backup_invalid", "备份包含非法路径。"))?;
-            let dest = staging.path().join(&file.rel_path);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|_| error("restore_io_error", "无法创建恢复子目录。"))?;
+            if !seen_paths.insert(file.rel_path.to_ascii_lowercase()) {
+                return Err(error("backup_invalid", "备份包含重复路径。"));
             }
+            let dest = resolve_safe_staged_dest(staging.path(), &file.rel_path)?;
             fs::write(&dest, &file.bytes)
                 .map_err(|_| error("restore_io_error", "无法解压恢复文件。"))?;
             restored_files += 1;
@@ -436,6 +674,8 @@ impl DesktopRoot {
         if !integrity_ok {
             return Err(error("backup_corrupted", "数据库完整性校验失败，已拒绝恢复。"));
         }
+        scheduler::verify_aead_files_in_dir(staging.path(), &profile_key)
+            .map_err(|msg| error("backup_corrupted", &msg))?;
         ProfileKey::write_dpapi_key(staging.path(), manifest.profile_id, &master)
             .map_err(|_| error("restore_key_error", "无法为本机重新封装资料库密钥。"))?;
 
@@ -478,28 +718,59 @@ impl DesktopRoot {
             .storage()
             .vacuum_into(&rollback_dir.join("main.db"))
             .map_err(|_| error("restore_io_error", "无法创建当前数据库回滚副本。"))?;
-        if let Ok(entries) = fs::read_dir(profile_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == "profile-key.dpapi" || should_include_companion(&name) {
-                    let _ = fs::copy(entry.path(), rollback_dir.join(&name));
-                }
+        for entry in fs::read_dir(profile_dir)
+            .map_err(|_| error("restore_io_error", "无法读取原资料目录以创建回滚副本。"))?
+        {
+            let entry =
+                entry.map_err(|_| error("restore_io_error", "无法遍历原资料目录条目。"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "profile-key.dpapi" && !should_include_companion(&name) {
+                continue;
+            }
+            let src_path = entry.path();
+            let meta = fs::symlink_metadata(&src_path)
+                .map_err(|_| error("restore_io_error", "无法读取原资料文件属性。"))?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            fs::copy(&src_path, rollback_dir.join(&name))
+                .map_err(|_| error("restore_io_error", "无法复制原资料伴随文件至回滚目录。"))?;
+        }
+        for subdir in ["primary-activation", "blobs"] {
+            let src_dir = profile_dir.join(subdir);
+            if let Ok(meta) = fs::symlink_metadata(&src_dir)
+                && meta.is_dir()
+                && !meta.file_type().is_symlink()
+            {
+                let dst = rollback_dir.join(subdir);
+                scheduler::copy_dir_recursive_safe(&src_dir, &dst)
+                    .map_err(|msg| error("restore_io_error", &msg))?;
             }
         }
         let pending_dir = profile_dir.join(format!(".pending-restore-{}", header.backup_id));
+        if pending_dir.exists() {
+            let _ = fs::remove_dir_all(&pending_dir);
+        }
         fs::create_dir_all(&pending_dir)
             .map_err(|_| error("restore_io_error", "无法暂存已校验恢复文件。"))?;
-        copy_dir_files(staging.path(), &pending_dir)?;
+        if let Err(err) = copy_dir_files(staging.path(), &pending_dir) {
+            let _ = fs::remove_dir_all(&pending_dir);
+            return Err(err);
+        }
         let marker = serde_json::json!({
             "backup_id": header.backup_id,
             "staged_dir": pending_dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
             "rollback_dir": rollback_dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
             "staged_at_ms": ts,
         });
-        let _ = fs::write(
-            profile_dir.join(".pending-restore.json"),
-            serde_json::to_vec_pretty(&marker).unwrap_or_default(),
-        );
+        let marker_bytes = serde_json::to_vec_pretty(&marker)
+            .map_err(|_| error("restore_io_error", "无法序列化待恢复标记。"))?;
+        if let Err(err) =
+            atomic_write_file(&profile_dir.join(scheduler::PENDING_RESTORE_MARKER), &marker_bytes)
+        {
+            let _ = fs::remove_dir_all(&pending_dir);
+            return Err(err);
+        }
         Ok(EncryptedBackupRestoreResult {
             restored_dir: clean_display_path(profile_dir),
             backup_id: header.backup_id,
@@ -514,12 +785,17 @@ fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), UiError> {
     for entry in fs::read_dir(src).map_err(|_| error("restore_io_error", "无法读取暂存目录。"))? {
         let entry = entry.map_err(|_| error("restore_io_error", "无法遍历暂存目录。"))?;
         let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| error("restore_io_error", "无法读取暂存文件属性。"))?;
+        if meta.file_type().is_symlink() {
+            return Err(error("backup_invalid", "恢复目录不允许包含符号链接。"));
+        }
         let target = dst.join(entry.file_name());
-        if path.is_dir() {
+        if meta.is_dir() {
             fs::create_dir_all(&target)
                 .map_err(|_| error("restore_io_error", "无法创建恢复目录。"))?;
             copy_dir_files(&path, &target)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
             fs::copy(&path, &target)
                 .map_err(|_| error("restore_io_error", "无法写入恢复文件。"))?;
         }

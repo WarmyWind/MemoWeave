@@ -242,15 +242,40 @@ export function ExternalAgentsPane({
     alive.current = connected;
     if (!connected) return;
     let live = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let rerunPending = false;
+    let fetchSeq = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      if (!live || inFlight) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!live) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        void read();
+      }, 1500);
+    };
     async function read() {
+      if (!live) return;
+      if (inFlight) {
+        rerunPending = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = undefined;
+      inFlight = true;
+      const seq = ++fetchSeq;
       try {
         const [next, probe, agSet] = await Promise.all([
           request({ kind: 'get_agent_selection' }),
           request({ kind: 'get_llm_probe_status' }).catch(() => null),
           request({ kind: 'get_agent_settings' }).catch(() => null),
         ]);
-        if (!live) return;
+        if (!live || seq !== fetchSeq) return;
         if (next.kind !== 'agent_selection') throw Error('代理选择回执无法核对。');
         accept(next);
         if (agSet?.kind === 'agent_settings' && next.selection.choice.backend !== 'builtin_pi') {
@@ -264,14 +289,38 @@ export function ExternalAgentsPane({
         setBuiltinProbeFailed(probe?.kind === 'llm_probe_status' && probe.result?.state === 'failed');
         setReadError('');
       } catch (failure) {
-        if (live) setReadError((failure as Error).message);
+        if (live && seq === fetchSeq) setReadError((failure as Error).message);
       } finally {
-        if (live) timer = setTimeout(() => void read(), 1500);
+        inFlight = false;
+        if (live) {
+          if (rerunPending) {
+            rerunPending = false;
+            void read();
+          } else {
+            scheduleNext();
+          }
+        }
       }
     }
-    const unsub = subscribeStateChange(['agent'], () => { clearTimeout(timer); void read(); });
+    const triggerRefresh = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      void read();
+    };
+    const onVisibility = () => {
+      if (!document.hidden) triggerRefresh();
+    };
+    const unsub = subscribeStateChange(['agent'], triggerRefresh);
+    document.addEventListener('visibilitychange', onVisibility);
     void read();
-    return () => { live = false; alive.current = false; clearTimeout(timer); unsub(); };
+    return () => {
+      live = false;
+      alive.current = false;
+      clearTimeout(timer);
+      timer = undefined;
+      unsub();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [connected, revision]);
 
   useEffect(() => {

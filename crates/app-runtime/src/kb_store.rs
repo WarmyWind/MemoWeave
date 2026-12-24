@@ -492,6 +492,14 @@ impl KbStore {
             }
             let mut seen_pairs: BTreeSet<(String, String, String)> = BTreeSet::new();
             for e in &edges {
+                if !merged_set.contains(e.from_id.as_str())
+                    && !merged_set.contains(e.to_id.as_str())
+                    && e.from_id != e.to_id
+                {
+                    seen_pairs.insert((e.from_id.clone(), e.to_id.clone(), e.relation.clone()));
+                }
+            }
+            for e in &edges {
                 let nf = if merged_set.contains(e.from_id.as_str()) {
                     keep_id.to_owned()
                 } else {
@@ -521,8 +529,6 @@ impl KbStore {
                         )?;
                     }
                     rewired += 1;
-                } else {
-                    seen_pairs.insert((nf, nt, e.relation.clone()));
                 }
             }
             Ok(serde_json::json!({"keep_id": keep_id, "rewired": rewired}))
@@ -690,14 +696,20 @@ impl KbStore {
             if has_edge {
                 let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
                 for e in &edges {
+                    if !targets.contains(e.from_id.as_str())
+                        && !targets.contains(e.to_id.as_str())
+                        && e.from_id != e.to_id
+                    {
+                        seen.insert((e.from_id.clone(), e.to_id.clone(), e.relation.clone()));
+                    }
+                }
+                for e in &edges {
                     let nf = if targets.contains(e.from_id.as_str()) { new_id } else { &e.from_id };
                     let nt = if targets.contains(e.to_id.as_str()) { new_id } else { &e.to_id };
                     if nf == nt || ((nf != e.from_id || nt != e.to_id) && !seen.insert((nf.into(), nt.into(), e.relation.clone()))) {
                         tx.execute("UPDATE kbg_edges SET deleted=1, updated_ms=?2 WHERE id=?1", rusqlite::params![e.id, ts])?;
                     } else if nf != e.from_id || nt != e.to_id {
                         tx.execute("UPDATE kbg_edges SET from_id=?2, to_id=?3, updated_ms=?4 WHERE id=?1", rusqlite::params![e.id, nf, nt, ts])?;
-                    } else {
-                        seen.insert((nf.into(), nt.into(), e.relation.clone()));
                     }
                 }
             }
@@ -741,6 +753,80 @@ impl KbStore {
             let _ = self.upsert_timeline_entry(&entry);
         }
         Ok(())
+    }
+
+    pub fn rewrite_merged_project_ids(
+        &self,
+        merged_ids: &[String],
+        keep_id: &str,
+    ) -> Result<(), UiError> {
+        if merged_ids.is_empty() {
+            return Ok(());
+        }
+        self.commit("rewrite_project_ids", &(keep_id, merged_ids), |tx| {
+            for mid in merged_ids {
+                if mid == keep_id {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE kbg_nodes SET project_id=?1 WHERE project_id=?2",
+                    rusqlite::params![keep_id, mid],
+                )?;
+                tx.execute(
+                    "UPDATE kbg_node_overrides SET project_id=?1 WHERE project_id=?2",
+                    rusqlite::params![keep_id, mid],
+                )?;
+                tx.execute(
+                    "UPDATE kbg_timeline_entries SET project_id=?1 WHERE project_id=?2",
+                    rusqlite::params![keep_id, mid],
+                )?;
+            }
+            Ok(serde_json::json!({"keep_id": keep_id, "count": merged_ids.len()}))
+        })?;
+        Ok(())
+    }
+
+    /// Best-effort read-only lookup of a non-redirected `mem_entities` row for an `entity:<uuid>`
+    /// node ID so KBG FTS5 indexing and `kb_context` can serve confirmed system entities with
+    /// user overrides seamlessly.
+    pub fn get_memory_entity_base(&self, node_id: &str) -> Option<(String, String, Vec<String>)> {
+        let eid = node_id.strip_prefix("entity:")?;
+        let raw = self
+            .reader
+            .query(|db| {
+                db.query_map(
+                    "SELECT current_json FROM mem_entities WHERE entity_id=?1",
+                    [eid],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .ok()?
+            .into_iter()
+            .next()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let ent = val.get("entity")?;
+        if !ent.get("redirected_to").is_none_or(serde_json::Value::is_null) {
+            return None;
+        }
+        let name = ent.get("name")?.as_str()?.trim().to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        let kind = ent
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "topic".into());
+        let aliases = ent
+            .get("aliases")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((kind, name, aliases))
     }
 
     pub fn resolve_merge_target(merges: &BTreeMap<String, String>, id: &str) -> String {

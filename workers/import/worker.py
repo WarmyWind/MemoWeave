@@ -25,12 +25,43 @@ def gap(reason='unsupported',unit=None,code=None,detail=None):
  if detail:out['detail']=detail
  return out
 def text_units(data):
- try:
-  text=data.decode('utf-8-sig',errors='strict')
- except UnicodeDecodeError:
-  text=data.decode('gb18030',errors='strict')
+ text=None
+ if data.startswith((b'\xff\xfe',b'\xfe\xff')):
+  try:
+   text=data.decode('utf-16',errors='strict')
+  except UnicodeDecodeError:
+   text=None
+ if text is None:
+  try:
+   text=data.decode('utf-8-sig',errors='strict')
+  except UnicodeDecodeError:
+   text=data.decode('gb18030',errors='strict')
  if '\x00' in text:raise ValueError('binary_not_text')
  return [unit('text',text)],[]
+def _is_forbidden_zip_member(name):
+ low=name.lower();parts=PurePosixPath(low).parts
+ if 'vbaproject' in low or 'activex' in parts or 'embeddings' in parts:return True
+ if low.endswith(('.vba','.exe','.dll','.js')):return True
+ if low.endswith('.bin'):return not (len(parts)>=3 and parts[-2]=='printersettings')
+ return False
+def _read_zip_member_bounded(archive,info_or_name,remaining_budget,ratio):
+ import copy
+ info=info_or_name if isinstance(info_or_name,zipfile.ZipInfo) else archive.getinfo(info_or_name)
+ if remaining_budget<0:raise ValueError('docx_expansion_limit')
+ if info.compress_type not in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):raise ValueError('docx_unsafe_member')
+ limit=min(remaining_budget,max(1,info.compress_size)*ratio)
+ if info.compress_type==zipfile.ZIP_STORED and info.compress_size>limit:raise ValueError('docx_expansion_limit')
+ probe=copy.copy(info)
+ probe.file_size=limit+2
+ chunks=[];actual=0
+ with archive.open(probe,'r') as fp:
+  while True:
+   chunk=fp.read(min(65536,limit-actual+1))
+   if not chunk:break
+   actual+=len(chunk)
+   if actual>limit:raise ValueError('docx_expansion_limit')
+   chunks.append(chunk)
+ return b''.join(chunks),remaining_budget-actual
 def _safe_zip_xml(archive,limits,required_parts,active_code):
  infos=archive.infolist();names=set();expanded=0
  if len(infos)>limits['docx_entries']:raise ValueError('docx_entry_limit')
@@ -40,7 +71,7 @@ def _safe_zip_xml(archive,limits,required_parts,active_code):
   names.add(name)
   if item.file_size>limits['expanded_docx_bytes'] or expanded>limits['expanded_docx_bytes'] or item.file_size>max(1,item.compress_size)*limits['docx_expansion_ratio']:raise ValueError('docx_expansion_limit')
  if not required_parts.issubset(names) or '[Content_Types].xml' not in names:raise ValueError(active_code[0])
- if any('vbaproject' in n.lower() or n.lower().endswith(('.bin','.exe','.dll','.js')) for n in names):raise ValueError(active_code[1])
+ if any(_is_forbidden_zip_member(n) for n in names):raise ValueError(active_code[1])
  return infos,names
 def _parse_xml_bytes(xml_bytes,parser):
  if b'<!DOCTYPE' in xml_bytes or b'<!ENTITY' in xml_bytes:raise ValueError('xml_dtd_forbidden')
@@ -54,14 +85,17 @@ def xlsx_units(data,limits):
  with zipfile.ZipFile(io.BytesIO(data)) as archive:
   infos,names=_safe_zip_xml(archive,limits,{'xl/workbook.xml'},('xlsx_required_parts','docx_active_content'))
   parser=E.XMLParser(resolve_entities=False,no_network=True,load_dtd=False,huge_tree=False)
+  budget=limits['expanded_docx_bytes'];ratio=limits['docx_expansion_ratio']
   shared=[]
   if 'xl/sharedStrings.xml' in names:
-   root=_parse_xml_bytes(archive.read('xl/sharedStrings.xml'),parser)
+   raw_xml,budget=_read_zip_member_bounded(archive,'xl/sharedStrings.xml',budget,ratio)
+   root=_parse_xml_bytes(raw_xml,parser)
    for si in root:
     if si.tag.endswith('}si') or si.tag=='si':
      shared.append(''.join(t.text or '' for t in si.iter() if t.tag.endswith('}t') or t.tag=='t'))
   sheet_names=[]
-  wb=_parse_xml_bytes(archive.read('xl/workbook.xml'),parser)
+  raw_wb,budget=_read_zip_member_bounded(archive,'xl/workbook.xml',budget,ratio)
+  wb=_parse_xml_bytes(raw_wb,parser)
   for el in wb.iter():
    if el.tag.endswith('}sheet') or el.tag=='sheet':
     if el.get('name'):sheet_names.append(el.get('name'))
@@ -70,7 +104,8 @@ def xlsx_units(data,limits):
   max_bytes=limits['text_utf8_bytes']-4096
   parts=[];used=0;gaps=[]
   for idx,sheet_path in enumerate(sheets):
-   root=_parse_xml_bytes(archive.read(sheet_path),parser)
+   raw_sheet,budget=_read_zip_member_bounded(archive,sheet_path,budget,ratio)
+   root=_parse_xml_bytes(raw_sheet,parser)
    title=sheet_names[idx] if idx<len(sheet_names) else Path(sheet_path).stem
    lines=[f'## 工作表: {title}']
    for row in root.iter():
@@ -106,12 +141,16 @@ def pptx_units(data,limits):
  with zipfile.ZipFile(io.BytesIO(data)) as archive:
   infos,names=_safe_zip_xml(archive,limits,{'ppt/presentation.xml'},('pptx_required_parts','docx_active_content'))
   parser=E.XMLParser(resolve_entities=False,no_network=True,load_dtd=False,huge_tree=False)
+  budget=limits['expanded_docx_bytes'];ratio=limits['docx_expansion_ratio']
+  raw_pres,budget=_read_zip_member_bounded(archive,'ppt/presentation.xml',budget,ratio)
+  _parse_xml_bytes(raw_pres,parser)
   slides=sorted([n for n in names if n.startswith('ppt/slides/slide') and n.endswith('.xml')],key=_natural_sort_key)
   if not slides:raise ValueError('pptx_required_parts')
   max_bytes=limits['text_utf8_bytes']-4096
   parts=[];used=0;gaps=[]
   for idx,slide_path in enumerate(slides,1):
-   root=_parse_xml_bytes(archive.read(slide_path),parser)
+   raw_slide,budget=_read_zip_member_bounded(archive,slide_path,budget,ratio)
+   root=_parse_xml_bytes(raw_slide,parser)
    texts=[t.text.strip() for t in root.iter() if (t.tag.endswith('}t') or t.tag=='t') and t.text and t.text.strip()]
    if not texts:continue
    section=f'## 幻灯片 {idx}\n'+'\n'.join(texts)
@@ -128,43 +167,49 @@ def pptx_units(data,limits):
 def docx_units(data,limits):
  from lxml import etree as E
  with zipfile.ZipFile(io.BytesIO(data)) as archive:
-  infos=archive.infolist();names=set();expanded=0
-  if len(infos)>limits['docx_entries']:raise ValueError('docx_entry_limit')
-  for item in infos:
-   name=item.filename;parts=PurePosixPath(name).parts;expanded+=item.file_size
-   if name in names or '\\' in name or name.startswith('/') or ':' in name or '..' in parts or item.flag_bits&1 or (item.external_attr>>16)&0o170000==0o120000:raise ValueError('docx_unsafe_member')
-   names.add(name)
-   if item.file_size>limits['expanded_docx_bytes'] or expanded>limits['expanded_docx_bytes'] or item.file_size>max(1,item.compress_size)*limits['docx_expansion_ratio']:raise ValueError('docx_expansion_limit')
-  if 'word/document.xml' not in names or '[Content_Types].xml' not in names:raise ValueError('docx_required_parts')
-  if any('vbaproject' in n.lower() or n.lower().endswith(('.bin','.exe','.dll','.js')) for n in names):raise ValueError('docx_active_content')
+  infos,names=_safe_zip_xml(archive,limits,{'word/document.xml'},('docx_required_parts','docx_active_content'))
   parser=E.XMLParser(resolve_entities=False,no_network=True,load_dtd=False,huge_tree=False)
-  gaps=[]
+  budget=limits['expanded_docx_bytes'];ratio=limits['docx_expansion_ratio']
+  gaps=[];doc_root=None
   for info in infos:
    if not info.filename.endswith(('.xml','.rels')):continue
-   xml=archive.read(info)
-   if b'<!DOCTYPE' in xml or b'<!ENTITY' in xml:raise ValueError('xml_dtd_forbidden')
-   root=E.fromstring(xml,parser)
-   if info.filename.endswith('.rels'):
-    ext_count=sum(1 for e in root if e.get('TargetMode','').lower()=='external')
+   xml,budget=_read_zip_member_bounded(archive,info,budget,ratio)
+   parsed=_parse_xml_bytes(xml,parser)
+   if info.filename=='word/document.xml':
+    doc_root=parsed
+   elif info.filename.endswith('.rels'):
+    ext_count=sum(1 for e in parsed if e.get('TargetMode','').lower()=='external')
     if ext_count:gaps.append(gap('unsupported',code='docx_external_link',detail=f'含 {ext_count} 处外部超链接'))
    elif info.filename.startswith(('word/header','word/footer','word/footnote','word/endnote')):
     part_label='页眉' if info.filename.startswith('word/header') else '页脚' if info.filename.startswith('word/footer') else '脚注' if info.filename.startswith('word/footnote') else '尾注'
     gaps.append(gap('unsupported',code='docx_header_footer',detail=part_label))
-  root=E.fromstring(archive.read('word/document.xml'),parser)
-  ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'};body=root.find('w:body',ns)
+  if doc_root is None:raise ValueError('docx_required_parts')
+  ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'};body=doc_root.find('w:body',ns)
   if body is None:raise ValueError('docx_body_missing')
-  def text(node):return ''.join(e.text or '' for e in node.iter('{'+ns['w']+'}t'))
+  w_ns='{'+ns['w']+'}'
+  def text(node):return ''.join(e.text or '' for e in node.iter(w_ns+'t'))
+  def iter_blocks(node,depth=0):
+   if depth>64:return
+   for ch in node:
+    if ch.tag==w_ns+'sdt':
+     content=ch.find(w_ns+'sdtContent')
+     if content is not None:
+      yield from iter_blocks(content,depth+1)
+    else:
+     yield ch
   units=[];paragraph=0;table=0
-  for child in body:
-   if child.tag=='{'+ns['w']+'}p':units.append(unit('docx_paragraph',text(child),paragraph_zero_based=paragraph));paragraph+=1
-   elif child.tag=='{'+ns['w']+'}tbl':
-    for r,row in enumerate(child.findall('w:tr',ns)):
-     for c,cell in enumerate(row.findall('w:tc',ns)):
+  for child in iter_blocks(body):
+   if child.tag==w_ns+'p':units.append(unit('docx_paragraph',text(child),paragraph_zero_based=paragraph));paragraph+=1
+   elif child.tag==w_ns+'tbl':
+    complex_table=False
+    for r,row in enumerate(el for el in iter_blocks(child) if el.tag==w_ns+'tr'):
+     for c,cell in enumerate(el for el in iter_blocks(row) if el.tag==w_ns+'tc'):
       units.append(unit('docx_cell',text(cell),table_zero_based=table,row_zero_based=r,column_zero_based=c))
-      if cell.find('.//w:tbl',ns) is not None or cell.find('.//w:vMerge',ns) is not None or cell.find('.//w:gridSpan',ns) is not None:gaps.append(gap('unsupported',code='docx_complex_table',detail=f'第 {table+1} 个表格'))
+      if not complex_table and (cell.find('.//w:tbl',ns) is not None or cell.find('.//w:vMerge',ns) is not None or cell.find('.//w:gridSpan',ns) is not None):complex_table=True
+    if complex_table:gaps.append(gap('unsupported',code='docx_complex_table',detail=f'第 {table+1} 个表格'))
     table+=1
-  has_vanish=root.find('.//w:vanish',ns) is not None
-  has_del=root.find('.//w:del',ns) is not None
+  has_vanish=doc_root.find('.//w:vanish',ns) is not None
+  has_del=doc_root.find('.//w:del',ns) is not None
   if has_vanish or has_del:
    desc='、'.join(p for p,flag in (('修订删除',has_del),('隐藏文本',has_vanish)) if flag)
    gaps.append(gap('unsupported',code='docx_hidden_or_deleted',detail=desc))

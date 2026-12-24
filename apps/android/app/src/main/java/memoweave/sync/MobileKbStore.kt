@@ -6,6 +6,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileKbSnapshotData
 import memoweave.syncwire.MobileTimelineItem
@@ -16,11 +20,167 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
+internal fun isRetryableKbMutationError(errorSummary: String?): Boolean {
+    val raw = errorSummary?.trim().orEmpty()
+    if (raw.isEmpty()) return true
+    val lower = raw.lowercase()
+    val nonRetryableTokens = listOf(
+        "invalid_request",
+        "invalid_input",
+        "invalid_argument",
+        "invalid_param",
+        "validation_error",
+        "entry_not_found",
+        "node_not_found",
+        "not_found",
+        "permission_denied",
+        "unauthorized",
+        "forbidden",
+        "unsupported_op",
+        "unknown_op",
+        "参数无效",
+        "缺少记录标识",
+        "记录标识无效",
+        "缺少待办标识",
+        "待办标识无效",
+        "缺少节点标识",
+        "不支持的同步操作",
+        "标题不能为空",
+        "节点名称不能为空",
+        "不存在",
+        "未找到",
+        "无权限",
+    )
+    if (nonRetryableTokens.any { lower.contains(it) }) return false
+    val retryableTokens = listOf(
+        "memory_disabled",
+        "kb_storage_error",
+        "busy",
+        "locked",
+        "timeout",
+        "timed_out",
+        "temporary",
+        "temporarily",
+        "unavailable",
+        "storage_error",
+        "database is locked",
+        "sqlite",
+        "io_error",
+        "network",
+        "retry",
+        "rate_limit",
+        "overloaded",
+        "已关闭",
+        "繁忙",
+        "超时",
+        "暂时",
+        "存储失败",
+        "数据库",
+        "稍后重试",
+    )
+    if (retryableTokens.any { lower.contains(it) }) return true
+    // Unknown server/network error -> treat as retryable up to bounded retry cap so offline edits are never silently dropped.
+    return true
+}
+
+internal fun resolveClientMutationRequestId(mutationId: String?): String {
+    val candidate = mutationId?.trim().orEmpty()
+    if (candidate.isEmpty()) return UUID.randomUUID().toString()
+    val isCanonicalNonNilUuid = runCatching {
+        val parsed = UUID.fromString(candidate)
+        parsed.toString().equals(candidate, ignoreCase = true) &&
+            candidate != "00000000-0000-0000-0000-000000000000"
+    }.getOrDefault(false)
+    return if (isCanonicalNonNilUuid) {
+        candidate.lowercase()
+    } else {
+        UUID.nameUUIDFromBytes(candidate.toByteArray(Charsets.UTF_8)).toString()
+    }
+}
+
+private val REMAP_SCALAR_ID_KEYS = setOf(
+    "entry_id",
+    "node_id",
+    "source_id",
+    "target_id",
+    "project_id",
+    "item_id",
+    "id",
+)
+
+private val REMAP_ARRAY_ID_KEYS = setOf(
+    "item_ids",
+    "ids",
+    "entry_ids",
+    "node_ids",
+    "person_ids",
+)
+
+internal fun rewriteTempIdInPayloadJson(payloadJson: String, tempId: String, realId: String): String {
+    if (tempId.isBlank() || realId.isBlank() || tempId == realId || !payloadJson.contains(tempId)) {
+        return payloadJson
+    }
+    val root = runCatching { Json.parseToJsonElement(payloadJson) }.getOrNull() ?: return payloadJson
+    var changed = false
+
+    fun transform(elem: JsonElement): JsonElement = when (elem) {
+        is JsonObject -> {
+            val mapped = LinkedHashMap<String, JsonElement>(elem.size)
+            for ((key, value) in elem) {
+                val nextVal = when {
+                    key in REMAP_SCALAR_ID_KEYS && value is JsonPrimitive && value.isString && value.content == tempId -> {
+                        changed = true
+                        JsonPrimitive(realId)
+                    }
+                    key in REMAP_ARRAY_ID_KEYS && value is JsonArray -> {
+                        JsonArray(
+                            value.map { item ->
+                                if (item is JsonPrimitive && item.isString && item.content == tempId) {
+                                    changed = true
+                                    JsonPrimitive(realId)
+                                } else {
+                                    transform(item)
+                                }
+                            },
+                        )
+                    }
+                    else -> transform(value)
+                }
+                mapped[key] = nextVal
+            }
+            JsonObject(mapped)
+        }
+        is JsonArray -> JsonArray(elem.map { transform(it) })
+        else -> elem
+    }
+
+    val updated = transform(root)
+    return if (changed) Json.encodeToString(JsonElement.serializer(), updated) else payloadJson
+}
+
 class FileMobileKbStore(private val stateFile: File) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val retryFile = File(stateFile.parentFile, "${stateFile.name}.retries.json")
     private val lock = Any()
+    private val retryCounts: MutableMap<String, Int> = loadRetryCounts()
     private val mutableState = MutableStateFlow(loadOrInit())
     val state = mutableState.asStateFlow()
+    private val mutableLastMutationError = MutableStateFlow<String?>(null)
+    val lastMutationError = mutableLastMutationError.asStateFlow()
+
+    fun hasPendingMutation(mutationId: String): Boolean =
+        mutableState.value.pendingMutations.any { it.id == mutationId }
+
+    fun pendingMutationById(mutationId: String): QueuedKbMutation? =
+        mutableState.value.pendingMutations.firstOrNull { it.id == mutationId }
+
+    fun mutationRetryCount(mutationId: String): Int = synchronized(lock) {
+        retryCounts[mutationId] ?: 0
+    }
+
+    fun clearLastMutationError() {
+        mutableLastMutationError.value = null
+    }
 
     fun createTimelineEntry(
         title: String,
@@ -379,13 +539,19 @@ class FileMobileKbStore(private val stateFile: File) {
     }
 
     fun removeMutation(mutationId: String) = updateState { cur ->
+        if (retryCounts.remove(mutationId) != null) persistRetryCountsLocked()
         cur.copy(pendingMutations = cur.pendingMutations.filterNot { it.id == mutationId })
     }
 
     /**
-     * Atomically reconciles a completed `MobileKbMutateAck`: removes the completed queued mutation
-     * and its optimistic temp item (`local-node:...` or optimistic timeline entry) BEFORE merging
-     * `snapshot`, guaranteeing zero duplicate cards immediately after creation (`GTFUNC-R17-05`).
+     * Atomically reconciles a completed `MobileKbMutateAck`:
+     * - When `ackOk == false`: retains retryable/transient errors in `pendingMutations` up to
+     *   [maxRetries] attempts instead of dropping offline edits; drops non-retryable validation
+     *   errors (or exhausted retries) and records a user-facing error notice.
+     * - When `ackOk == true`: removes the completed queued mutation, rewrites any `tempId -> createdItemId`
+     *   references in remaining `pendingMutations` (both `localItemId` and ID fields in `payloadJson`)
+     *   so offline Create -> Edit/Toggle/Archive/Delete chains succeed cleanly, and reconciles
+     *   optimistic temp items before merging `snapshot` with zero duplicates (`GTFUNC-R17-05`).
      */
     fun reconcileMutationAck(
         mutationId: String?,
@@ -393,17 +559,64 @@ class FileMobileKbStore(private val stateFile: File) {
         createdItemId: String? = null,
         snapshot: MobileKbSnapshotData? = null,
         asOfIso: String? = Instant.now().toString(),
+        errorSummary: String? = null,
+        maxRetries: Int = DEFAULT_MAX_MUTATION_RETRIES,
         onProfileChanged: (String?, String) -> Unit = { _, _ -> },
     ) {
         var profileSwitch: Pair<String?, String>? = null
         updateState { cur ->
             val completed = mutationId?.let { id -> cur.pendingMutations.firstOrNull { it.id == id } }
-            val remainingPending = if (mutationId != null) {
+            if (!ackOk && completed != null) {
+                val retryable = isRetryableKbMutationError(errorSummary)
+                val boundedMax = maxRetries.coerceAtLeast(1)
+                if (retryable) {
+                    val attempts = (retryCounts[completed.id] ?: 0) + 1
+                    if (attempts < boundedMax) {
+                        retryCounts[completed.id] = attempts
+                        persistRetryCountsLocked()
+                        return@updateState if (snapshot != null) {
+                            val (merged, switchPair) = mergeServerSnapshot(cur, snapshot, asOfIso)
+                            profileSwitch = switchPair
+                            merged
+                        } else {
+                            cur
+                        }
+                    }
+                    retryCounts.remove(completed.id)
+                    persistRetryCountsLocked()
+                    mutableLastMutationError.value = errorSummary?.takeIf { it.isNotBlank() }
+                        ?: "离线修改多次同步未成功，请检查电脑端状态后重试"
+                } else {
+                    if (retryCounts.remove(completed.id) != null) persistRetryCountsLocked()
+                    mutableLastMutationError.value = errorSummary?.takeIf { it.isNotBlank() }
+                        ?: "部分离线修改校验未通过，未应用到电脑"
+                }
+            } else if (ackOk) {
+                if (mutationId != null && retryCounts.remove(mutationId) != null) {
+                    persistRetryCountsLocked()
+                }
+                mutableLastMutationError.value = null
+            }
+
+            val remainingPendingBase = if (mutationId != null) {
                 cur.pendingMutations.filterNot { it.id == mutationId }
             } else {
                 cur.pendingMutations
             }
             val tempId = completed?.localItemId
+            val remainingPending = if (ackOk && tempId != null && !createdItemId.isNullOrBlank() && tempId != createdItemId) {
+                remainingPendingBase.map { pending ->
+                    val nextLocalId = if (pending.localItemId == tempId) createdItemId else pending.localItemId
+                    val nextPayload = rewriteTempIdInPayloadJson(pending.payloadJson, tempId, createdItemId)
+                    if (nextLocalId != pending.localItemId || nextPayload != pending.payloadJson) {
+                        pending.copy(localItemId = nextLocalId, payloadJson = nextPayload)
+                    } else {
+                        pending
+                    }
+                }
+            } else {
+                remainingPendingBase
+            }
             val cleanedCur = if (completed != null && tempId != null) {
                 when (completed.op) {
                     "create_node" -> {
@@ -592,7 +805,58 @@ class FileMobileKbStore(private val stateFile: File) {
         return changed
     }
 
-    fun clearAll() = updateState { MobileKbState() }
+    /**
+     * Clears cached remote Desktop snapshots (`nodes`, `edges`, remote timeline entries, `asOfIso`)
+     * when pairing, re-pairing, or switching Desktop profiles, while strictly preserving all
+     * unsynced `pendingMutations` and their optimistic local items (`local-node:*`, pending
+     * timeline notes/todos, pending voice bookmarks) so offline user work is never lost.
+     */
+    fun resetForDesktopProfile(profileId: String?) = updateState { cur ->
+        if (profileId != null && cur.profileId == profileId) {
+            return@updateState cur
+        }
+        val pendingCreateTimelineIds = cur.pendingMutations
+            .filter { it.op == "create_timeline_entry" }
+            .mapNotNull { it.localItemId }
+            .toSet()
+        val pendingCreateNodeIds = cur.pendingMutations
+            .filter { it.op == "create_node" }
+            .mapNotNull { it.localItemId }
+            .toSet()
+        val preservedNodes = cur.nodes.filter {
+            it.id.startsWith("local-node:") || it.id in pendingCreateNodeIds
+        }
+        val preservedTimeline = cur.timelineEntries.filter {
+            it.id in pendingCreateTimelineIds
+        }
+        val preservedDates = preservedTimeline
+            .map { it.occurred_date }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sortedDescending()
+        val preservedArchivedCount = preservedNodes.count { it.archived }.toLong() +
+            preservedTimeline.count { it.archived }.toLong()
+        MobileKbState(
+            profileId = profileId,
+            asOfIso = null,
+            activeDates = preservedDates,
+            nodes = preservedNodes,
+            edges = emptyList(),
+            timelineEntries = preservedTimeline,
+            archivedCount = preservedArchivedCount,
+            duplicateSuggestionsCount = 0L,
+            pendingMutations = cur.pendingMutations,
+        )
+    }
+
+    fun clearAll() = updateState {
+        if (retryCounts.isNotEmpty()) {
+            retryCounts.clear()
+            persistRetryCountsLocked()
+        }
+        mutableLastMutationError.value = null
+        MobileKbState()
+    }
 
     fun activeLocalDates(): Set<LocalDate> {
         val st = mutableState.value
@@ -616,6 +880,30 @@ class FileMobileKbStore(private val stateFile: File) {
         return MobileKbState()
     }
 
+    private fun loadRetryCounts(): MutableMap<String, Int> {
+        if (!retryFile.exists()) return linkedMapOf()
+        val parsed = runCatching {
+            json.decodeFromString<Map<String, Int>>(retryFile.readText(Charsets.UTF_8))
+        }.getOrNull() ?: return linkedMapOf()
+        return linkedMapOf<String, Int>().apply { putAll(parsed) }
+    }
+
+    private fun persistRetryCountsLocked() {
+        runCatching {
+            if (retryCounts.isEmpty()) {
+                if (retryFile.exists()) retryFile.delete()
+                return
+            }
+            retryFile.parentFile?.mkdirs()
+            val tmp = File(retryFile.parentFile, "${retryFile.name}.tmp")
+            tmp.writeText(json.encodeToString(retryCounts.toMap()), Charsets.UTF_8)
+            if (!tmp.renameTo(retryFile)) {
+                retryFile.writeText(json.encodeToString(retryCounts.toMap()), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
     private fun persistAtomic(state: MobileKbState) {
         runCatching {
             stateFile.parentFile?.mkdirs()
@@ -626,6 +914,10 @@ class FileMobileKbStore(private val stateFile: File) {
                 tmp.delete()
             }
         }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_MUTATION_RETRIES = 5
     }
 }
 

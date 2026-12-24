@@ -234,3 +234,60 @@ fn post_meeting_summary_refines_deterministic_and_ai_and_materializes_idempotent
     assert_eq!(n2.as_deref(), Some(node_id.as_str()));
     assert_eq!(root.kb_store_ref().list_timeline_entries(false).unwrap().len(), tl.len());
 }
+
+#[test]
+fn reconcile_launch_at_login_restores_missing_or_stale_autostart_entry_and_skips_test_runners() {
+    assert!(is_installed_desktop_exe(Path::new(
+        r"C:\Users\Alice\AppData\Local\Programs\MemoWeave\memoweave-desktop.exe"
+    )));
+    assert!(!is_installed_desktop_exe(Path::new(
+        r"D:\Projects\MemoWeave\target\debug\deps\memoweave_app_runtime-1234.exe"
+    )));
+    assert!(!is_installed_desktop_exe(Path::new(
+        r"D:\Projects\MemoWeave\target\release\memoweave-desktop.exe"
+    )));
+    assert!(!is_installed_desktop_exe(
+        &std::env::temp_dir().join("memoweave-desktop.exe")
+    ));
+
+    let subkey = format!(r"Software\MemoWeaveTest\Reconcile-{}", RunId::new());
+    let _cleanup = TempRegKeyCleanup(subkey.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let installed_exe = Path::new(r"C:\Program Files\MemoWeave\memoweave-desktop.exe");
+
+    // 1. When launch_at_login == false, reconcile is a no-op and writes nothing.
+    let store_off = SystemErgonomicsStore::open_with_subkey(tmp.path(), &subkey);
+    assert_eq!(store_off.reconcile_launch_at_login_for_exe(installed_exe), Ok(false));
+    assert!(!store_off.autostart_registered());
+
+    // 2. Persist launch_at_login == true, then simulate interactive NSIS upgrade clearing HKCU Run value.
+    let (saved, reg) = store_off
+        .save(SystemErgonomicsSettings {
+            launch_at_login: true,
+            ..SystemErgonomicsSettings::default()
+        })
+        .unwrap();
+    assert!(saved.launch_at_login && reg);
+    set_autostart_in_subkey(&subkey, AUTOSTART_VALUE_NAME, false, installed_exe).unwrap();
+    assert!(!store_off.autostart_registered());
+
+    // 3. Reopen store on startup -> reconcile_launch_at_login_for_exe restores HKCU Run entry!
+    let reopened = SystemErgonomicsStore::open_with_subkey(tmp.path(), &subkey);
+    assert_eq!(reopened.reconcile_launch_at_login_for_exe(installed_exe), Ok(true));
+    assert!(reopened.autostart_registered());
+    assert_eq!(
+        query_autostart_command_in_subkey(&subkey, AUTOSTART_VALUE_NAME).as_deref(),
+        Some(r#""C:\Program Files\MemoWeave\memoweave-desktop.exe" --autostart"#)
+    );
+
+    // 4. Subsequent startup reconcile with same exe path is idempotent (returns Ok(false)).
+    assert_eq!(reopened.reconcile_launch_at_login_for_exe(installed_exe), Ok(false));
+
+    // 5. If exe moved to a new install dir after upgrade, reconcile updates the command path!
+    let moved_exe = Path::new(r"C:\Users\Alice\AppData\Local\Programs\MemoWeave\memoweave-desktop.exe");
+    assert_eq!(reopened.reconcile_launch_at_login_for_exe(moved_exe), Ok(true));
+    assert_eq!(
+        query_autostart_command_in_subkey(&subkey, AUTOSTART_VALUE_NAME).as_deref(),
+        Some(r#""C:\Users\Alice\AppData\Local\Programs\MemoWeave\memoweave-desktop.exe" --autostart"#)
+    );
+}

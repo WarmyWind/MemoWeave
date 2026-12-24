@@ -321,6 +321,7 @@ impl DesktopImports {
             })
             .collect();
         let mut grants = snapshot.grants;
+        memoweave_policy::compact_grants(&mut grants, mark().utc);
         grants.push(Grant {
             id: GrantId::new(),
             permission: Permission::Memory,
@@ -328,7 +329,7 @@ impl DesktopImports {
             purposes: BTreeSet::from(["work_memory".into()]),
             use_scope: UseScope::LongTerm,
             external_providers: BTreeSet::new(),
-            expires_at: Some(mark().utc + chrono::Duration::days(180)),
+            expires_at: None,
             revoked: false,
         });
         for resource in &resources {

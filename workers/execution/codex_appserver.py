@@ -188,14 +188,25 @@ def _summarize_tool_item(item,status):
         summary=f'工具步骤: {kind}'
     return {'id':item_id,'kind':kind,'summary':summary[:280],'status':status}
 
+_CODEX_ALLOWED_MCP_TOOLS=frozenset({
+    'memoweave_kb_search','memoweave_kb_query','memoweave_ui_preferences','memoweave_export_knowledge',
+    'memoweave_kb_manage','memoweave_tasks_and_notices','memoweave_capture_and_perception',
+    'memoweave_app_settings','memoweave_agent_and_models','memoweave_phone_sync',
+    'memoweave_workspace_navigate','memoweave_search_memory','memoweave_query_kg',
+    'memoweave_filter_timeline','memoweave_get_source_slice','memoweave_list_visual_sources',
+    'search_memory','query_kg','filter_timeline','get_source_slice','list_visual_sources',
+})
+
 def _is_controlled_codex_mcp_item(item):
     if not isinstance(item,dict) or str(item.get('type') or '')!='mcpToolCall':
         return False
     server=str(item.get('server') or '').strip()
-    tool=str(item.get('tool') or '').strip()
+    tool=str(item.get('tool') or '').strip().lower()
     if server and server!='memoweave_kb':
         return False
-    return server=='memoweave_kb' or tool.startswith('memoweave_')
+    if tool:
+        return tool in _CODEX_ALLOWED_MCP_TOOLS
+    return server=='memoweave_kb'
 
 class AppServer:
     def __init__(self,executable,cwd,missing_auth=False,live=lambda:True,disabled_mcp=(),*,allow_tools=False,on_activity=None,on_approval=None,on_delta=None,on_thinking=None,retrieval_bridge=None):
@@ -208,17 +219,21 @@ class AppServer:
             if not isinstance(name,str) or re.fullmatch(r'[A-Za-z0-9_-]{1,128}',name) is None:raise ProtocolFailure('unsupported_mcp_name')
             args.extend(['-c','mcp_servers.'+name+'.enabled=false'])
         env=child_environment()
+        env.pop('MEMOWEAVE_RETRIEVAL_URL',None)
+        env.pop('MEMOWEAVE_RETRIEVAL_TOKEN',None)
         if self.retrieval_bridge:
             mcp_script=Path(__file__).resolve().parent/'memoweave_mcp.py'
             if mcp_script.is_file():
+                # Scope bridge token strictly to the isolated memoweave_kb MCP child env,
+                # never the parent Codex CLI process env where shell commands inherit it.
                 args.extend([
                     '-c','mcp_servers.memoweave_kb.command='+json.dumps(sys.executable),
-                    '-c','mcp_servers.memoweave_kb.args='+json.dumps(['-X','utf8','-u',str(mcp_script)]),
+                    '-c','mcp_servers.memoweave_kb.args='+json.dumps(['-B','-X','utf8','-u',str(mcp_script)]),
                     '-c','mcp_servers.memoweave_kb.enabled=true',
-                    '-c','mcp_servers.memoweave_kb.env_vars=["MEMOWEAVE_RETRIEVAL_URL","MEMOWEAVE_RETRIEVAL_TOKEN"]',
+                    '-c','mcp_servers.memoweave_kb.env.PYTHONDONTWRITEBYTECODE="1"',
+                    '-c','mcp_servers.memoweave_kb.env.MEMOWEAVE_RETRIEVAL_URL='+json.dumps(str(self.retrieval_bridge['url'])),
+                    '-c','mcp_servers.memoweave_kb.env.MEMOWEAVE_RETRIEVAL_TOKEN='+json.dumps(str(self.retrieval_bridge['token'])),
                 ])
-                env['MEMOWEAVE_RETRIEVAL_URL']=str(self.retrieval_bridge['url'])
-                env['MEMOWEAVE_RETRIEVAL_TOKEN']=str(self.retrieval_bridge['token'])
         if has_stream_tools and on_delta is not None:
             # Capture Codex's own Responses SSE delta trace in RAM only (never logged or persisted)
             # as a fallback for third-party Responses API providers whose `output_item.added` frame

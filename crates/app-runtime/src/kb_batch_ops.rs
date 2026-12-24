@@ -2,7 +2,7 @@
 use crate::{
     desktop_root::{
         DesktopRoot,
-        kb_curation::{detect_duplicate_groups, nodes_explicitly_disambiguated},
+        kb_curation::{detect_duplicate_groups, nodes_merge_conflict},
         kb_graph_ops::valid_kb_node_kind,
     },
     kb_index::extract_distinctive_terms,
@@ -180,6 +180,34 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
     if ra != rb {
         parent[rb] = ra;
     }
+}
+
+fn uf_union_conflict_checked(
+    parent: &mut [usize],
+    a: usize,
+    b: usize,
+    nodes: &[KbGraphNode],
+) -> bool {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return false;
+    }
+    let comp_a: Vec<usize> = (0..parent.len())
+        .filter(|&k| uf_find(parent, k) == ra)
+        .collect();
+    let comp_b: Vec<usize> = (0..parent.len())
+        .filter(|&k| uf_find(parent, k) == rb)
+        .collect();
+    for &u in &comp_a {
+        for &v in &comp_b {
+            if nodes_merge_conflict(&nodes[u], &nodes[v]) {
+                return false;
+            }
+        }
+    }
+    parent[rb] = ra;
+    true
 }
 
 impl DesktopRoot {
@@ -777,7 +805,7 @@ impl DesktopRoot {
                     .filter_map(|id| id_to_idx.get(id.as_str()).copied())
                     .collect();
                 for w in idxs.windows(2) {
-                    uf_union(&mut parent, w[0], w[1]);
+                    uf_union_conflict_checked(&mut parent, w[0], w[1], &selected_nodes_initial);
                 }
             }
             // 2. Exact / normalized title matches for ANY identical node kind (incl. document/decision/task/note)
@@ -794,12 +822,12 @@ impl DesktopRoot {
                         continue;
                     }
                     if norm_keys[i] == norm_keys[j]
-                        && !nodes_explicitly_disambiguated(
+                        && !nodes_merge_conflict(
                             &selected_nodes_initial[i],
                             &selected_nodes_initial[j],
                         )
                     {
-                        uf_union(&mut parent, i, j);
+                        uf_union_conflict_checked(&mut parent, i, j, &selected_nodes_initial);
                     }
                 }
             }

@@ -70,9 +70,9 @@ jobs:
             $env:PERL_BADLANG = '0'
             $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
           }
-          cargo build --release -p memoweave-desktop --bin memoweave-desktop
-          cargo build --release -p memoweave-capture-screen-windows --bin screen-worker
-          cargo build --release -p memoweave-execution --bin window-control-worker
+          cargo build --locked --release -p memoweave-desktop --bin memoweave-desktop
+          cargo build --locked --release -p memoweave-capture-screen-windows --bin screen-worker
+          cargo build --locked --release -p memoweave-execution --bin window-control-worker
       - name: Bundle Windows Slim NSIS installer
         shell: pwsh
         run: python tools/release/windows_bundle.py --slim --ci

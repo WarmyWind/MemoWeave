@@ -24,6 +24,25 @@ function getGraphemeSegmenter(): GraphemeSegmenter | null {
   return cachedSegmenter;
 }
 
+function isSafePlainChar(code: number): boolean {
+  return (
+    (code >= 0x20 && code <= 0x7e) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0x3000 && code <= 0x303f) ||
+    (code >= 0xff00 && code <= 0xffef)
+  );
+}
+
+function mayMergeAtGraphemeBoundary(tail: string, suffix: string): boolean {
+  if (!tail || !suffix) return false;
+  const tailEnd = tail.charCodeAt(tail.length - 1);
+  const suffixStart = suffix.charCodeAt(0);
+  if (isSafePlainChar(tailEnd) && isSafePlainChar(suffixStart)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Splits text into Unicode grapheme clusters (falling back to codepoints) so
  * CJK characters, surrogate pairs, ZWJ emoji sequences, and combining marks
@@ -133,19 +152,44 @@ export class SmoothStreamRevealer {
     this.animateReveal = animateReveal;
 
     if (nextText !== prevText) {
-      const nextGraphemes = splitGraphemes(nextText);
-      const isContinuation = nextText.startsWith(prevText);
-      if (!isContinuation) {
-        // Compute shared grapheme prefix when text is edited/replaced
-        let shared = 0;
-        const limit = Math.min(this.shownCount, this.graphemes.length, nextGraphemes.length);
-        while (shared < limit && this.graphemes[shared] === nextGraphemes[shared]) {
-          shared += 1;
+      if (prevText.length > 0 && nextText.startsWith(prevText)) {
+        const suffix = nextText.slice(prevText.length);
+        if (
+          this.graphemes.length > 0 &&
+          mayMergeAtGraphemeBoundary(this.graphemes[this.graphemes.length - 1], suffix)
+        ) {
+          let tail = this.graphemes.pop()!;
+          while (
+            this.graphemes.length > 0 &&
+            this.graphemes[this.graphemes.length - 1].endsWith('\u200D')
+          ) {
+            tail = this.graphemes.pop()! + tail;
+          }
+          const merged = splitGraphemes(tail + suffix);
+          for (const g of merged) {
+            this.graphemes.push(g);
+          }
+        } else {
+          const added = splitGraphemes(suffix);
+          for (const g of added) {
+            this.graphemes.push(g);
+          }
         }
-        this.shownCount = shared;
+        this.targetText = nextText;
+      } else {
+        const nextGraphemes = splitGraphemes(nextText);
+        if (prevText.length > 0) {
+          // Compute shared grapheme prefix when text is edited/replaced
+          let shared = 0;
+          const limit = Math.min(this.shownCount, this.graphemes.length, nextGraphemes.length);
+          while (shared < limit && this.graphemes[shared] === nextGraphemes[shared]) {
+            shared += 1;
+          }
+          this.shownCount = shared;
+        }
+        this.targetText = nextText;
+        this.graphemes = nextGraphemes;
       }
-      this.targetText = nextText;
-      this.graphemes = nextGraphemes;
     }
 
     if (!this.shouldAnimate || hidden) {
@@ -187,6 +231,8 @@ export function useSmoothStreamText(
   animateReveal = active,
 ): { displayText: string; isRevealing: boolean } {
   const shouldAnimate = active || animateReveal;
+  const shouldAnimateRef = useRef(shouldAnimate);
+  shouldAnimateRef.current = shouldAnimate;
   const revealerRef = useRef<SmoothStreamRevealer | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastFrameTsRef = useRef<number | null>(null);
@@ -196,9 +242,20 @@ export function useSmoothStreamText(
     revealerRef.current = new SmoothStreamRevealer(text, active, animateReveal);
   }
 
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+      rafRef.current = null;
+      lastFrameTsRef.current = null;
+    },
+    [],
+  );
+
   useEffect(() => {
     const revealer = revealerRef.current!;
-    const cancelRaf = () => {
+    const stopRaf = () => {
       if (rafRef.current !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(rafRef.current);
       }
@@ -208,11 +265,11 @@ export function useSmoothStreamText(
 
     const isHidden = typeof document !== 'undefined' && Boolean(document.hidden);
     const frame = revealer.update(text, active, isHidden, animateReveal);
-    setRendered(frame.text);
+    setRendered(prev => (prev === frame.text ? prev : frame.text));
 
     if (!shouldAnimate || isHidden || frame.done || typeof window === 'undefined') {
-      cancelRaf();
-      return undefined;
+      stopRaf();
+      return;
     }
 
     const tick = (now: number) => {
@@ -222,8 +279,8 @@ export function useSmoothStreamText(
         lastFrameTsRef.current === null ? 16.67 : Math.max(4, now - lastFrameTsRef.current);
       lastFrameTsRef.current = now;
       const next = revealer.step(elapsed, hiddenNow);
-      setRendered(next.text);
-      if (!next.done && shouldAnimate && !hiddenNow) {
+      setRendered(prev => (prev === next.text ? prev : next.text));
+      if (!next.done && shouldAnimateRef.current && !hiddenNow) {
         rafRef.current = window.requestAnimationFrame(tick);
       } else {
         lastFrameTsRef.current = null;
@@ -231,11 +288,8 @@ export function useSmoothStreamText(
     };
 
     if (rafRef.current === null) {
-      lastFrameTsRef.current = null;
       rafRef.current = window.requestAnimationFrame(tick);
     }
-
-    return cancelRaf;
   }, [text, active, animateReveal, shouldAnimate]);
 
   useEffect(() => {

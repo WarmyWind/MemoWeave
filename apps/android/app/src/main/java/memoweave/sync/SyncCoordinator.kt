@@ -685,7 +685,11 @@ object SyncCoordinator {
                     kbStore.state.value.pendingMutations.toList()
 
                 override fun flushKbMutation(mutation: QueuedKbMutation) {
-                    client.mutateMobileKb(mutation.op, mutation.payloadJson, mutationId = mutation.id)
+                    // Re-read the latest queued payload from kbStore so any tempId -> createdItemId
+                    // rewrite applied by an earlier Create mutation in this loop takes effect immediately,
+                    // and already-flushed mutations are skipped cleanly.
+                    val latest = kbStore.pendingMutationById(mutation.id) ?: return
+                    client.mutateMobileKb(latest.op, latest.payloadJson, mutationId = latest.id)
                 }
 
                 override fun uploadAudioAndSyncDrafts() {
@@ -760,9 +764,11 @@ object SyncCoordinator {
                     },
                 )
             }
-            if (scheduleFollowUp && report.receiptsPending) {
-                scheduleReceiptFollowUp(app)
+            val hasRemainingMutations = MobileKbRepository.get(app).state.value.pendingMutations.isNotEmpty()
+            if (scheduleFollowUp && (report.receiptsPending || hasRemainingMutations)) {
+                if (report.receiptsPending) scheduleReceiptFollowUp(app)
                 schedule(app)
+                BackgroundSyncScheduler.enqueueOneTimeUnmeteredSync(app)
             }
         } else if (report.hostUnreachable) {
             if (updateFailureUi) {
@@ -776,7 +782,10 @@ object SyncCoordinator {
             val hasPending = report.receiptsPending ||
                 MobileKbRepository.get(app).state.value.pendingMutations.isNotEmpty() ||
                 memoweave.ui.chat.MobileChatRepository.get(app).pendingDraftItems().isNotEmpty()
-            if (hasPending) schedule(app)
+            if (hasPending) {
+                schedule(app)
+                BackgroundSyncScheduler.enqueueOneTimeUnmeteredSync(app)
+            }
         }
         return report
     }
@@ -814,6 +823,20 @@ object SyncCoordinator {
         }
     }
 
+    internal fun <T> dispatchKbMutationLockedIfStillPending(
+        kbStore: FileMobileKbStore,
+        mutationId: String?,
+        fallbackOp: String,
+        fallbackPayloadJson: String,
+        execute: (op: String, payloadJson: String, mutationId: String?) -> T,
+    ): T? {
+        if (mutationId != null) {
+            val latest = kbStore.pendingMutationById(mutationId) ?: return null
+            return execute(latest.op, latest.payloadJson, mutationId)
+        }
+        return execute(fallbackOp, fallbackPayloadJson, null)
+    }
+
     fun mutateKbDetailed(
         context: Context,
         mutationId: String?,
@@ -830,19 +853,37 @@ object SyncCoordinator {
         chatWorker.execute {
             val result = runCatching {
                 connection.withLock {
-                    val client = NativeSyncClient(app)
-                    requireNotNull(client.paired()) { "尚未配对电脑" }
-                    client.mutateMobileKb(op, payloadJson, mutationId = mutationId)
+                    dispatchKbMutationLockedIfStillPending(
+                        kbStore = kbStore,
+                        mutationId = mutationId,
+                        fallbackOp = op,
+                        fallbackPayloadJson = payloadJson,
+                    ) { effectiveOp, effectivePayload, effectiveId ->
+                        val client = NativeSyncClient(app)
+                        requireNotNull(client.paired()) { "尚未配对电脑" }
+                        client.mutateMobileKb(effectiveOp, effectivePayload, mutationId = effectiveId)
+                    }
                 }
             }
             result.fold(
                 onSuccess = { ack ->
-                    if (mutationId != null) kbStore.removeMutation(mutationId)
+                    if (ack == null) {
+                        // Already flushed by UnifiedSyncOrchestrator on worker; skip cleanly without creating a duplicate.
+                        onComplete?.invoke(true, null, "已同步到电脑知识库", false)
+                        return@fold
+                    }
+                    // SyncCompanionRpc.executeKbMutate already reconciled the ack with retry classification;
+                    // if a retryable failure kept the mutation queued, schedule an UNMETERED retry cleanly.
+                    if (!ack.ok && mutationId != null && kbStore.hasPendingMutation(mutationId)) {
+                        schedule(app)
+                        BackgroundSyncScheduler.enqueueOneTimeUnmeteredSync(app)
+                    }
                     onComplete?.invoke(ack.ok, ack.item_id, ack.summary.ifBlank { "已同步到电脑知识库" }, false)
                 },
                 onFailure = {
                     PhoneSyncView.update { it.copy(connected = false, lastSyncFailed = true) }
                     schedule(app)
+                    BackgroundSyncScheduler.enqueueOneTimeUnmeteredSync(app)
                     onComplete?.invoke(false, null, "已保存在本机，连上电脑后将自动同步", true)
                 },
             )
@@ -1061,10 +1102,15 @@ object SyncCoordinator {
     }
     fun cancel(){generation.incrementAndGet();try{socket.getAndSet(null)?.close()}catch(_:Exception){};PhoneSyncView.update {it.copy(pairing=false,text="已取消连接",pairingFingerprint=null)}}
     fun schedule(context:Context) {
-        if(!context.getSharedPreferences("paired-host",Context.MODE_PRIVATE).contains("host"))return
-        val request=OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL,30,TimeUnit.SECONDS).build()
-        WorkManager.getInstance(context).enqueueUniqueWork("memoweave-sync",ExistingWorkPolicy.KEEP,request)
+        val app = context.applicationContext
+        if(!app.getSharedPreferences("paired-host",Context.MODE_PRIVATE).contains("host"))return
+        val request=OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL,30,TimeUnit.SECONDS)
+            .build()
+        runCatching {
+            WorkManager.getInstance(app).enqueueUniqueWork("memoweave-sync",ExistingWorkPolicy.KEEP,request)
+        }
     }
 }
 class SyncWorker(context:Context,parameters:WorkerParameters):Worker(context,parameters) {

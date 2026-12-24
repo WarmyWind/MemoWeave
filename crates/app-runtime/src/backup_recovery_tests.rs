@@ -804,3 +804,597 @@ fn webdav_propfind_list_and_get_download_roundtrip() {
     .unwrap() else { panic!() };
     assert!(verification.valid && verification.db_integrity_ok);
 }
+
+#[test]
+fn cross_profile_inplace_restore_removes_stale_aead_and_opens_cleanly() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let backup_path = work_dir.path().join("profile-a.mwbackup");
+
+    // 1. Create Profile A with a distinct KB node (and NO saved-proofs.aead / backup-remote.aead).
+    let (recovery_key, backup_id) = {
+        let root_a = DesktopRoot::open(dir_a.path(), None).unwrap();
+        enable_memory(&root_a);
+        ask(
+            &root_a,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "跨资料库恢复源节点-ProfileA".into(),
+                    summary: "来自资料库A".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        )
+        .unwrap();
+        assert!(!dir_a.path().join("saved-proofs.aead").exists());
+        let DesktopView::EncryptedBackupCreated { backup } = ask(
+            &root_a,
+            DesktopAction::CreateEncryptedBackup {
+                output_path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        (backup.recovery_key, backup.backup_id)
+    };
+
+    // 2. Create Profile B with its own key + extra saved-proofs.aead & backup-remote.aead sealed under Profile B's key!
+    {
+        let root_b = DesktopRoot::open(dir_b.path(), None).unwrap();
+        enable_memory(&root_b);
+        ask(
+            &root_b,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "目标资料库原节点-ProfileB".into(),
+                    summary: "将被覆盖".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        )
+        .unwrap();
+        // Seal extra .aead files under Profile B's key that do NOT exist in Profile A's backup.
+        root_b
+            .profile()
+            .protected_document("saved-proofs.aead", "OPS-saved-proofs-v1")
+            .unwrap()
+            .write(b"{}")
+            .unwrap();
+        root_b
+            .profile()
+            .protected_document("backup-remote.aead", "OPS-backup-remote-v1")
+            .unwrap()
+            .write(b"{}")
+            .unwrap();
+        fs::write(dir_b.path().join("stale-extra.json"), b"{\"old\":true}").unwrap();
+        assert!(dir_b.path().join("saved-proofs.aead").is_file());
+        assert!(dir_b.path().join("backup-remote.aead").is_file());
+
+        // Stage in-place restore of Profile A onto Profile B.
+        let DesktopView::EncryptedBackupRestored { restore } = ask(
+            &root_b,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: recovery_key.clone(),
+                target_profile_dir: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(restore.requires_restart);
+        assert!(dir_b.path().join(".pending-restore.json").is_file());
+    }
+
+    // 3. Reopen Profile B: startup applier must delete stale Profile B .aead/.json files,
+    //    verify Profile A's DB + .aead files under Profile A's key, and open DesktopRoot cleanly!
+    let reopened = DesktopRoot::open(dir_b.path(), None)
+        .expect("cross-profile in-place restore must open cleanly without stale .aead bricking");
+    assert!(!dir_b.path().join(".pending-restore.json").exists());
+    assert!(
+        !dir_b.path().join("saved-proofs.aead").exists(),
+        "stale saved-proofs.aead sealed under Profile B's key must be removed"
+    );
+    assert!(
+        !dir_b.path().join("backup-remote.aead").exists(),
+        "stale backup-remote.aead sealed under Profile B's key must be removed"
+    );
+    assert!(
+        !dir_b.path().join("stale-extra.json").exists(),
+        "stale extra .json companion must be removed"
+    );
+    let DesktopView::DbHealth { health } =
+        ask(&reopened, DesktopAction::GetDbHealth {}).unwrap()
+    else {
+        panic!()
+    };
+    assert!(health.integrity_ok);
+    let notice = health.last_restore_notice.expect("expected restore notice");
+    assert!(!notice.rolled_back);
+    assert_eq!(notice.backup_id, backup_id);
+
+    let DesktopView::KbGraph { snapshot } = ask(
+        &reopened,
+        DesktopAction::KbListGraph {
+            query: KbGraphQuery::default(),
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert!(
+        snapshot
+            .nodes
+            .iter()
+            .any(|n| n.label == "跨资料库恢复源节点-ProfileA")
+    );
+    assert!(
+        !snapshot
+            .nodes
+            .iter()
+            .any(|n| n.label == "目标资料库原节点-ProfileB")
+    );
+}
+
+#[test]
+fn corrupt_aead_after_swap_triggers_automatic_rollback_and_preserves_original_profile() {
+    let profile_dir = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let backup_path = work_dir.path().join("base.mwbackup");
+    let (recovery_key, backup_id) = {
+        let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+        enable_memory(&root);
+        let DesktopView::EncryptedBackupCreated { backup } = ask(
+            &root,
+            DesktopAction::CreateEncryptedBackup {
+                output_path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        // Mutate profile after backup and seal a valid saved-proofs.aead under the current key.
+        ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "AEAD校验失败回滚保留节点".into(),
+                    summary: "必须回滚保留".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        )
+        .unwrap();
+        root.profile()
+            .protected_document("saved-proofs.aead", "OPS-saved-proofs-v1")
+            .unwrap()
+            .write(b"{}")
+            .unwrap();
+        ask(
+            &root,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: backup.recovery_key.clone(),
+                target_profile_dir: None,
+            },
+        )
+        .unwrap();
+        let pending_dir = profile_dir
+            .path()
+            .join(format!(".pending-restore-{}", backup.backup_id));
+        fs::write(pending_dir.join(".simulate-swap-corrupt-aead"), b"1").unwrap();
+        (backup.recovery_key, backup.backup_id)
+    };
+    let _ = recovery_key;
+
+    let root = DesktopRoot::open(profile_dir.path(), None)
+        .expect("rollback after corrupt .aead must recover original profile cleanly");
+    assert!(!profile_dir.path().join(".pending-restore.json").exists());
+    let DesktopView::DbHealth { health } = ask(&root, DesktopAction::GetDbHealth {}).unwrap() else {
+        panic!()
+    };
+    assert!(health.integrity_ok);
+    let notice = health.last_restore_notice.expect("expected rollback notice");
+    assert!(notice.rolled_back);
+    assert_eq!(notice.backup_id, backup_id);
+    // Original valid saved-proofs.aead must be restored intact on rollback.
+    assert!(profile_dir.path().join("saved-proofs.aead").is_file());
+    let DesktopView::KbGraph { snapshot } = ask(
+        &root,
+        DesktopAction::KbListGraph {
+            query: KbGraphQuery::default(),
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert!(
+        snapshot
+            .nodes
+            .iter()
+            .any(|n| n.label == "AEAD校验失败回滚保留节点")
+    );
+}
+
+#[test]
+fn blobs_subtree_is_preserved_across_backup_verify_and_both_restore_modes() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let backup_path = work_dir.path().join("with-blobs.mwbackup");
+    let blob_payload = b"MWBLB01\0synthetic-encrypted-blob-payload-for-backup-roundtrip-2026";
+
+    // 1. Seed Profile A with blobs/ab/test.mwb, export encrypted backup, and verify.
+    let recovery_key = {
+        let root_a = DesktopRoot::open(dir_a.path(), None).unwrap();
+        enable_memory(&root_a);
+        let blob_dir = dir_a.path().join("blobs").join("ab");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::write(blob_dir.join("test.mwb"), blob_payload).unwrap();
+
+        let DesktopView::EncryptedBackupCreated { backup } = ask(
+            &root_a,
+            DesktopAction::CreateEncryptedBackup {
+                output_path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+
+        let DesktopView::EncryptedBackupVerified { verification } = ask(
+            &root_a,
+            DesktopAction::VerifyEncryptedBackup {
+                path: backup.path.clone(),
+                recovery_key: backup.recovery_key.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(verification.valid);
+        assert!(verification.db_integrity_ok);
+
+        // 2. Restore into a fresh target directory and assert blobs/ab/test.mwb matches byte-for-byte.
+        let fresh_target = work_dir.path().join("fresh-restored");
+        let DesktopView::EncryptedBackupRestored { restore } = ask(
+            &root_a,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup.path.clone(),
+                recovery_key: backup.recovery_key.clone(),
+                target_profile_dir: Some(fresh_target.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(restore.db_integrity_ok);
+        assert!(!restore.requires_restart);
+        let restored_blob = fresh_target.join("blobs").join("ab").join("test.mwb");
+        assert!(restored_blob.is_file(), "fresh restore must preserve blobs/ab/test.mwb");
+        assert_eq!(fs::read(&restored_blob).unwrap(), blob_payload);
+        backup.recovery_key
+    };
+
+    // 3. Also verify in-place cross-profile restore preserves blobs/ab/test.mwb on restart.
+    {
+        let root_b = DesktopRoot::open(dir_b.path(), None).unwrap();
+        enable_memory(&root_b);
+        assert!(!dir_b.path().join("blobs").join("ab").join("test.mwb").exists());
+        let DesktopView::EncryptedBackupRestored { restore } = ask(
+            &root_b,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_path.to_string_lossy().into_owned(),
+                recovery_key,
+                target_profile_dir: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(restore.requires_restart);
+    }
+    let _reopened_b = DesktopRoot::open(dir_b.path(), None).unwrap();
+    let inplace_blob = dir_b.path().join("blobs").join("ab").join("test.mwb");
+    assert!(inplace_blob.is_file(), "in-place restore must preserve blobs/ab/test.mwb");
+    assert_eq!(fs::read(&inplace_blob).unwrap(), blob_payload);
+}
+
+#[test]
+fn restore_path_validation_rejects_traversal_reserved_and_key_overwrite_paths() {
+    assert!(is_safe_restore_rel_path("main.db"));
+    assert!(is_safe_restore_rel_path("blobs/ab/test.mwb"));
+    assert!(is_safe_restore_rel_path(
+        "primary-activation/op-1/scope-1/blobs/ab/test.mwb"
+    ));
+
+    for bad in [
+        "../escape.db",
+        "blobs/../../escape.mwb",
+        "/etc/passwd",
+        r"blobs\ab\test.mwb",
+        "C:/Windows/win.ini",
+        "profile-key.dpapi",
+        "profile.lock",
+        ".pending-restore.json",
+        "blobs/.hidden.mwb",
+        "blobs/CON/test.mwb",
+        "blobs/ab/nul.mwb",
+    ] {
+        assert!(
+            !is_safe_restore_rel_path(bad),
+            "expected unsafe restore path to be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn fallback_rollback_snapshot_preserves_sqlite_wal_and_shm_sidecars_across_failed_swap() {
+    let profile_dir = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let backup_path = work_dir.path().join("wal-snap.mwbackup");
+    let backup_id = {
+        let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+        enable_memory(&root);
+        let DesktopView::EncryptedBackupCreated { backup } = ask(
+            &root,
+            DesktopAction::CreateEncryptedBackup {
+                output_path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        ask(
+            &root,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_path.to_string_lossy().into_owned(),
+                recovery_key: backup.recovery_key,
+                target_profile_dir: None,
+            },
+        )
+        .unwrap();
+        backup.backup_id
+    };
+
+    // Force ensure_rollback_snapshot to take the fallback path (no pre-existing rollback_dir),
+    // with SQLite WAL/SHM sidecars present on disk before clear_sqlite_sidecars runs.
+    let marker_path = profile_dir.path().join(".pending-restore.json");
+    let mut marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+    marker["rollback_dir"] = serde_json::json!("");
+    fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+
+    let wal_bytes = b"synthetic-wal-sidecar-bytes-for-rollback-check";
+    let shm_bytes = b"synthetic-shm-sidecar-bytes-for-rollback-check";
+    fs::write(profile_dir.path().join("main.db-wal"), wal_bytes).unwrap();
+    fs::write(profile_dir.path().join("main.db-shm"), shm_bytes).unwrap();
+
+    // Trigger post-swap corruption so rollback restores from the fallback snapshot.
+    let pending_dir = profile_dir
+        .path()
+        .join(format!(".pending-restore-{backup_id}"));
+    fs::write(pending_dir.join(".simulate-swap-corrupt"), b"1").unwrap();
+
+    scheduler::apply_pending_restore_if_present(profile_dir.path());
+
+    assert!(!marker_path.exists());
+    assert_eq!(
+        fs::read(profile_dir.path().join("main.db-wal")).unwrap(),
+        wal_bytes,
+        "rollback must restore main.db-wal saved before clear_sqlite_sidecars"
+    );
+    assert_eq!(
+        fs::read(profile_dir.path().join("main.db-shm")).unwrap(),
+        shm_bytes,
+        "rollback must restore main.db-shm saved before clear_sqlite_sidecars"
+    );
+    let notice = scheduler::read_last_restore_notice(profile_dir.path())
+        .expect("expected rollback notice");
+    assert!(notice.rolled_back);
+}
+
+#[test]
+fn inplace_restore_rollback_restores_original_blobs_and_removes_foreign_blobs() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let backup_a_path = work_dir.path().join("profile-a-with-blobs.mwbackup");
+    let backup_c_path = work_dir.path().join("profile-c-no-blobs.mwbackup");
+
+    let orig_b_bytes = b"MWBLB01\0profile-b-original-ciphertext-must-survive-rollback";
+    let foreign_overwrite_bytes = b"MWBLB01\0profile-a-different-ciphertext-for-aa-orig";
+    let foreign_only_bytes = b"MWBLB01\0profile-a-foreign-blob-bb-must-be-cleaned";
+
+    // 1. Seed Profile A with blobs/aa/orig.mwb (different ciphertext) + blobs/bb/foreign.mwb and export backup.
+    let (key_a, backup_a_id) = {
+        let root_a = DesktopRoot::open(dir_a.path(), None).unwrap();
+        enable_memory(&root_a);
+        fs::create_dir_all(dir_a.path().join("blobs").join("aa")).unwrap();
+        fs::create_dir_all(dir_a.path().join("blobs").join("bb")).unwrap();
+        fs::write(
+            dir_a.path().join("blobs").join("aa").join("orig.mwb"),
+            foreign_overwrite_bytes,
+        )
+        .unwrap();
+        fs::write(
+            dir_a.path().join("blobs").join("bb").join("foreign.mwb"),
+            foreign_only_bytes,
+        )
+        .unwrap();
+        let DesktopView::EncryptedBackupCreated { backup } = ask(
+            &root_a,
+            DesktopAction::CreateEncryptedBackup {
+                output_path: backup_a_path.to_string_lossy().into_owned(),
+                recovery_key: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        (backup.recovery_key, backup.backup_id)
+    };
+
+    // 2. Seed Profile B with its own blobs/aa/orig.mwb, stage in-place restore of Profile A,
+    //    and inject post-swap corruption so automatic rollback executes.
+    {
+        let root_b = DesktopRoot::open(dir_b.path(), None).unwrap();
+        enable_memory(&root_b);
+        fs::create_dir_all(dir_b.path().join("blobs").join("aa")).unwrap();
+        fs::write(
+            dir_b.path().join("blobs").join("aa").join("orig.mwb"),
+            orig_b_bytes,
+        )
+        .unwrap();
+
+        let DesktopView::EncryptedBackupRestored { restore } = ask(
+            &root_b,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_a_path.to_string_lossy().into_owned(),
+                recovery_key: key_a.clone(),
+                target_profile_dir: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(restore.requires_restart);
+
+        let pending_dir = dir_b.path().join(format!(".pending-restore-{backup_a_id}"));
+        fs::write(pending_dir.join(".simulate-swap-corrupt"), b"1").unwrap();
+    }
+
+    // 3. Reopen Profile B: rollback MUST restore exact original blobs/aa/orig.mwb AND remove blobs/bb/foreign.mwb!
+    {
+        let reopened_b = DesktopRoot::open(dir_b.path(), None)
+            .expect("rollback after corrupt swap with blobs must reopen cleanly");
+        let DesktopView::DbHealth { health } =
+            ask(&reopened_b, DesktopAction::GetDbHealth {}).unwrap()
+        else {
+            panic!()
+        };
+        assert!(health.integrity_ok);
+        let notice = health.last_restore_notice.expect("expected rollback notice");
+        assert!(notice.rolled_back);
+        assert_eq!(notice.backup_id, backup_a_id);
+        assert_eq!(
+            fs::read(dir_b.path().join("blobs").join("aa").join("orig.mwb")).unwrap(),
+            orig_b_bytes,
+            "rollback must restore Profile B's exact original blobs/aa/orig.mwb"
+        );
+        assert!(
+            !dir_b.path().join("blobs").join("bb").join("foreign.mwb").exists(),
+            "rollback must remove foreign blobs/bb/foreign.mwb left by failed swap"
+        );
+        assert!(
+            !dir_b.path().join("blobs").join("bb").exists(),
+            "rollback must remove foreign blobs/bb directory left by failed swap"
+        );
+
+        // 4. Also exercise ensure_rollback_snapshot fallback path (empty rollback_dir in marker)!
+        ask(
+            &reopened_b,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_a_path.to_string_lossy().into_owned(),
+                recovery_key: key_a,
+                target_profile_dir: None,
+            },
+        )
+        .unwrap();
+    }
+    let marker_path = dir_b.path().join(".pending-restore.json");
+    let mut marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+    marker["rollback_dir"] = serde_json::json!("");
+    fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+    let pending_dir = dir_b.path().join(format!(".pending-restore-{backup_a_id}"));
+    fs::write(pending_dir.join(".simulate-swap-corrupt"), b"1").unwrap();
+
+    {
+        let reopened_b = DesktopRoot::open(dir_b.path(), None)
+            .expect("fallback rollback snapshot must preserve blobs and recover cleanly");
+        let notice = scheduler::read_last_restore_notice(dir_b.path())
+            .expect("expected rollback notice");
+        assert!(notice.rolled_back);
+        assert_eq!(
+            fs::read(dir_b.path().join("blobs").join("aa").join("orig.mwb")).unwrap(),
+            orig_b_bytes,
+            "fallback ensure_rollback_snapshot must preserve Profile B's original blobs/aa/orig.mwb"
+        );
+        assert!(
+            !dir_b.path().join("blobs").join("bb").join("foreign.mwb").exists(),
+            "fallback rollback must remove foreign blobs/bb/foreign.mwb"
+        );
+
+        // 5. Finally, verify clean cross-profile restore from Profile C (with NO blobs) removes Profile B's stale blobs!
+        let key_c = {
+            let root_c = DesktopRoot::open(dir_c.path(), None).unwrap();
+            enable_memory(&root_c);
+            let DesktopView::EncryptedBackupCreated { backup } = ask(
+                &root_c,
+                DesktopAction::CreateEncryptedBackup {
+                    output_path: backup_c_path.to_string_lossy().into_owned(),
+                    recovery_key: None,
+                },
+            )
+            .unwrap() else {
+                panic!()
+            };
+            backup.recovery_key
+        };
+        ask(
+            &reopened_b,
+            DesktopAction::RestoreEncryptedBackup {
+                path: backup_c_path.to_string_lossy().into_owned(),
+                recovery_key: key_c,
+                target_profile_dir: None,
+            },
+        )
+        .unwrap();
+    }
+    let _reopened_clean = DesktopRoot::open(dir_b.path(), None).unwrap();
+    let notice = scheduler::read_last_restore_notice(dir_b.path()).expect("expected restore notice");
+    assert!(!notice.rolled_back);
+    assert!(
+        !dir_b.path().join("blobs").join("aa").join("orig.mwb").exists(),
+        "successful cross-profile restore without blobs must remove stale foreign-key-encrypted blobs/aa/orig.mwb"
+    );
+    assert!(
+        !dir_b.path().join("blobs").join("aa").exists(),
+        "successful cross-profile restore without blobs must remove stale blobs/aa subdir"
+    );
+    if dir_b.path().join("blobs").is_dir() {
+        assert!(
+            fs::read_dir(dir_b.path().join("blobs"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "blobs/ directory recreated by BlobStore::new must contain zero stale files"
+        );
+    }
+}

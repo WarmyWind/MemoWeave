@@ -888,6 +888,54 @@ impl DesktopRoot {
             }
         }
 
+        // 1b. Project confirmed non-redirected MemoryRepository entities so standalone
+        //     confirmed projects/people/orgs are visible for editing, merging & undo even
+        //     before they accumulate claim or observation edges.
+        if let Ok(mem_entities) = self.modules.memory.list_entities(1000) {
+            for rev in mem_entities {
+                let ent = rev.entity;
+                if ent.redirected_to.is_some() {
+                    continue;
+                }
+                let raw_id = format!("entity:{}", ent.id);
+                let canon_id = resolve_node_id(&raw_id, &runtime_remaps);
+                if overrides.get(&canon_id).is_some_and(|o| o.deleted)
+                    || overrides.get(&raw_id).is_some_and(|o| o.deleted)
+                {
+                    continue;
+                }
+                let kind_str = match ent.kind {
+                    EntityKind::Person => "person",
+                    EntityKind::Project => "project",
+                    EntityKind::Organization => "topic",
+                    EntityKind::Artifact => "document",
+                };
+                let (identity, role) = if ent.kind == EntityKind::Person {
+                    confirmed_meta
+                        .get(&ent.id.to_string())
+                        .cloned()
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
+                fold_system_graph_node(
+                    &mut nodes_map,
+                    canon_id,
+                    &raw_id,
+                    kind_str,
+                    ent.name,
+                    ent.aliases,
+                    role,
+                    identity,
+                    true,
+                    None,
+                    Some(ent.id),
+                    None,
+                    "user_confirmed".into(),
+                );
+            }
+        }
+
         // 2. Overlay SQLite-persisted KB nodes (manual & curated)
         for sn in stored_nodes {
             let mut canon_id = resolve_node_id(&sn.id, &runtime_remaps);
@@ -914,6 +962,34 @@ impl DesktopRoot {
                 }
             }
             if canon_id != sn.id {
+                if let Some(target) = nodes_map.get_mut(&canon_id) {
+                    if target.summary.trim().is_empty() && !sn.summary.trim().is_empty() {
+                        target.summary = sn.summary;
+                    }
+                    merge_unique(&mut target.tags, sn.tags);
+                    let canon_lower = target.label.trim().to_lowercase();
+                    let sn_title = sn.title.trim().to_owned();
+                    if !sn_title.is_empty() && sn_title.to_lowercase() != canon_lower {
+                        merge_unique(&mut target.aliases, [sn_title]);
+                    }
+                    merge_unique(
+                        &mut target.aliases,
+                        sn.aliases.into_iter().filter(|a| {
+                            !a.trim().is_empty() && a.trim().to_lowercase() != canon_lower
+                        }),
+                    );
+                    if target.role.is_none() && sn.role.is_some() {
+                        target.role = sn.role;
+                    }
+                    if target.identity.is_none() && sn.identity.is_some() {
+                        target.identity = sn.identity;
+                    }
+                    if target.project_id.is_none() && sn.project_id.is_some() {
+                        target.project_id = sn.project_id;
+                    }
+                    target.evidence_count =
+                        target.evidence_count.max(sn.evidence_ids.len() as u32);
+                }
                 continue;
             }
             let entry = nodes_map.entry(sn.id.clone()).or_insert_with(|| KbGraphNode {
@@ -1047,6 +1123,12 @@ impl DesktopRoot {
             }
         }
         for node in nodes_map.values_mut() {
+            if let Some(ref pid) = node.project_id {
+                let resolved_pid = resolve_node_id(pid, &runtime_remaps);
+                if resolved_pid != *pid {
+                    node.project_id = Some(resolved_pid);
+                }
+            }
             let canon_lower = node.label.trim().to_lowercase();
             node.aliases
                 .retain(|a| !a.trim().is_empty() && a.trim().to_lowercase() != canon_lower);
@@ -1196,8 +1278,10 @@ impl DesktopRoot {
                     .is_some_and(|n| kinds.contains(&n.kind.to_lowercase()))
             });
         }
-        if let Some(pid) = query.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            let mut connected = BTreeSet::from([pid.to_owned()]);
+        if let Some(raw_pid) = query.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let resolved_pid = resolve_node_id(raw_pid, &runtime_remaps);
+            let pid = resolved_pid.as_str();
+            let mut connected = BTreeSet::from([resolved_pid.clone()]);
             for e in &all_edges {
                 if e.from == pid {
                     connected.insert(e.to.clone());
@@ -1436,7 +1520,24 @@ impl DesktopRoot {
             if let Some(v) = input.verified {
                 stored.verified = v;
             }
-            stored.updated_ms = ts;
+            let was_historical = before_stored
+                .tags
+                .iter()
+                .any(|t| crate::kb_context::is_historical_tag(t))
+                || (before_stored.updated_ms >= crate::kb_context::MIN_VALID_WORK_MS
+                    && ts.saturating_sub(before_stored.updated_ms)
+                        > crate::kb_context::HISTORICAL_STATUS_MS);
+            let still_historical = stored
+                .tags
+                .iter()
+                .any(|t| crate::kb_context::is_historical_tag(t));
+            if (was_historical || still_historical)
+                && before_stored.updated_ms >= crate::kb_context::MIN_VALID_WORK_MS
+            {
+                stored.updated_ms = before_stored.updated_ms;
+            } else {
+                stored.updated_ms = ts;
+            }
             self.kb.upsert_node(&stored)?;
             if record_undo {
                 undo_op = Some(crate::kb_undo::KbUndoOp::UpdateStoredNode {
@@ -1795,6 +1896,7 @@ impl DesktopRoot {
         let mut role = keep_node.role.clone();
         let mut identity = keep_node.identity.clone();
         let mut merged_pairs = Vec::new();
+        let mut redirected_entities: Vec<(EntityId, EntityId)> = Vec::new();
         for m in &to_merge {
             if !m.label.eq_ignore_ascii_case(&keep_node.label) {
                 merge_unique(&mut aliases, [m.label.clone()]);
@@ -1821,11 +1923,13 @@ impl DesktopRoot {
                 && keep_eid != merge_eid
                 && let Ok(stamp) = self.profile.policy().cache_stamp()
                 && let Ok(from_ent) = self.modules.memory.entity(merge_eid)
-            {
-                let _ = self
+                && self
                     .modules
                     .memory
-                    .merge_entities(&from_ent.revision, keep_eid, stamp.epochs);
+                    .merge_entities(&from_ent.revision, keep_eid, stamp.epochs)
+                    .is_ok()
+            {
+                redirected_entities.push((merge_eid, keep_eid));
             }
         }
 
@@ -1858,16 +1962,53 @@ impl DesktopRoot {
             .filter(|e| merged_id_set.contains(e.from_id.as_str()) || merged_id_set.contains(e.to_id.as_str()))
             .collect();
         let tracked_edge_ids: BTreeSet<String> = before_edges.iter().map(|e| e.id.clone()).collect();
-        let before_timeline_persons: Vec<(EntityId, Vec<String>)> = self
+        let all_timeline_before = self.kb.list_timeline_entries(false).unwrap_or_default();
+        let before_timeline_persons: Vec<(EntityId, Vec<String>)> = all_timeline_before
+            .iter()
+            .filter(|e| e.person_ids.iter().any(|p| merged_id_set.contains(p.as_str())))
+            .map(|e| (e.id, e.person_ids.clone()))
+            .collect();
+        let before_project_nodes: Vec<(String, Option<String>)> = self
             .kb
-            .list_timeline_entries(false)
+            .list_nodes(false)
             .unwrap_or_default()
             .into_iter()
-            .filter(|e| e.person_ids.iter().any(|p| merged_id_set.contains(p.as_str())))
-            .map(|e| (e.id, e.person_ids))
+            .filter(|n| {
+                n.project_id
+                    .as_deref()
+                    .is_some_and(|p| merged_id_set.contains(p))
+            })
+            .map(|n| (n.id, n.project_id))
+            .collect();
+        let before_project_overrides: Vec<(String, Option<String>)> = self
+            .kb
+            .list_overrides()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, ov)| {
+                ov.project_id
+                    .as_deref()
+                    .is_some_and(|p| merged_id_set.contains(p))
+            })
+            .map(|(nid, ov)| (nid, ov.project_id))
+            .collect();
+        let before_timeline_projects: Vec<(EntityId, Option<String>)> = all_timeline_before
+            .iter()
+            .filter(|e| {
+                e.project_id
+                    .as_deref()
+                    .is_some_and(|p| merged_id_set.contains(p))
+            })
+            .map(|e| (e.id, e.project_id.clone()))
             .collect();
         let rewired_edges = self.kb.record_merges(keep_id, &merged_pairs)?;
         let _ = self.kb.rewrite_timeline_person_ids(&merged_id_list, keep_id);
+        if !before_project_nodes.is_empty()
+            || !before_project_overrides.is_empty()
+            || !before_timeline_projects.is_empty()
+        {
+            let _ = self.kb.rewrite_merged_project_ids(&merged_id_list, keep_id);
+        }
         let merged_summary = summaries.join("\n");
         let existing_custom_title = self
             .kb
@@ -1930,9 +2071,22 @@ impl DesktopRoot {
             .filter(|e| tracked_tl_ids.contains(&e.id))
             .map(|e| (e.id, e.person_ids))
             .collect();
+        let after_project_nodes: Vec<(String, Option<String>)> = before_project_nodes
+            .iter()
+            .map(|(nid, _)| (nid.clone(), Some(keep_id.to_owned())))
+            .collect();
+        let after_project_overrides: Vec<(String, Option<String>)> = before_project_overrides
+            .iter()
+            .map(|(nid, _)| (nid.clone(), Some(keep_id.to_owned())))
+            .collect();
+        let after_timeline_projects: Vec<(EntityId, Option<String>)> = before_timeline_projects
+            .iter()
+            .map(|(eid, _)| (*eid, Some(keep_id.to_owned())))
+            .collect();
         let undo_op = crate::kb_undo::KbUndoOp::MergeNodes {
             keep_id: keep_id.to_owned(),
             merged_pairs,
+            redirected_entities,
             chained_merges_before,
             before_merged_nodes,
             before_keep_node,
@@ -1943,6 +2097,12 @@ impl DesktopRoot {
             after_edges,
             before_timeline_persons,
             after_timeline_persons,
+            before_project_nodes,
+            after_project_nodes,
+            before_project_overrides,
+            after_project_overrides,
+            before_timeline_projects,
+            after_timeline_projects,
             proposal_id: None,
         };
         if record_undo {
@@ -1956,5 +2116,33 @@ impl DesktopRoot {
             },
             undo_op,
         ))
+    }
+
+    pub(crate) fn split_memory_entity_for_undo(&self, from_eid: EntityId) {
+        let Ok(stamp) = self.profile.policy().cache_stamp() else {
+            return;
+        };
+        if let Ok(ent) = self.modules.memory.entity(from_eid)
+            && ent.entity.redirected_to.is_some()
+        {
+            let _ = self
+                .modules
+                .memory
+                .split_entity(&ent.revision, stamp.epochs);
+        }
+    }
+
+    pub(crate) fn merge_memory_entity_for_redo(&self, from_eid: EntityId, keep_eid: EntityId) {
+        let Ok(stamp) = self.profile.policy().cache_stamp() else {
+            return;
+        };
+        if let Ok(ent) = self.modules.memory.entity(from_eid)
+            && ent.entity.redirected_to != Some(keep_eid)
+        {
+            let _ = self
+                .modules
+                .memory
+                .merge_entities(&ent.revision, keep_eid, stamp.epochs);
+        }
     }
 }

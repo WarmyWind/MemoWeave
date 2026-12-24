@@ -159,14 +159,91 @@ fn exec_tasks_and_notices(root: &DesktopRoot, args: &Value) -> Result<Value, UiE
 
 // ---------- 6. memoweave_capture_and_perception ----------
 
-fn risk_capture_and_perception(args: &Value) -> RiskTier {
+fn is_update_policy_approval_required(root: Option<&DesktopRoot>, args: &Value) -> bool {
+    if args.get("image_vision_enabled").and_then(Value::as_bool) == Some(true)
+        || args.get("allow_visual_chat_context").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if let Some(mode) = args.get("watchlist_mode").and_then(Value::as_str)
+        && !mode.trim().eq_ignore_ascii_case("watchlist_only")
+    {
+        return true;
+    }
+    let touches_denied_procs = args.get("denied_process_names").is_some();
+    let touches_denied_titles = args.get("denied_title_keywords").is_some();
+    if !touches_denied_procs && !touches_denied_titles {
+        return false;
+    }
+    let Some(current) = root.and_then(|r| {
+        match call_action(r, DesktopAction::GetPerceptionPolicy {}) {
+            Ok(DesktopView::PerceptionPolicy { policy }) => Some(policy),
+            _ => None,
+        }
+    }) else {
+        // Without live policy context, conservatively require approval when modifying denylists.
+        return true;
+    };
+    if touches_denied_procs {
+        let proposed: BTreeSet<String> = str_vec(args, "denied_process_names")
+            .into_iter()
+            .map(|s| crate::perception_policy::normalize_exe_basename(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let relaxes = current.denied_process_names.iter().any(|cur| {
+            let norm = crate::perception_policy::normalize_exe_basename(cur);
+            !norm.is_empty() && !proposed.contains(&norm)
+        });
+        if relaxes {
+            return true;
+        }
+    }
+    if touches_denied_titles {
+        let proposed: BTreeSet<String> = str_vec(args, "denied_title_keywords")
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let relaxes = current.denied_title_keywords.iter().any(|cur| {
+            let norm = cur.trim().to_lowercase();
+            !norm.is_empty() && !proposed.contains(&norm)
+        });
+        if relaxes {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn risk_capture_and_perception_with_root(
+    root: Option<&DesktopRoot>,
+    args: &Value,
+) -> RiskTier {
     match args.get("action").and_then(Value::as_str).unwrap_or("") {
         "get_status" | "get_policy" | "get_pending_audio_attributions" | "audio_live_level" => {
             RiskTier::ReadOnly
         }
-        "start_audio" | "start_screen" => RiskTier::ApprovalRequired,
+        "start_audio" | "start_screen" | "resume_all" => RiskTier::ApprovalRequired,
+        "snooze_today" => {
+            if args.get("clear").and_then(Value::as_bool) == Some(true) {
+                RiskTier::ApprovalRequired
+            } else {
+                RiskTier::ReversibleLocal
+            }
+        }
+        "update_policy" => {
+            if is_update_policy_approval_required(root, args) {
+                RiskTier::ApprovalRequired
+            } else {
+                RiskTier::ReversibleLocal
+            }
+        }
         _ => RiskTier::ReversibleLocal,
     }
+}
+
+fn risk_capture_and_perception(args: &Value) -> RiskTier {
+    risk_capture_and_perception_with_root(None, args)
 }
 
 fn topics_capture_and_perception(args: &Value) -> &'static [&'static str] {
@@ -504,9 +581,18 @@ fn risk_app_settings(args: &Value) -> RiskTier {
         | "get_ergonomics"
         | "get_user_profile"
         | "list_briefings"
-        | "get_retention"
-        | "analyze_folder_for_import" => RiskTier::ReadOnly,
-        "update_retention" => RiskTier::ApprovalRequired,
+        | "get_retention" => RiskTier::ReadOnly,
+        "update_retention"
+        | "analyze_folder_for_import"
+        | "add_watched_folder"
+        | "scan_watched_folder" => RiskTier::ApprovalRequired,
+        "set_ergonomics" => {
+            if args.get("launch_at_login").and_then(Value::as_bool) == Some(true) {
+                RiskTier::ApprovalRequired
+            } else {
+                RiskTier::ReversibleLocal
+            }
+        }
         _ => RiskTier::ReversibleLocal,
     }
 }
@@ -914,7 +1000,7 @@ fn exec_agent_and_models(root: &DesktopRoot, args: &Value) -> Result<Value, UiEr
 fn risk_phone_sync(args: &Value) -> RiskTier {
     match args.get("action").and_then(Value::as_str).unwrap_or("") {
         "get_status" => RiskTier::ReadOnly,
-        "grant_capture" => RiskTier::ApprovalRequired,
+        "start_listener" | "create_pair_code" | "grant_capture" => RiskTier::ApprovalRequired,
         _ => RiskTier::ReversibleLocal,
     }
 }
@@ -940,8 +1026,11 @@ fn exec_phone_sync(root: &DesktopRoot, args: &Value) -> Result<Value, UiError> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("0.0.0.0:38443")
-                .to_owned();
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    crate::desktop_phone_sync::detect_local_lan_address()
+                        .unwrap_or_else(|| "127.0.0.1:37277".to_owned())
+                });
             to_json(call_action(
                 root,
                 DesktopAction::StartPhoneSync { address },
@@ -1028,7 +1117,7 @@ pub(crate) fn ops_domain_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memoweave_capture_and_perception",
-            description: "Inspect audio/screen capture, perception status/policy, live audio meter, and non-destructive mic self-check; pause or resume all capture, snooze perception today, update policy/audio sensitivity or ASR hotwords, manage voice highlight bookmarks, clean short noise audio, resolve audio project attributions, or start audio/screen capture (approval required).",
+            description: "Inspect audio/screen capture, perception status/policy, live audio meter, and non-destructive mic self-check; pause capture, snooze perception today, update safe policy/audio sensitivity or ASR hotwords, manage voice highlight bookmarks, clean short noise audio, resolve audio project attributions; or start/resume capture, clear snooze, or relax privacy/vision policy (approval required).",
             input_schema: serde_json::from_str(r#"{
                 "type": "object",
                 "properties": {
@@ -1097,7 +1186,7 @@ pub(crate) fn ops_domain_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memoweave_app_settings",
-            description: "Read or update MemoWeave owner profile, ergonomics (autostart, shortcuts, post-meeting summaries), cross-session user memory profile, work briefings, retention days (approval required), semantic index rebuild, import retry, read-only folder import analysis, and opt-in watched project folders.",
+            description: "Read or update MemoWeave owner profile, ergonomics (shortcuts, post-meeting summaries; enabling launch_at_login requires approval), cross-session user memory profile, work briefings, semantic index rebuild, import retry, watched folder removal; or update retention days, analyze local folders for import, and add/scan watched folders (approval required).",
             input_schema: serde_json::from_str(r#"{
                 "type": "object",
                 "properties": {
@@ -1196,7 +1285,7 @@ pub(crate) fn ops_domain_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memoweave_phone_sync",
-            description: "Inspect MemoWeave phone companion sync status, start/stop the LAN sync listener, generate a one-time pairing code, or grant mobile capture lease (approval required).",
+            description: "Inspect MemoWeave phone companion sync status or stop the LAN sync listener; start the LAN sync listener, generate a one-time pairing code, or grant a mobile capture lease (approval required).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1211,7 +1300,7 @@ pub(crate) fn ops_domain_tools() -> Vec<ToolSpec> {
                         ],
                         "description": "Phone sync management action."
                     },
-                    "address": { "type": "string", "description": "Bind address IP:port for start_listener (e.g. 0.0.0.0:38443)." },
+                    "address": { "type": "string", "description": "Optional explicit LAN or loopback IPv4:port for start_listener (e.g. 192.168.1.10:37277 or 127.0.0.1:37277; do not use 0.0.0.0). When omitted, auto-detects the local LAN IPv4 on port 37277 with 127.0.0.1:37277 fallback." },
                     "device_id": { "type": "string", "description": "Paired device UUID for grant_capture." },
                     "minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
                     "persistent": { "type": "boolean" }

@@ -177,13 +177,27 @@ def verify_feed_signatures(feed: dict, public_key: bytes) -> bool:
             return False
     for plat_key, plat in platforms.items():
         url = str(plat.get('url') or '').strip()
-        sha = str(plat.get('sha256') or '').strip()
+        sha = str(plat.get('sha256') or '').strip().lower()
         sig_str = str(plat.get('signature') or '').strip()
-        if not url or not sha or not sig_str:
+        if not url or len(sha) != 64 or not all(ch in '0123456789abcdef' for ch in sha) or not sig_str:
             return False
         sig = sum_mod.decode_fixed_bytes(sig_str, 64)
-        plat_ver = str(plat.get('version') or version).strip() if plat_key.startswith('android-') else version
+        plat_ver = str(plat.get('version') or version).strip().lstrip('vV') if plat_key.startswith('android-') else version
         if not sum_mod.ed25519_verify(public_key, sum_mod.canonical_manifest_payload(plat_ver, sha, url), sig):
+            return False
+    for comp in feed.get('components') or []:
+        if not isinstance(comp, dict):
+            continue
+        comp_sig_str = str(comp.get('signature') or '').strip()
+        if not comp_sig_str:
+            continue
+        comp_url = str(comp.get('url_template') or '').strip()
+        comp_sha = str(comp.get('sha256') or '').strip().lower()
+        comp_ver = str(comp.get('version') or version).strip()
+        if not comp_url or len(comp_sha) != 64:
+            return False
+        csig = sum_mod.decode_fixed_bytes(comp_sig_str, 64)
+        if not sum_mod.ed25519_verify(public_key, sum_mod.canonical_manifest_payload(comp_ver, comp_sha, comp_url), csig):
             return False
     return True
 
@@ -325,6 +339,8 @@ def generate_release_feed(
     component_manifest_dir: Path | None = None,
     worker_runtime: Path | None = None,
     pi_runtime: Path | None = None,
+    local_zip: Path | None = None,
+    pi_zip: Path | None = None,
     notes: str = '',
     pub_date: str | None = None,
     ephemeral_test_key: bool = False,
@@ -333,7 +349,7 @@ def generate_release_feed(
     dry_run: bool = False,
     env: dict[str, str] | None = None,
 ) -> dict:
-    ver = (version or '').strip() or read_app_version()
+    ver = ((version or '').strip() or read_app_version()).lstrip('vV')
     base_url = (download_base_url or '').strip() or _default_download_base_url()
 
     full_path = installer
@@ -394,8 +410,8 @@ def generate_release_feed(
     if android_apk is not None:
         if not android_apk.is_file():
             raise FileNotFoundError(f'Android APK not found: {android_apk}')
-        apk_ver = (android_version or '').strip() or ver
-        apk_sha = sum_mod.sha256_file(android_apk)
+        apk_ver = (android_version or '').strip().lstrip('vV') or ver
+        apk_sha = sum_mod.sha256_file(android_apk).lower()
         apk_size = android_apk.stat().st_size
         apk_url = _artifact_download_url(base_url, android_apk)
         android_entry: dict = {
@@ -467,6 +483,8 @@ def generate_release_feed(
             app_version=ver,
             url_base=f'{base_url.rstrip("/")}/components',
             distribution_mode='slim',
+            local_zip=local_zip,
+            pi_zip=pi_zip,
         )
         comp_path = component_manifest_dir / 'runtime-components.json'
         comp_path.parent.mkdir(parents=True, exist_ok=True)
@@ -518,6 +536,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--component-manifest-dir', type=Path, default=None, help='Optional directory to emit runtime-components.json')
     parser.add_argument('--worker-runtime', type=Path, default=None, help='Optional staged worker runtime dir for component manifest')
     parser.add_argument('--pi-runtime', type=Path, default=None, help='Optional staged Pi runtime dir for component manifest')
+    parser.add_argument('--local-zip', type=Path, default=None, help='Optional packaged local-runtime .zip archive for component manifest SHA-256')
+    parser.add_argument('--pi-zip', type=Path, default=None, help='Optional packaged pi-runtime .zip archive for component manifest SHA-256')
     parser.add_argument('--notes', default='', help='Release notes Markdown text')
     parser.add_argument('--notes-file', type=Path, default=None, help='Optional file containing release notes')
     parser.add_argument('--pub-date', default=None, help='Optional RFC 3339 UTC timestamp')
@@ -546,6 +566,8 @@ def main(argv: list[str] | None = None) -> int:
             component_manifest_dir=args.component_manifest_dir,
             worker_runtime=args.worker_runtime,
             pi_runtime=args.pi_runtime,
+            local_zip=args.local_zip,
+            pi_zip=args.pi_zip,
             notes=notes,
             pub_date=args.pub_date,
             ephemeral_test_key=args.ephemeral_test_key,

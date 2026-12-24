@@ -53,12 +53,6 @@ pub(crate) fn sync_node_index_tx(
         )?
         .into_iter()
         .next();
-    let Some((mut kind, mut title, mut summary, mut tags, mut aliases, deleted)) = node_row else {
-        return remove_node_index_tx(tx, node_id);
-    };
-    if deleted {
-        return remove_node_index_tx(tx, node_id);
-    }
     let ov_row = tx
         .query_map(
             "SELECT kind,title,summary,tags_json,aliases_json,deleted FROM kbg_node_overrides WHERE node_id=?1",
@@ -76,15 +70,79 @@ pub(crate) fn sync_node_index_tx(
         )?
         .into_iter()
         .next();
+    let (mut kind, mut title, mut summary, mut tags, mut aliases) = if let Some((k, t, s, tg, al, deleted)) = node_row {
+        if deleted {
+            return remove_node_index_tx(tx, node_id);
+        }
+        (k, t, s, tg, al)
+    } else if let Some(eid) = node_id.strip_prefix("entity:")
+        && ov_row.is_some()
+    {
+        // Confirmed `entity:` node with a persisted user override: pull canonical name/aliases
+        // from `mem_entities` (best-effort) so it stays indexed in FTS5 & vectors!
+        let mem_base = tx
+            .query_map(
+                "SELECT current_json FROM mem_entities WHERE entity_id=?1",
+                [eid],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        if let Some(val) = mem_base {
+            let ent = val.get("entity");
+            let redirected = ent
+                .and_then(|e| e.get("redirected_to"))
+                .is_some_and(|v| !v.is_null());
+            if redirected {
+                return remove_node_index_tx(tx, node_id);
+            }
+            let k = ent
+                .and_then(|e| e.get("kind"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "topic".into());
+            let t = ent
+                .and_then(|e| e.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let al = ent
+                .and_then(|e| e.get("aliases"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (k, t, String::new(), Vec::new(), al)
+        } else {
+            ("topic".to_owned(), String::new(), String::new(), Vec::new(), Vec::new())
+        }
+    } else {
+        return remove_node_index_tx(tx, node_id);
+    };
     if let Some((ok, ot, os, otags, oal, odel)) = ov_row {
         if odel {
             return remove_node_index_tx(tx, node_id);
         }
         if let Some(v) = ok { kind = v; }
-        if let Some(v) = ot { title = v; }
+        if let Some(v) = ot && !v.trim().is_empty() { title = v; }
         if let Some(v) = os { summary = v; }
         if let Some(v) = otags { tags = v; }
-        if let Some(v) = oal { aliases = v; }
+        if let Some(v) = oal {
+            for a in v {
+                let clean = a.trim();
+                if !clean.is_empty() && !aliases.iter().any(|x| x.trim().eq_ignore_ascii_case(clean)) {
+                    aliases.push(clean.to_owned());
+                }
+            }
+        }
+    }
+    if title.trim().is_empty() && summary.trim().is_empty() && aliases.is_empty() && tags.is_empty() {
+        return remove_node_index_tx(tx, node_id);
     }
     let chash = crate::kb_index::node_content_hash(&kind, &title, &summary, &tags, &aliases);
     let existing = tx
@@ -137,7 +195,7 @@ pub(crate) fn sync_node_index_tx(
 impl KbStore {
     pub fn ensure_index_synced(&self, max_batch: usize) -> Result<usize, UiError> {
         let cap = max_batch.clamp(1, 512) as i64;
-        let missing = self
+        let mut missing = self
             .reader
             .query(|db| {
                 db.query_map(
@@ -153,6 +211,27 @@ impl KbStore {
                 )
             })
             .map_err(|_| kb_err())?;
+        let remaining = (cap as usize).saturating_sub(missing.len());
+        if remaining > 0 {
+            let extra = self
+                .reader
+                .query(|db| {
+                    db.query_map(
+                        "SELECT o.node_id FROM kbg_node_overrides o
+                         LEFT JOIN kbg_nodes n ON n.id = o.node_id
+                         LEFT JOIN kbg_node_index_state s ON s.node_id = o.node_id
+                         LEFT JOIN kbg_archives a ON a.target_kind='node' AND a.target_id = o.node_id
+                         WHERE n.id IS NULL AND o.node_id LIKE 'entity:%'
+                           AND o.deleted=0 AND COALESCE(a.archived,0)=0
+                           AND s.node_id IS NULL
+                         LIMIT ?1",
+                        [remaining as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                })
+                .unwrap_or_default();
+            missing.extend(extra);
+        }
         if missing.is_empty() || !self.profile.memory_allowed(Stage::Persist) {
             return Ok(0);
         }
@@ -281,16 +360,18 @@ impl KbStore {
         if model_id.trim().is_empty() {
             return Ok(0);
         }
-        let cap = max_batch.clamp(1, 64) as i64;
+        let cap = max_batch.clamp(1, 128) as i64;
         let dirty: Vec<(String, String)> = self
             .reader
             .query(|db| {
                 db.query_map(
                     "SELECT s.node_id, s.content_hash
                      FROM kbg_node_index_state s
+                     LEFT JOIN kbg_nodes n ON n.id = s.node_id
                      LEFT JOIN kbg_node_neural_vectors v
                        ON v.node_id = s.node_id AND v.model_id = ?1
                      WHERE v.node_id IS NULL OR v.content_hash != s.content_hash
+                     ORDER BY COALESCE(n.updated_ms, s.updated_ms) DESC
                      LIMIT ?2",
                     rusqlite::params![model_id, cap],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -304,8 +385,10 @@ impl KbStore {
         let nodes = self.get_nodes_by_ids(&ids)?;
         let overrides = self.get_overrides_by_ids(&ids).unwrap_or_default();
         let hash_map: BTreeMap<String, String> = dirty.into_iter().collect();
-        let mut to_embed: Vec<(String, String, String)> = Vec::with_capacity(nodes.len());
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut to_embed: Vec<(String, String, String)> = Vec::with_capacity(ids.len());
         for n in &nodes {
+            seen_ids.insert(n.id.clone());
             let ov = overrides.get(&n.id);
             if n.deleted || ov.is_some_and(|o| o.deleted) {
                 continue;
@@ -317,6 +400,38 @@ impl KbStore {
             let text = crate::kb_index::format_node_embed_text(title, aliases, tags, summary);
             if let Some(chash) = hash_map.get(&n.id) {
                 to_embed.push((n.id.clone(), chash.clone(), text));
+            }
+        }
+        for id in &ids {
+            if seen_ids.contains(id) || !id.starts_with("entity:") {
+                continue;
+            }
+            let Some(ov) = overrides.get(id).filter(|o| !o.deleted) else {
+                continue;
+            };
+            let base = self.get_memory_entity_base(id);
+            let title = ov
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| base.as_ref().map(|(_, name, _)| name.clone()))
+                .unwrap_or_default();
+            let summary = ov.summary.as_deref().unwrap_or("");
+            let tags = ov.tags.as_deref().unwrap_or(&[]);
+            let mut aliases = base.map(|(_, _, al)| al).unwrap_or_default();
+            if let Some(ov_al) = &ov.aliases {
+                for a in ov_al {
+                    if !aliases.iter().any(|x| x.trim().eq_ignore_ascii_case(a.trim())) {
+                        aliases.push(a.clone());
+                    }
+                }
+            }
+            let text = crate::kb_index::format_node_embed_text(&title, &aliases, tags, summary);
+            if !text.trim().is_empty()
+                && let Some(chash) = hash_map.get(id)
+            {
+                to_embed.push((id.clone(), chash.clone(), text));
             }
         }
         if to_embed.is_empty() {
@@ -365,7 +480,7 @@ impl KbStore {
         if model_id.trim().is_empty() || limit == 0 {
             return Ok(vec![]);
         }
-        let cap = limit.min(4096) as i64;
+        let cap = limit.min(8192) as i64;
         let rows = self
             .reader
             .query(|db| {
@@ -373,7 +488,9 @@ impl KbStore {
                     "SELECT v.node_id, v.vector
                      FROM kbg_node_neural_vectors v
                      JOIN kbg_node_index_state s ON s.node_id = v.node_id
+                     LEFT JOIN kbg_nodes n ON n.id = v.node_id
                      WHERE v.model_id = ?1
+                     ORDER BY COALESCE(n.updated_ms, s.updated_ms) DESC
                      LIMIT ?2",
                     rusqlite::params![model_id, cap],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),

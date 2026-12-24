@@ -67,6 +67,7 @@ type Props = {
   layout: GraphLayout;
   layoutMode: GraphLayoutMode;
   layoutComputing?: boolean;
+  scopeKey?: string;
   center: string | undefined;
   selected: string | null;
   selectedIds?: ReadonlySet<string>;
@@ -129,12 +130,38 @@ export function kindGlyph(kind: string, size = 12): ReactNode {
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const EMPTY_PINS: PinnedOffsetsMap = {};
 
+/**
+ * Builds a stable structural camera-fit digest decoupled from raw `nodes` array identity.
+ * Periodic 15s polling returning the exact same node set produces the identical key so the
+ * user's zoomed/panned camera is NEVER yanked back to fit-all, while layout-mode switches,
+ * Ego-center switches, scope changes, and real node-set changes trigger auto-fit cleanly.
+ */
+export function buildGraphStructuralFitKey(
+  layoutMode: GraphLayoutMode,
+  center: string | undefined,
+  nodes: readonly { id: string }[],
+  scopeKey = '',
+): string {
+  const sortedIds = nodes.map(n => n.id).sort();
+  let h = 2166136261;
+  for (const id of sortedIds) {
+    for (let i = 0; i < id.length; i += 1) {
+      h ^= id.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= 0x1f;
+    h = Math.imul(h, 16777619);
+  }
+  return `${layoutMode}:${center ?? ''}:${scopeKey}:${sortedIds.length}:${h >>> 0}`;
+}
+
 export function GraphSurface({
   nodes,
   edges,
   layout,
   layoutMode,
   layoutComputing = false,
+  scopeKey = '',
   center,
   selected,
   selectedIds: externalSelectedIds,
@@ -344,21 +371,49 @@ export function GraphSurface({
     return () => obs.disconnect();
   }, [list]);
 
+  const computeFitRef = useRef(computeFit);
+  computeFitRef.current = computeFit;
+  const setCameraStateRef = useRef(setCameraState);
+  setCameraStateRef.current = setCameraState;
+  const animateCameraToRef = useRef(animateCameraTo);
+  animateCameraToRef.current = animateCameraTo;
+  const viewportSizeRef = useRef(viewportSize);
+  viewportSizeRef.current = viewportSize;
+  const nodeCountRef = useRef(nodes.length);
+  nodeCountRef.current = nodes.length;
+
+  const structuralFitKey = useMemo(
+    () => buildGraphStructuralFitKey(layoutMode, center, nodes, scopeKey),
+    [layoutMode, center, nodes, scopeKey],
+  );
+  const hasPositions = layout.positions.size > 0;
+  const viewportMeasured = viewportSize.w > 0 && viewportSize.h > 0;
+  const lastFittedKeyRef = useRef<string>('');
+
   useEffect(() => {
-    if (list || !nodes.length) return;
-    const fitted = computeFit(viewportSize.w, viewportSize.h, 1.05);
-    if (!hasFittedOnceRef.current) {
-      hasFittedOnceRef.current = true;
-      setCameraState(fitted);
+    if (list) {
+      lastFittedKeyRef.current = '';
       return;
     }
-    animateCameraTo(fitted, 260);
-    if (nodes.length <= 200) {
+    if (!nodeCountRef.current || layoutComputing || !hasPositions) return;
+    const w = viewport.current?.clientWidth || viewportSizeRef.current.w;
+    const h = viewport.current?.clientHeight || viewportSizeRef.current.h;
+    if (w <= 0 || h <= 0) return;
+    if (lastFittedKeyRef.current === structuralFitKey) return;
+    lastFittedKeyRef.current = structuralFitKey;
+    const fitted = computeFitRef.current(w, h, 1.05);
+    if (!hasFittedOnceRef.current) {
+      hasFittedOnceRef.current = true;
+      setCameraStateRef.current(fitted);
+      return;
+    }
+    animateCameraToRef.current(fitted, 260);
+    if (nodeCountRef.current <= 200) {
       setLayoutGliding(true);
       const timer = window.setTimeout(() => setLayoutGliding(false), 300);
       return () => window.clearTimeout(timer);
     }
-  }, [list, layout, viewportSize.w, viewportSize.h, computeFit, setCameraState, animateCameraTo, nodes.length]);
+  }, [list, layoutComputing, hasPositions, structuralFitKey, viewportMeasured]);
 
   useEffect(() => {
     camera.current = {
@@ -387,22 +442,26 @@ export function GraphSurface({
     return () => { camera.current = null; };
   }, [camera, center, layout, viewportSize.w, viewportSize.h, computeFit, animateCameraTo]);
 
-  const onWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    if (list) return;
-    e.preventDefault();
-    const rect = viewport.current?.getBoundingClientRect();
-    if (!rect) return;
-    const cur = camRef.current;
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    const nextScale = Math.max(minGraphZoom, Math.min(maxGraphZoom, cur.scale * factor));
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const ratio = nextScale / cur.scale;
-    setCameraState({
-      scale: nextScale,
-      tx: px - (px - cur.tx) * ratio,
-      ty: py - (py - cur.ty) * ratio,
-    });
+  useEffect(() => {
+    const el = viewport.current;
+    if (!el || list) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cur = camRef.current;
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      const nextScale = Math.max(minGraphZoom, Math.min(maxGraphZoom, cur.scale * factor));
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const ratio = nextScale / cur.scale;
+      setCameraState({
+        scale: nextScale,
+        tx: px - (px - cur.tx) * ratio,
+        ty: py - (py - cur.ty) * ratio,
+      });
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
   }, [list, setCameraState]);
 
   const handlePanToWorld = useCallback(
@@ -670,23 +729,24 @@ export function GraphSurface({
   const obstacles = useMemo<Rect[]>(() => {
     if (list || lod.simplifyEdgeRouting || liveDrag) return [];
     const rects: Rect[] = [];
-    for (const n of culled.visibleNodes) {
+    for (const n of nodes) {
       const p = effectivePositions.get(n.id);
       const b = layout.sizes.get(n.id) ?? { width: GRAPH_NODE_WIDTH, height: GRAPH_NODE_HEIGHT };
       if (p) rects.push({ id: n.id, x: p.x, y: p.y, w: b.width, h: b.height });
     }
     return rects;
-  }, [list, lod.simplifyEdgeRouting, liveDrag, culled.visibleNodes, effectivePositions, layout.sizes]);
+  }, [list, nodes, effectivePositions, layout.sizes, lod.simplifyEdgeRouting, liveDrag]);
 
-  const routedEdges = useMemo(() => {
-    if (list) return [];
-    const result: Array<{ edge: AggregatedEdge; d: string; labelX: number; labelY: number; labelClear: boolean }> = [];
-    for (const edge of culled.visibleEdges) {
+  const routedEdgeById = useMemo(() => {
+    const map = new Map<string, { edge: AggregatedEdge; d: string; labelX: number; labelY: number; labelClear: boolean }>();
+    if (list) return map;
+    const directional = layoutMode === 'flow' || layoutMode === 'hierarchy';
+    for (const edge of edges) {
       const pFrom = effectivePositions.get(edge.from);
       const pTo = effectivePositions.get(edge.to);
       if (!pFrom || !pTo) continue;
       if (lod.simplifyEdgeRouting || liveDrag) {
-        result.push({ edge, ...routeFastEdgePath(pFrom, pTo) });
+        map.set(edge.id, { edge, ...routeFastEdgePath(pFrom, pTo) });
       } else {
         const bFrom = layout.sizes.get(edge.from) ?? { width: GRAPH_NODE_WIDTH, height: GRAPH_NODE_HEIGHT };
         const bTo = layout.sizes.get(edge.to) ?? { width: GRAPH_NODE_WIDTH, height: GRAPH_NODE_HEIGHT };
@@ -698,13 +758,23 @@ export function GraphSurface({
           pTo,
           bTo,
           obstacles,
-          layoutMode === 'flow' || layoutMode === 'hierarchy',
+          directional,
         );
-        result.push({ edge, ...routed });
+        map.set(edge.id, { edge, ...routed });
       }
     }
+    return map;
+  }, [list, edges, effectivePositions, layout.sizes, lod.simplifyEdgeRouting, liveDrag, obstacles, layoutMode]);
+
+  const routedEdges = useMemo(() => {
+    if (list) return [];
+    const result: Array<{ edge: AggregatedEdge; d: string; labelX: number; labelY: number; labelClear: boolean }> = [];
+    for (const edge of culled.visibleEdges) {
+      const hit = routedEdgeById.get(edge.id);
+      if (hit) result.push(hit);
+    }
     return result;
-  }, [list, culled.visibleEdges, effectivePositions, layout.sizes, lod.simplifyEdgeRouting, liveDrag, obstacles, layoutMode]);
+  }, [list, culled.visibleEdges, routedEdgeById]);
 
   const visibleEdgeLabels = useMemo(() => {
     if (!lod.showEdgeLabels || liveDrag) return [];
@@ -1126,7 +1196,6 @@ export function GraphSurface({
       aria-label={list ? '图谱节点列表' : '记忆关系画布'}
       aria-describedby="graph-keyboard-help"
       onKeyDown={event => key(event)}
-      onWheel={onWheel}
       onMouseDown={onCanvasMouseDown}
       onContextMenu={ev => {
         if (list || groups || !onOpenContextMenu) return;

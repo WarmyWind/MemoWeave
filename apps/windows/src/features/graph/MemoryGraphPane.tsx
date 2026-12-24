@@ -34,7 +34,9 @@ import {
   type KbNodesChatContextPayload,
   type KbReorganizeMode,
   type KbUndoState,
+  type MemoryGraph,
 } from '../../bridge';
+import { InlineAlert } from '../../components/ui/InlineAlert';
 import { UiPopover } from '../../components/ui/Popover';
 import { UiSelect } from '../../components/ui/Select';
 import { UiSwitch } from '../../components/ui/Switch';
@@ -82,9 +84,41 @@ import type { GraphLayoutMode } from './layout';
 import { PersonDirectory } from './PersonDirectory';
 import { graphKinds as kinds } from './presentation';
 import { aggregateGraphEdges, simplifyGraphView } from './transform';
-import { useAsyncGraphLayout } from './useAsyncGraphLayout';
+import {
+  capGraphNodesForLayout,
+  MAX_GRAPH_LAYOUT_NODES,
+  useAsyncGraphLayout,
+} from './useAsyncGraphLayout';
 import './graph.css';
 import './graph-flagship.css';
+
+const EMPTY_GRAPH_NODES: readonly GraphNode[] = [];
+const EMPTY_GRAPH_EDGES: MemoryGraph['edges'] = [];
+
+export function buildGraphSnapshotDigest(snap: KbGraphSnapshot): string {
+  let h = 2166136261;
+  const mix = (text: string) => {
+    for (let i = 0; i < text.length; i += 1) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= 0x1e;
+    h = Math.imul(h, 16777619);
+  };
+  for (const n of snap.nodes) {
+    const upd = (n as { updated_ms?: number }).updated_ms ?? 0;
+    mix(
+      `${n.id}\x1f${n.kind}\x1f${n.label}\x1f${n.summary}\x1f${upd}\x1f${n.archived ? 1 : 0}\x1f${n.verified ? 1 : 0}\x1f${n.evidence_count}\x1f${n.matched ? 1 : 0}\x1f${n.project_id ?? ''}\x1f${n.time_label ?? ''}`,
+    );
+  }
+  for (const e of snap.edges) {
+    mix(`${e.id}\x1f${e.from}\x1f${e.to}\x1f${e.relation}\x1f${e.relation_label}\x1f${e.status}\x1f${e.count}`);
+  }
+  for (const mid of snap.matched_ids) {
+    mix(mid);
+  }
+  return `${snap.nodes.length}:${snap.edges.length}:${snap.total_active_nodes}:${snap.total_archived_nodes}:${snap.duplicate_groups_count}:${snap.matched_ids.length}:${h >>> 0}`;
+}
 
 type TopTab = 'canvas' | 'list' | 'people';
 type CanvasLayoutChoice = 'focus' | 'flow' | 'hierarchy' | 'cluster';
@@ -183,6 +217,7 @@ export function MemoryGraphPane({
   const [pinnedOffsets, setPinnedOffsets] = useState<PinnedOffsetsMap>(() => loadPinnedOffsets('focus'));
 
   const generation = useRef(0);
+  const lastSnapshotDigestRef = useRef('');
   const camera = useRef<GraphCamera | null>(null);
   const undoLockRef = useRef(false);
   const knownNodeLabelsRef = useRef<Map<string, string>>(new Map());
@@ -257,53 +292,102 @@ export function MemoryGraphPane({
     const ticket = ++generation.current;
     if (!connected || topTab === 'people') {
       if (!connected) {
+        lastSnapshotDigestRef.current = '';
         setSnapshot(null);
         setSelected(null);
         setSelectedIds(new Set());
       }
       return;
     }
+    let alive = true;
+    let inFlight = false;
+    let rerunPending = false;
+    let fetchSeq = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      if (!alive || ticket !== generation.current || inFlight) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!alive || ticket !== generation.current) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        void load();
+      }, 15000);
+    };
     async function load() {
+      if (!alive || ticket !== generation.current) return;
+      if (inFlight) {
+        rerunPending = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = undefined;
+      inFlight = true;
+      const seq = ++fetchSeq;
       try {
         const snap = await kbListGraph({
           query: debouncedQuery || null,
           archive_mode: archiveMode,
           include_unverified: showPending,
         });
-        if (ticket !== generation.current) return;
-        setSnapshot(snap);
-        for (const n of snap.nodes) {
-          if (n.id && n.label) knownNodeLabelsRef.current.set(n.id, n.label);
+        if (!alive || ticket !== generation.current || seq !== fetchSeq) return;
+        const digest = buildGraphSnapshotDigest(snap);
+        if (digest !== lastSnapshotDigestRef.current) {
+          lastSnapshotDigestRef.current = digest;
+          setSnapshot(snap);
+          for (const n of snap.nodes) {
+            if (n.id && n.label) knownNodeLabelsRef.current.set(n.id, n.label);
+          }
+          const existing = new Set(snap.nodes.map(n => n.id));
+          setSelected(cur => (cur && existing.has(cur) ? cur : null));
+          setSelectedIds(cur => {
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of cur) {
+              if (existing.has(id)) next.add(id);
+              else changed = true;
+            }
+            return changed ? next : cur;
+          });
         }
         setError('');
-        const existing = new Set(snap.nodes.map(n => n.id));
-        setSelected(cur => (cur && existing.has(cur) ? cur : null));
-        setSelectedIds(cur => {
-          let changed = false;
-          const next = new Set<string>();
-          for (const id of cur) {
-            if (existing.has(id)) next.add(id);
-            else changed = true;
-          }
-          return changed ? next : cur;
-        });
       } catch (e) {
-        if (ticket === generation.current) {
+        if (alive && ticket === generation.current && seq === fetchSeq) {
           setError(e instanceof Error ? e.message : '图谱暂时不可读取。');
         }
       } finally {
-        if (ticket === generation.current) {
-          timer = setTimeout(() => { if (!document.hidden) void load(); }, 15000);
+        inFlight = false;
+        if (alive && ticket === generation.current) {
+          if (rerunPending) {
+            rerunPending = false;
+            void load();
+          } else {
+            scheduleNext();
+          }
         }
       }
     }
-    const unsub = subscribeStateChange(['data', 'notifications'], () => { clearTimeout(timer); void load(); });
+    const triggerRefresh = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      void load();
+    };
+    const onVisibility = () => {
+      if (!document.hidden) triggerRefresh();
+    };
+    const unsub = subscribeStateChange(['data', 'notifications'], triggerRefresh);
+    document.addEventListener('visibilitychange', onVisibility);
     void load();
     return () => {
+      alive = false;
       generation.current++;
       clearTimeout(timer);
+      timer = undefined;
       unsub();
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [connected, topTab, debouncedQuery, archiveMode, showPending, refreshRevision, localRev]);
 
@@ -510,29 +594,66 @@ export function MemoryGraphPane({
     });
   }, [isList, simplified.nodes, simplified.edges, collapsedProjectIds, kbNodeMap]);
 
-  const nodes = collapsed.nodes;
+  const updatedMsById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const n of kbNodes) {
+      const rawUpd = (n as { updated_ms?: unknown }).updated_ms;
+      if (typeof rawUpd === 'number' && Number.isFinite(rawUpd)) {
+        map.set(n.id, rawUpd);
+      } else if (n.time_label) {
+        const parsed = Date.parse(n.time_label);
+        if (Number.isFinite(parsed)) map.set(n.id, parsed);
+      }
+    }
+    return map;
+  }, [kbNodes]);
+
+  const canvasCapped = useMemo(() => {
+    if (isList) {
+      return {
+        nodes: collapsed.nodes,
+        edges: collapsed.edges,
+        truncated: false,
+        totalCount: collapsed.nodes.length,
+      };
+    }
+    return capGraphNodesForLayout(collapsed.nodes, collapsed.edges, {
+      maxNodes: MAX_GRAPH_LAYOUT_NODES,
+      degreeById: totalRelationCounts,
+      updatedMsById,
+      pinnedIds: activeFocusSeeds ? new Set(activeFocusSeeds) : undefined,
+    });
+  }, [isList, collapsed.nodes, collapsed.edges, totalRelationCounts, updatedMsById, activeFocusSeeds]);
+
+  const nodes = canvasCapped.nodes;
   const visibleIds = useMemo(() => new Set(nodes.map(n => n.id)), [nodes]);
-  const edges = useMemo(() => collapsed.edges.filter(e => visibleIds.has(e.from) && visibleIds.has(e.to)), [collapsed.edges, visibleIds]);
+  const edges = useMemo(() => canvasCapped.edges.filter(e => visibleIds.has(e.from) && visibleIds.has(e.to)), [canvasCapped.edges, visibleIds]);
   const aggregatedEdges = useMemo(
     () =>
-      collapsedProjectIds.size > 0 && !isList
+      (collapsedProjectIds.size > 0 || canvasCapped.truncated) && !isList
         ? aggregateGraphEdges(visibleIds, edges)
         : simplified.aggregatedEdges.filter(e => visibleIds.has(e.from) && visibleIds.has(e.to)),
-    [collapsedProjectIds.size, isList, visibleIds, edges, simplified.aggregatedEdges],
+    [collapsedProjectIds.size, canvasCapped.truncated, isList, visibleIds, edges, simplified.aggregatedEdges],
   );
 
   const center = useMemo(
-    () => selectFocusCenterNodeId(nodes, edges, primaryFocusId),
-    [nodes, edges, primaryFocusId],
+    () => (isList ? undefined : selectFocusCenterNodeId(nodes, edges, primaryFocusId)),
+    [isList, nodes, edges, primaryFocusId],
   );
 
   const layoutMode: GraphLayoutMode = viewMode;
-  const { layout, computing: layoutComputing } = useAsyncGraphLayout(
-    nodes,
-    edges,
+  const { layout, computing: layoutComputing, error: layoutError } = useAsyncGraphLayout(
+    isList ? EMPTY_GRAPH_NODES : nodes,
+    isList ? EMPTY_GRAPH_EDGES : edges,
     center,
     layoutMode,
     canvasAspect,
+    !isList,
+  );
+
+  const graphScopeKey = useMemo(
+    () => `${archiveMode}:${filterKind}:${radarFilter}:${focusHops}:${activeFocusSeeds?.join(',') ?? 'core'}`,
+    [archiveMode, filterKind, radarFilter, focusHops, activeFocusSeeds],
   );
 
   // Load persisted pinned offsets whenever layoutMode changes
@@ -583,7 +704,7 @@ export function MemoryGraphPane({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (isEditableShortcutTarget(e.target) || isEditableShortcutTarget(document.activeElement)) return;
-      if (document.querySelector('[aria-modal="true"]')) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
 
       const undoAction = resolveUndoRedoShortcut(e);
       if (undoAction === 'undo' && undoState?.can_undo) {
@@ -711,27 +832,29 @@ export function MemoryGraphPane({
     }
   }, [selectedIds, batchActionBusy, triggerReload]);
 
-  const availableClusterHullCount = useMemo(() => {
-    if (isList || !nodes.length) return 0;
+  const computedClusterHulls = useMemo(() => {
+    if (isList || !nodes.length || (!showClusterHulls && !layoutMenuOpen && !exportOpen)) {
+      return null;
+    }
     const effectivePos = applyPinnedOffsets(layout.positions, pinnedOffsets, null);
     return computeClusterHulls(nodes, aggregatedEdges, effectivePos, layout.sizes, {
       kbNodesById: kbNodeMap,
       projectLabels: projectLabelByNode,
       excludeContaminatedHulls: layoutMode === 'hierarchy',
-    }).length;
-  }, [isList, nodes, aggregatedEdges, layout.positions, layout.sizes, pinnedOffsets, kbNodeMap, projectLabelByNode, layoutMode]);
-  const hasClusterHullsAvailable = availableClusterHullCount >= 2;
+    });
+  }, [isList, nodes, aggregatedEdges, showClusterHulls, layoutMenuOpen, exportOpen, layout.positions, layout.sizes, pinnedOffsets, kbNodeMap, projectLabelByNode, layoutMode]);
+  const hasClusterHullsAvailable = (computedClusterHulls?.length ?? 0) >= 2;
   const effectiveClusterHulls = showClusterHulls && hasClusterHullsAvailable;
 
-  const visualExportData = useMemo<GraphVisualExportInput | null>(() => {
+  const buildCurrentVisualExportData = useCallback((): GraphVisualExportInput | null => {
     if (!nodes.length) return null;
     const effectivePos = applyPinnedOffsets(layout.positions, pinnedOffsets, null);
     const exportHulls = effectiveClusterHulls && !isList
-      ? computeClusterHulls(nodes, aggregatedEdges, effectivePos, layout.sizes, {
+      ? (computedClusterHulls ?? computeClusterHulls(nodes, aggregatedEdges, effectivePos, layout.sizes, {
           kbNodesById: kbNodeMap,
           projectLabels: projectLabelByNode,
           excludeContaminatedHulls: layoutMode === 'hierarchy',
-        })
+        }))
       : [];
     return {
       nodes,
@@ -742,22 +865,28 @@ export function MemoryGraphPane({
       activePath,
       title: '织记 MemoWeave · 知识图谱',
     };
-  }, [nodes, aggregatedEdges, layout.positions, layout.sizes, pinnedOffsets, effectiveClusterHulls, isList, kbNodeMap, projectLabelByNode, layoutMode, activePath]);
+  }, [nodes, aggregatedEdges, layout.positions, layout.sizes, pinnedOffsets, effectiveClusterHulls, isList, computedClusterHulls, kbNodeMap, projectLabelByNode, layoutMode, activePath]);
+
+  const visualExportData = useMemo<GraphVisualExportInput | null>(
+    () => (exportOpen ? buildCurrentVisualExportData() : null),
+    [exportOpen, buildCurrentVisualExportData],
+  );
 
   const handleExportCanvasPng = useCallback(async () => {
-    if (!visualExportData) {
+    const data = buildCurrentVisualExportData();
+    if (!data) {
       toast.info('当前画布暂无可导出的节点');
       return;
     }
     try {
       const dark = typeof document !== 'undefined' && document.documentElement.dataset.appearanceMode === 'dark';
-      const built = buildGraphExportSvg({ ...visualExportData, dark });
+      const built = buildGraphExportSvg({ ...data, dark });
       await exportGraphPng(built.svg, built.width, built.height, 2);
       toast.success('已导出当前画布 2× 高清 PNG');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '导出画布 PNG 失败');
     }
-  }, [visualExportData]);
+  }, [buildCurrentVisualExportData]);
 
   // Batch & Context Menu Actions
   const handleStartChatFromNodes = useCallback(async (ids: string[]) => {
@@ -1308,12 +1437,41 @@ export function MemoryGraphPane({
           }}
         >
           <div className="graph-main-column">
+            {!isList && canvasCapped.truncated && (
+              <div
+                className="graph-truncation-banner"
+                data-testid="graph-truncation-banner"
+                style={{ padding: '6px 14px 0', flexShrink: 0 }}
+              >
+                <InlineAlert
+                  tone="info"
+                  role="status"
+                  message="已优先展示前 2,000 个核心节点，请通过筛选或搜索查看其余内容"
+                />
+              </div>
+            )}
+            {!isList && layoutError && (
+              <div
+                className="graph-layout-error-banner"
+                data-testid="graph-layout-error-banner"
+                style={{ padding: '6px 14px 0', flexShrink: 0 }}
+              >
+                <InlineAlert
+                  tone="warning"
+                  role="status"
+                  message="当前图谱布局计算遇到异常，已自动切换为安全状态，可切换节点列表查看全部内容。"
+                  actionLabel="切换节点列表"
+                  onAction={() => switchTab('list')}
+                />
+              </div>
+            )}
             <GraphSurface
               nodes={nodes}
               edges={aggregatedEdges}
               layout={layout}
               layoutMode={layoutMode}
               layoutComputing={layoutComputing}
+              scopeKey={graphScopeKey}
               zoom={zoom}
               center={center}
               selected={selected}

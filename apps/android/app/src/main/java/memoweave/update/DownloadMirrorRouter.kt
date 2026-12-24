@@ -1,23 +1,38 @@
 package memoweave.update
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayOutputStream
 import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Base64
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+data class VerifiedMirrorCatalog(
+    val updatedAt: String,
+    val updatedAtInstant: Instant,
+    val probeUrl: String?,
+    val nodes: List<MirrorNodeInfo>,
+)
 
 data class MirrorNodeInfo(
     val id: String,
@@ -129,14 +144,31 @@ object Ed25519ManifestVerifier {
         return Point(x, y, BigInteger.ONE, x.multiply(y).mod(P))
     }
 
+    private fun decodeFixedBytes(raw: String, expectedLen: Int): ByteArray? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.length == expectedLen * 2 &&
+            trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        ) {
+            return ByteArray(expectedLen) { i ->
+                trimmed.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }
+        val decoded = runCatching { Base64.getDecoder().decode(trimmed) }.getOrNull() ?: return null
+        return decoded.takeIf { it.size == expectedLen }
+    }
+
     fun canonicalPayload(version: String, sha256: String, url: String): ByteArray =
         "${version.trim()}\n${sha256.trim()}\n${url.trim()}".toByteArray(Charsets.UTF_8)
 
-    fun verifyBase64(pubKeyB64: String, version: String, sha256: String, url: String, sigB64: String): Boolean {
-        val pub = runCatching { Base64.getDecoder().decode(pubKeyB64.trim()) }.getOrNull() ?: return false
-        val sig = runCatching { Base64.getDecoder().decode(sigB64.trim()) }.getOrNull() ?: return false
-        return verify(pub, canonicalPayload(version, sha256, url), sig)
+    fun verifyMessageBase64(pubKeyB64: String, message: ByteArray, sigStr: String): Boolean {
+        val pub = decodeFixedBytes(pubKeyB64, 32) ?: return false
+        val sig = decodeFixedBytes(sigStr, 64) ?: return false
+        return verify(pub, message, sig)
     }
+
+    fun verifyBase64(pubKeyB64: String, version: String, sha256: String, url: String, sigB64: String): Boolean =
+        verifyMessageBase64(pubKeyB64, canonicalPayload(version, sha256, url), sigB64)
 
     fun verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
         if (publicKey.size != 32 || signature.size != 64) return false
@@ -164,13 +196,15 @@ object DownloadMirrorRouter {
     private const val PREFS_NAME = "memoweave-download-mirrors"
     private const val KEY_MODE = "mirror_mode"
     private const val KEY_CUSTOM_PREFIX = "custom_prefix"
-    private const val KEY_REMOTE_JSON = "remote_mirrors_json"
-    private const val KEY_REMOTE_FETCHED_MS = "remote_mirrors_fetched_ms"
-    private const val REMOTE_MIRRORS_URL =
+    internal const val KEY_REMOTE_JSON = "remote_mirrors_json"
+    internal const val KEY_REMOTE_FETCHED_MS = "remote_mirrors_fetched_ms"
+    internal const val REMOTE_MIRRORS_URL =
         "https://raw.githubusercontent.com/WarmyWind/MemoWeave/main/packaging/mirrors.json"
+    const val BUNDLED_UPDATED_AT = "2026-12-24T06:00:00Z"
     private const val PROBE_CACHE_TTL_MS = 30L * 60L * 1000L
     private const val REMOTE_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
     private const val DIRECT_FAST_PATH_MS = 650L
+    private const val MAX_REMOTE_MIRRORS_BYTES = 128 * 1024
 
     private val jsonParser = Json { ignoreUnknownKeys = true }
     @Volatile
@@ -237,9 +271,68 @@ object DownloadMirrorRouter {
         }
     }
 
-    fun parseMirrorsJson(rawJson: String): List<MirrorNodeInfo>? {
+    fun parseIsoTimestamp(raw: String?): Instant? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return runCatching { OffsetDateTime.parse(trimmed).toInstant() }.getOrNull()
+    }
+
+    fun canonicalizeJsonElement(element: JsonElement): String = buildString {
+        appendCanonicalJson(this, element)
+    }
+
+    private fun appendCanonicalJson(sb: StringBuilder, element: JsonElement) {
+        when (element) {
+            is JsonNull -> sb.append("null")
+            is JsonPrimitive -> sb.append(element.toString())
+            is JsonArray -> {
+                sb.append('[')
+                element.forEachIndexed { idx, item ->
+                    if (idx > 0) sb.append(',')
+                    appendCanonicalJson(sb, item)
+                }
+                sb.append(']')
+            }
+            is JsonObject -> {
+                sb.append('{')
+                element.entries.sortedBy { it.key }.forEachIndexed { idx, (key, value) ->
+                    if (idx > 0) sb.append(',')
+                    sb.append(JsonPrimitive(key).toString())
+                    sb.append(':')
+                    appendCanonicalJson(sb, value)
+                }
+                sb.append('}')
+            }
+        }
+    }
+
+    fun canonicalMirrorsPayload(root: JsonObject): ByteArray {
+        val unsigned = JsonObject(root.filterKeys { it != "signature" })
+        return canonicalizeJsonElement(unsigned).toByteArray(Charsets.UTF_8)
+    }
+
+    fun parseVerifiedMirrorsJson(
+        rawJson: String,
+        pubKeyB64: String = OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+        minUpdatedAt: String = BUNDLED_UPDATED_AT,
+    ): VerifiedMirrorCatalog? {
         val root = runCatching { jsonParser.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
-        val arr = root["nodes"]?.jsonArray ?: return null
+        val schemaVersion = root["schema_version"]?.jsonPrimitive?.intOrNull ?: return null
+        if (schemaVersion != 1) return null
+        val updatedAtRaw = root["updated_at"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val updatedAtInstant = parseIsoTimestamp(updatedAtRaw) ?: return null
+        val minInstant = parseIsoTimestamp(minUpdatedAt) ?: return null
+        // Enforce monotonic anti-rollback: reject any mirror catalog older than baseline.
+        if (updatedAtInstant.isBefore(minInstant)) return null
+
+        val signature = root["signature"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (signature.isEmpty()) return null
+        val canonicalBytes = canonicalMirrorsPayload(root)
+        if (!Ed25519ManifestVerifier.verifyMessageBase64(pubKeyB64, canonicalBytes, signature)) {
+            return null
+        }
+
+        val arr = runCatching { root["nodes"]?.jsonArray }.getOrNull() ?: return null
         val out = mutableListOf<MirrorNodeInfo>()
         val seen = mutableSetOf<String>()
         for (el in arr) {
@@ -261,8 +354,17 @@ object DownloadMirrorRouter {
         if (out.none { it.kind == "direct" }) {
             out.add(MirrorNodeInfo("github-direct", "GitHub 官方直连", "global", "direct", "", 100))
         }
-        return out.sortedBy { it.priority }
+        val probeUrl = root["probe_url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(::isGithubAcceleratableUrl)
+        return VerifiedMirrorCatalog(
+            updatedAt = updatedAtRaw,
+            updatedAtInstant = updatedAtInstant,
+            probeUrl = probeUrl,
+            nodes = out.sortedBy { it.priority },
+        )
     }
+
+    fun parseMirrorsJson(rawJson: String): List<MirrorNodeInfo>? =
+        parseVerifiedMirrorsJson(rawJson)?.nodes
 
     fun selectBestAutoNode(
         nodes: List<MirrorNodeInfo>,
@@ -313,46 +415,110 @@ object DownloadMirrorRouter {
 
     fun loadCatalog(context: Context, allowRemoteRefresh: Boolean = false): List<MirrorNodeInfo> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return loadCatalogFromPrefs(prefs, allowRemoteRefresh = allowRemoteRefresh)
+    }
+
+    internal fun loadCatalogFromPrefs(
+        prefs: SharedPreferences,
+        allowRemoteRefresh: Boolean = false,
+        pubKeyB64: String = OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+        bundledUpdatedAt: String = BUNDLED_UPDATED_AT,
+        nowMs: Long = System.currentTimeMillis(),
+        remoteFetcher: ((String) -> String?)? = null,
+    ): List<MirrorNodeInfo> {
         val cachedJson = prefs.getString(KEY_REMOTE_JSON, null)
-        val cachedAt = prefs.getLong(KEY_REMOTE_FETCHED_MS, 0L)
-        var nodes = cachedJson?.let(::parseMirrorsJson) ?: builtinNodes
-        val now = System.currentTimeMillis()
-        if (allowRemoteRefresh && (cachedAt <= 0L || now - cachedAt >= REMOTE_CACHE_TTL_MS)) {
-            refreshRemoteMirrors(nodes)?.let { (raw, parsed) ->
+        var cachedAt = prefs.getLong(KEY_REMOTE_FETCHED_MS, 0L)
+        val verifiedCached = cachedJson?.let {
+            parseVerifiedMirrorsJson(it, pubKeyB64 = pubKeyB64, minUpdatedAt = bundledUpdatedAt)
+        }
+        if (cachedJson != null && verifiedCached == null) {
+            // Immediately discard any unsigned, tampered, or rolled-back legacy cache.
+            prefs.edit()
+                .remove(KEY_REMOTE_JSON)
+                .remove(KEY_REMOTE_FETCHED_MS)
+                .apply()
+            cachedAt = 0L
+        }
+        var nodes = verifiedCached?.nodes ?: builtinNodes
+        val effectiveMinUpdatedAt = verifiedCached?.updatedAt ?: bundledUpdatedAt
+        if (allowRemoteRefresh && (cachedAt <= 0L || nowMs - cachedAt >= REMOTE_CACHE_TTL_MS)) {
+            refreshRemoteMirrors(
+                currentNodes = nodes,
+                pubKeyB64 = pubKeyB64,
+                minUpdatedAt = effectiveMinUpdatedAt,
+                fetcher = remoteFetcher ?: ::fetchRemoteMirrorsRaw,
+            )?.let { (raw, verified) ->
                 prefs.edit()
                     .putString(KEY_REMOTE_JSON, raw)
-                    .putLong(KEY_REMOTE_FETCHED_MS, now)
+                    .putLong(KEY_REMOTE_FETCHED_MS, nowMs)
                     .apply()
-                nodes = parsed
+                nodes = verified.nodes
             }
         }
         return nodes
     }
 
-    private fun refreshRemoteMirrors(currentNodes: List<MirrorNodeInfo>): Pair<String, List<MirrorNodeInfo>>? {
+    internal fun refreshRemoteMirrors(
+        currentNodes: List<MirrorNodeInfo>,
+        pubKeyB64: String = OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+        minUpdatedAt: String = BUNDLED_UPDATED_AT,
+        fetcher: (String) -> String? = ::fetchRemoteMirrorsRaw,
+    ): Pair<String, VerifiedMirrorCatalog>? {
         val attempts = buildList {
             for (n in currentNodes.take(4)) {
-                rewriteUrlForNode(REMOTE_MIRRORS_URL, n)?.let(::add)
+                rewriteUrlForNode(REMOTE_MIRRORS_URL, n)?.let { u ->
+                    if (!contains(u)) add(u)
+                }
             }
             if (!contains(REMOTE_MIRRORS_URL)) add(REMOTE_MIRRORS_URL)
         }
         for (url in attempts) {
-            runCatching {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 2_500
-                    readTimeout = 3_000
-                    requestMethod = "GET"
-                    setRequestProperty("Accept", "application/json")
+            val raw = runCatching { fetcher(url) }.getOrNull() ?: continue
+            val verified = parseVerifiedMirrorsJson(
+                rawJson = raw,
+                pubKeyB64 = pubKeyB64,
+                minUpdatedAt = minUpdatedAt,
+            )
+            if (verified != null) return raw to verified
+        }
+        return null
+    }
+
+    private fun fetchRemoteMirrorsRaw(initialUrl: String): String? {
+        var current = initialUrl
+        repeat(5) {
+            if (!current.startsWith("https://")) return null
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 2_500
+                readTimeout = 3_000
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                    if (!loc.startsWith("https://")) return null
+                    current = loc
+                    return@repeat
                 }
-                try {
-                    if (conn.responseCode in 200..299) {
-                        val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                        val parsed = parseMirrorsJson(raw)
-                        if (parsed != null) return raw to parsed
+                if (code !in 200..299) return null
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                var total = 0
+                conn.inputStream.use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_REMOTE_MIRRORS_BYTES) return null
+                        out.write(buf, 0, n)
                     }
-                } finally {
-                    conn.disconnect()
                 }
+                return out.toString(Charsets.UTF_8.name())
+            } finally {
+                conn.disconnect()
             }
         }
         return null

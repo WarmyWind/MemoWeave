@@ -204,7 +204,7 @@ fn accepted_portable_v2_upgrades_through_retention_v8_without_changing_import_by
             )
         })
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let retention = RetentionStore::new(
         upgraded.module_writer("LIF").unwrap(),
         upgraded.read_view(),

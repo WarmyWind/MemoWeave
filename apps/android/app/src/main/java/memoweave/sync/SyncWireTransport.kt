@@ -32,10 +32,32 @@ internal data class SyncHandshakeResult(
     val snapshot: SyncBody.ControlSnapshot,
 )
 
+class AmbiguousPairingHostException(
+    val candidates: List<DiscoveredDesktop>,
+    message: String,
+) : IllegalStateException(message)
+
 internal object SyncWireTransport {
+    private const val PINNED_SHORT_CODE_PREFIX = "memoweave-pinned-short:v1:"
     private val staticJson = Json { classDiscriminator = "kind"; ignoreUnknownKeys = false }
     private val clockFormatter = DateTimeFormatter.ofPattern("HH:mm")
     private val sixDigitRegex = Regex("^[0-9]{6}$")
+
+    fun formatFingerprintPrefix(sha256Hex: String?, prefixChars: Int = 16): String {
+        val clean = sha256Hex?.trim()?.uppercase().orEmpty()
+        if (clean.isEmpty()) return ""
+        return clean.take(prefixChars).chunked(4).joinToString(" ")
+    }
+
+    fun formatAmbiguousPairingHostsMessage(candidates: List<DiscoveredDesktop>): String {
+        val summary = candidates.take(2).joinToString("；") { host ->
+            val name = host.hostName.trim().ifEmpty { host.hostAddress }.take(18)
+            val fpShort = host.certificateSha256?.trim()?.uppercase()?.take(8).orEmpty()
+            if (fpShort.isNotEmpty()) "$name(${host.hostAddress} 指纹$fpShort)" else "$name(${host.hostAddress})"
+        }
+        val suffix = if (candidates.size > 2) "等${candidates.size}台" else ""
+        return "局域网发现 ${candidates.size} 台可配对电脑（$summary$suffix），请核对目标电脑或改用扫码配对"
+    }
 
     fun normalizeSixDigitCode(rawInput: String): String? {
         val sb = StringBuilder(rawInput.length)
@@ -52,18 +74,13 @@ internal object SyncWireTransport {
 
     fun isSixDigitPairingCode(rawInput: String): Boolean = normalizeSixDigitCode(rawInput) != null
 
-    fun resolveShortCodePairTarget(
+    fun verifyShortCodeCandidate(
+        candidate: DiscoveredDesktop,
         rawCode: String,
-        discovered: List<DiscoveredDesktop>,
         parseNumericIp: (String) -> InetAddress = { ipText -> InetAddresses.parseNumericAddress(ipText) },
     ): NativeSyncClient.Companion.ParsedPairPayload {
         val sixDigits = normalizeSixDigitCode(rawCode)
             ?: throw IllegalArgumentException("请输入 6 位数字同步码")
-        if (discovered.isEmpty()) {
-            throw IOException("未在局域网发现织记电脑端，请确认手机和电脑在同一 Wi-Fi 且电脑端已开启同步")
-        }
-        val candidate = LanDesktopDiscovery.selectPairingCandidate(discovered)
-            ?: throw IllegalStateException("已发现局域网电脑，但电脑端未广播配对证书；请升级电脑端或改用扫码/粘贴完整配对码")
         val endpoint = candidate.endpoint
         parseLanSocketAddress(endpoint, parseNumericIp)
         val certDer = candidate.certificateDer?.trim()
@@ -83,6 +100,72 @@ internal object SyncWireTransport {
             certificate = certDer,
             fingerprint = actualSha256,
             primaryDeviceId = candidate.hostDeviceId.trim().takeIf { it.isNotEmpty() },
+        )
+        return NativeSyncClient.Companion.ParsedPairPayload(host, cert, sixDigits)
+    }
+
+    fun resolveShortCodePairTarget(
+        rawCode: String,
+        discovered: List<DiscoveredDesktop>,
+        parseNumericIp: (String) -> InetAddress = { ipText -> InetAddresses.parseNumericAddress(ipText) },
+    ): NativeSyncClient.Companion.ParsedPairPayload {
+        val sixDigits = normalizeSixDigitCode(rawCode)
+            ?: throw IllegalArgumentException("请输入 6 位数字同步码")
+        if (discovered.isEmpty()) {
+            throw IOException("未在局域网发现织记电脑端，请确认手机和电脑在同一 Wi-Fi 且电脑端已开启同步")
+        }
+        val candidates = LanDesktopDiscovery.pairingCandidates(discovered)
+        if (candidates.isEmpty()) {
+            throw IllegalStateException("已发现局域网电脑，但电脑端未广播配对证书；请升级电脑端或改用扫码/粘贴完整配对码")
+        }
+        if (candidates.size > 1) {
+            throw AmbiguousPairingHostException(
+                candidates = candidates,
+                message = formatAmbiguousPairingHostsMessage(candidates),
+            )
+        }
+        return verifyShortCodeCandidate(candidates.single(), sixDigits, parseNumericIp)
+    }
+
+    fun encodePinnedShortCodePairing(
+        candidate: DiscoveredDesktop,
+        rawCode: String,
+        parseNumericIp: (String) -> InetAddress = { ipText -> InetAddresses.parseNumericAddress(ipText) },
+    ): String {
+        val verified = verifyShortCodeCandidate(candidate, rawCode, parseNumericIp)
+        val encEndpoint = java.net.URLEncoder.encode(verified.host.endpoint, Charsets.UTF_8.name())
+        val encPrimary = java.net.URLEncoder.encode(verified.host.primaryDeviceId.orEmpty(), Charsets.UTF_8.name())
+        return "$PINNED_SHORT_CODE_PREFIX$encEndpoint~${verified.token}~${verified.host.fingerprint}~${verified.host.certificate}~$encPrimary"
+    }
+
+    fun tryParsePinnedShortCodePairing(
+        rawInput: String,
+        parseNumericIp: (String) -> InetAddress = { ipText -> InetAddresses.parseNumericAddress(ipText) },
+    ): NativeSyncClient.Companion.ParsedPairPayload? {
+        val trimmed = rawInput.trim()
+        if (!trimmed.startsWith(PINNED_SHORT_CODE_PREFIX)) return null
+        val parts = trimmed.removePrefix(PINNED_SHORT_CODE_PREFIX).split('~')
+        require(parts.size == 5) { "已选电脑配对信息不完整" }
+        val endpoint = java.net.URLDecoder.decode(parts[0], Charsets.UTF_8.name())
+        val sixDigits = normalizeSixDigitCode(parts[1])
+            ?: throw IllegalArgumentException("请输入 6 位数字同步码")
+        val expectedSha256 = parts[2].trim().lowercase()
+        val certDer = parts[3].trim()
+        val primaryDeviceId = java.net.URLDecoder.decode(parts[4], Charsets.UTF_8.name()).trim().takeIf { it.isNotEmpty() }
+        parseLanSocketAddress(endpoint, parseNumericIp)
+        val cert = try {
+            Base64.getUrlDecoder().decode(certDer)
+        } catch (_: IllegalArgumentException) {
+            throw IllegalArgumentException("电脑端证书编码格式无效")
+        }
+        require(cert.isNotEmpty() && cert.size <= 8192) { "证书格式无效" }
+        val actualSha256 = PinnedChannel.fingerprint(cert)
+        require(actualSha256 == expectedSha256) { "证书指纹校验不通过" }
+        val host = PairedHost(
+            endpoint = endpoint,
+            certificate = certDer,
+            fingerprint = actualSha256,
+            primaryDeviceId = primaryDeviceId,
         )
         return NativeSyncClient.Companion.ParsedPairPayload(host, cert, sixDigits)
     }

@@ -9,7 +9,9 @@ use crate::{
         upsert_idempotent_edge, upsert_idempotent_node,
     },
     kb_store::{KbStore, StoredKbNode, now_ms},
-    native_batch::{BatchStaging, FrozenBatch, validate_local_directory},
+    native_batch::{
+        BatchStaging, FrozenBatch, clean_display_path, validate_local_directory, verbatim_fs_path,
+    },
     profile::LocalProfile,
 };
 use memoweave_desktop::{
@@ -52,19 +54,8 @@ struct StoredTrackedFile {
     mtime_ms: i64,
 }
 
-fn clean_display_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{stripped}")
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        stripped.to_owned()
-    } else {
-        raw.into_owned()
-    }
-}
-
 fn read_mtime_ms(path: &Path) -> i64 {
-    std::fs::symlink_metadata(path)
+    std::fs::symlink_metadata(verbatim_fs_path(path))
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -459,46 +450,102 @@ fn sync_incremental_kg(
     Ok((nodes_updated, edges_updated))
 }
 
-fn enqueue_new_parseable_docs(
-    profile: &Arc<LocalProfile>,
-    batch_staging: &BatchStaging,
-    imports: &Arc<DesktopImports>,
-    candidates: &[&TrackedFileSnapshot],
-) -> u32 {
-    if candidates.is_empty() || !imports.ready() {
-        return 0;
+#[derive(Debug, Default)]
+struct EnqueueOutcome {
+    queued_for_parse: u32,
+    accepted_rel_paths: BTreeSet<String>,
+}
+
+fn watched_per_file_max_bytes_for_ext(ext: &str) -> u64 {
+    match ext {
+        "png" | "jpg" | "jpeg" => 6 * 1024 * 1024,
+        "wav" | "mp3" | "flac" | "ogg" => WATCHED_PER_FILE_MAX_BYTES,
+        _ => 16 * 1024 * 1024,
     }
-    let mut selected_paths: Vec<PathBuf> = Vec::new();
+}
+
+fn is_parse_eligible(f: &TrackedFileSnapshot) -> bool {
+    f.is_parseable
+        && !f.is_large
+        && is_native_batch_ext(&f.ext)
+        && f.size_bytes > 0
+        && f.size_bytes <= watched_per_file_max_bytes_for_ext(&f.ext)
+}
+
+fn select_parse_candidates<'a>(
+    candidates: &[&'a TrackedFileSnapshot],
+) -> Vec<&'a TrackedFileSnapshot> {
+    let mut selected = Vec::new();
     let mut queued_bytes = 0u64;
-    for f in candidates {
-        if !f.is_parseable || f.is_large || !is_native_batch_ext(&f.ext) {
+    for &f in candidates {
+        if !is_parse_eligible(f) {
             continue;
         }
-        if f.size_bytes == 0 || f.size_bytes > WATCHED_PER_FILE_MAX_BYTES {
-            continue;
-        }
-        if selected_paths.len() >= WATCHED_PARSE_MAX_FILES
+        if selected.len() >= WATCHED_PARSE_MAX_FILES
             || queued_bytes.saturating_add(f.size_bytes) > WATCHED_PARSE_MAX_BYTES
         {
             break;
         }
         let pb = PathBuf::from(&f.abs_path);
-        if pb.is_file() {
+        if verbatim_fs_path(&pb).is_file() {
             queued_bytes = queued_bytes.saturating_add(f.size_bytes);
-            selected_paths.push(pb);
+            selected.push(f);
         }
     }
-    if selected_paths.is_empty() {
-        return 0;
+    selected
+}
+
+fn enqueue_new_parseable_docs(
+    profile: &Arc<LocalProfile>,
+    batch_staging: &BatchStaging,
+    imports: &Arc<DesktopImports>,
+    candidates: &[&TrackedFileSnapshot],
+) -> EnqueueOutcome {
+    if candidates.is_empty() || !imports.ready() {
+        return EnqueueOutcome::default();
     }
-    let Ok(frozen) = FrozenBatch::from_files(&selected_paths) else {
-        return 0;
+    let selected = select_parse_candidates(candidates);
+    if selected.is_empty() {
+        return EnqueueOutcome::default();
+    }
+    let mut selected_paths: Vec<PathBuf> = Vec::with_capacity(selected.len());
+    let mut path_to_rel: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for f in &selected {
+        let pb = PathBuf::from(&f.abs_path);
+        path_to_rel.insert(pb.clone(), f.rel_path.clone());
+        selected_paths.push(pb);
+    }
+    let frozen = match FrozenBatch::from_files(&selected_paths) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!(
+                "watched_folders: FrozenBatch::from_files failed (files={}): [{}] {}",
+                selected_paths.len(),
+                err.code,
+                err.message
+            );
+            return EnqueueOutcome::default();
+        }
     };
     if frozen.preview.files.is_empty() {
-        return 0;
+        return EnqueueOutcome::default();
     }
-    let Ok(staged) = batch_staging.stage(frozen) else {
-        return 0;
+    let accepted_rel_paths: BTreeSet<String> = frozen
+        .accepted_paths()
+        .iter()
+        .filter_map(|p| path_to_rel.get(p).cloned())
+        .collect();
+    let staged = match batch_staging.stage(frozen) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "watched_folders: batch_staging.stage failed (files={}): [{}] {}",
+                selected_paths.len(),
+                err.code,
+                err.message
+            );
+            return EnqueueOutcome::default();
+        }
     };
     let policy_epoch = profile
         .policy()
@@ -506,10 +553,20 @@ fn enqueue_new_parseable_docs(
         .map(|s| s.epochs.policy)
         .unwrap_or(1);
     match imports.adopt_batch(batch_staging, staged.id, ImportUse::Background, policy_epoch) {
-        Ok(batch) => batch.items.len() as u32,
-        Err(_) => {
+        Ok(batch) => EnqueueOutcome {
+            queued_for_parse: batch.items.len() as u32,
+            accepted_rel_paths,
+        },
+        Err(err) => {
+            eprintln!(
+                "watched_folders: adopt_batch failed (staged={}, files={}): [{}] {}",
+                staged.id,
+                selected_paths.len(),
+                err.code,
+                err.message
+            );
             let _ = batch_staging.discard(staged.id);
-            0
+            EnqueueOutcome::default()
         }
     }
 }
@@ -628,6 +685,24 @@ impl DesktopRoot {
         &self,
         target_id: Option<&str>,
     ) -> Result<DesktopView, UiError> {
+        self.scan_watched_folder_with_enqueuer(target_id, |candidates| {
+            enqueue_new_parseable_docs(
+                self.profile(),
+                self.batch_staging_ref(),
+                self.imports_ref(),
+                candidates,
+            )
+        })
+    }
+
+    fn scan_watched_folder_with_enqueuer<F>(
+        &self,
+        target_id: Option<&str>,
+        mut enqueuer: F,
+    ) -> Result<DesktopView, UiError>
+    where
+        F: FnMut(&[&TrackedFileSnapshot]) -> EnqueueOutcome,
+    {
         if !self.profile().memory_allowed(Stage::Persist) {
             return Err(error(
                 "memory_disabled",
@@ -652,9 +727,69 @@ impl DesktopRoot {
         for folder in targets {
             let ts = now_ms();
             let folder_path = Path::new(&folder.path);
-            let canonical = validate_local_directory(folder_path)?;
+            let canonical = match validate_local_directory(folder_path) {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!(
+                        "watched_folders: skipping unavailable directory '{}' ({}): [{}] {}",
+                        folder.name, folder.path, err.code, err.message
+                    );
+                    results.push(WatchedFolderScanSummary {
+                        folder_id: folder.id,
+                        name: folder.name.clone(),
+                        path: folder.path.clone(),
+                        added: 0,
+                        modified: 0,
+                        removed: 0,
+                        unchanged: 0,
+                        total_tracked_files: folder.total_tracked_files,
+                        kg_nodes_updated: 0,
+                        kg_edges_updated: 0,
+                        queued_for_parse: 0,
+                        scanned_at_ms: ts,
+                        added_paths: Vec::new(),
+                        modified_paths: Vec::new(),
+                        removed_paths: Vec::new(),
+                        summary: format!(
+                            "目录「{}」暂不可访问（可能已移动、删除或未连接存储设备），已跳过本次扫描。",
+                            folder.name
+                        ),
+                    });
+                    continue;
+                }
+            };
             let (root_path_key, root_name, current_files) =
-                collect_folder_snapshot(&canonical, folder.large_file_threshold_mb)?;
+                match collect_folder_snapshot(&canonical, folder.large_file_threshold_mb) {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        eprintln!(
+                            "watched_folders: skipping failed snapshot '{}' ({}): [{}] {}",
+                            folder.name, folder.path, err.code, err.message
+                        );
+                        results.push(WatchedFolderScanSummary {
+                            folder_id: folder.id,
+                            name: folder.name.clone(),
+                            path: folder.path.clone(),
+                            added: 0,
+                            modified: 0,
+                            removed: 0,
+                            unchanged: 0,
+                            total_tracked_files: folder.total_tracked_files,
+                            kg_nodes_updated: 0,
+                            kg_edges_updated: 0,
+                            queued_for_parse: 0,
+                            scanned_at_ms: ts,
+                            added_paths: Vec::new(),
+                            modified_paths: Vec::new(),
+                            removed_paths: Vec::new(),
+                            summary: format!(
+                                "目录「{}」暂不可访问（扫描时读取失败），已跳过本次扫描。",
+                                folder.name
+                            ),
+                        });
+                        continue;
+                    }
+                };
             let prev_files = load_tracked_files(kb, &folder.id)?;
 
             let mut curr_rel_set: BTreeSet<String> = BTreeSet::new();
@@ -696,21 +831,42 @@ impl DesktopRoot {
                 ts,
             )?;
 
-            let queued_for_parse = if folder.auto_parse_new && !changed_refs.is_empty() {
-                enqueue_new_parseable_docs(
-                    self.profile(),
-                    self.batch_staging_ref(),
-                    self.imports_ref(),
-                    &changed_refs,
-                )
+            let enqueue_outcome = if folder.auto_parse_new && !changed_refs.is_empty() {
+                enqueuer(&changed_refs)
             } else {
-                0
+                EnqueueOutcome::default()
             };
+            let queued_for_parse = enqueue_outcome.queued_for_parse;
+
+            // Only commit `(size_bytes, mtime_ms)` into `kbg_watched_folder_files` for:
+            // - any file when `auto_parse_new` is false;
+            // - non-parse-eligible files (oversized / non-native ext / empty / non-parseable);
+            // - parse-eligible files that were ACTUALLY accepted into `adopt_batch`.
+            // Capped (>64 files / >64 MiB), locked, or busy-failed parseable files stay
+            // uncommitted so the very next scan automatically picks them up and retries!
+            let committed_refs: Vec<&TrackedFileSnapshot> = changed_refs
+                .iter()
+                .copied()
+                .filter(|f| {
+                    !folder.auto_parse_new
+                        || !is_parse_eligible(f)
+                        || enqueue_outcome.accepted_rel_paths.contains(&f.rel_path)
+                })
+                .collect();
+            let deferred_parse_count =
+                changed_refs.len().saturating_sub(committed_refs.len()) as u32;
+            let committed_set: BTreeSet<&str> =
+                committed_refs.iter().map(|f| f.rel_path.as_str()).collect();
+            let committed_added = added_files
+                .iter()
+                .filter(|f| committed_set.contains(f.rel_path.as_str()))
+                .count();
 
             let added_count = added_files.len() as u32;
             let modified_count = modified_files.len() as u32;
             let removed_count = removed_paths.len() as u32;
-            let total_tracked = current_files.len() as u32;
+            let total_tracked =
+                (prev_files.len().saturating_sub(removed_paths.len()) + committed_added) as u32;
 
             kb.commit_kbg(
                 "watched_folder_scan",
@@ -722,7 +878,7 @@ impl DesktopRoot {
                             rusqlite::params![folder.id, rel],
                         )?;
                     }
-                    for f in &changed_refs {
+                    for f in &committed_refs {
                         tx.execute(
                             "INSERT INTO kbg_watched_folder_files(folder_id,rel_path,size_bytes,mtime_ms,category,project_title,updated_at)
                              VALUES(?1,?2,?3,?4,?5,?6,?7)
@@ -755,6 +911,7 @@ impl DesktopRoot {
                         "added": added_count,
                         "modified": modified_count,
                         "removed": removed_count,
+                        "deferred_parse": deferred_parse_count,
                     }))
                 },
             )?;
@@ -765,6 +922,13 @@ impl DesktopRoot {
                     root_name, total_tracked
                 )
             } else {
+                let mut parse_suffix = String::new();
+                if queued_for_parse > 0 {
+                    parse_suffix.push_str(&format!("，已入队解析 {} 份文档", queued_for_parse));
+                }
+                if deferred_parse_count > 0 {
+                    parse_suffix.push_str(&format!("，另有 {} 份待下次扫描继续解析", deferred_parse_count));
+                }
                 format!(
                     "目录「{}」增量同步完成：新增 {}、修改 {}、移除 {}，更新 {} 个知识节点与 {} 条边{}。",
                     root_name,
@@ -773,11 +937,7 @@ impl DesktopRoot {
                     removed_count,
                     kg_nodes_updated,
                     kg_edges_updated,
-                    if queued_for_parse > 0 {
-                        format!("，已入队解析 {} 份文档", queued_for_parse)
-                    } else {
-                        String::new()
-                    }
+                    parse_suffix,
                 )
             };
 
@@ -938,6 +1098,249 @@ mod tests {
         assert!(
             watch_root.join("调账专项\\初版方案.md").is_file(),
             "removing a watched folder MUST NEVER delete user files"
+        );
+    }
+
+    #[test]
+    fn watched_folder_caps_at_64_files_and_rolls_remaining_into_second_scan_without_drop() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let watch_tmp = tempfile::tempdir().unwrap();
+        let watch_root = watch_tmp.path().join("批量监听目录");
+        let sub_dir = watch_root.join("项目资料");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+        let DesktopView::MemorySettings { settings } =
+            ask(&root, DesktopAction::GetMemorySettings {}).unwrap()
+        else {
+            panic!();
+        };
+        ask(
+            &root,
+            DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: settings.policy_revision,
+            },
+        )
+        .unwrap();
+
+        // Add empty watched folder with `auto_parse_new = true`.
+        let DesktopView::WatchedFolders { folders } = ask(
+            &root,
+            DesktopAction::AddWatchedFolder {
+                path: watch_root.to_string_lossy().into_owned(),
+                auto_parse_new: Some(true),
+                large_file_threshold_mb: Some(10),
+            },
+        )
+        .unwrap()
+        else {
+            panic!();
+        };
+        let fid = folders[0].id.clone();
+
+        // Drop 70 distinct parseable markdown files (> WATCHED_PARSE_MAX_FILES = 64).
+        for i in 0..70 {
+            std::fs::write(
+                sub_dir.join(format!("note_{i:03}.md")),
+                format!("第 {i:03} 份监听增量文档正文内容"),
+            )
+            .unwrap();
+        }
+
+        // Helper mimicking production `enqueue_new_parseable_docs` using the REAL
+        // `select_parse_candidates` + `FrozenBatch::from_files` path.
+        let freeze_and_accept = |candidates: &[&TrackedFileSnapshot]| -> EnqueueOutcome {
+            let selected = select_parse_candidates(candidates);
+            if selected.is_empty() {
+                return EnqueueOutcome::default();
+            }
+            let mut paths = Vec::with_capacity(selected.len());
+            let mut path_to_rel = BTreeMap::new();
+            for f in &selected {
+                let pb = PathBuf::from(&f.abs_path);
+                path_to_rel.insert(pb.clone(), f.rel_path.clone());
+                paths.push(pb);
+            }
+            let Ok(frozen) = FrozenBatch::from_files(&paths) else {
+                return EnqueueOutcome::default();
+            };
+            let accepted_rel_paths: BTreeSet<String> = frozen
+                .accepted_paths()
+                .iter()
+                .filter_map(|p| path_to_rel.get(p).cloned())
+                .collect();
+            EnqueueOutcome {
+                queued_for_parse: frozen.preview.files.len() as u32,
+                accepted_rel_paths,
+            }
+        };
+
+        // Scan 1: capped at 64 files; remaining 6 MUST stay uncommitted!
+        let DesktopView::WatchedFolderScanResult { results: s1 } = root
+            .scan_watched_folder_with_enqueuer(Some(&fid), freeze_and_accept)
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(s1[0].added, 70);
+        assert_eq!(s1[0].queued_for_parse, 64);
+        assert_eq!(s1[0].total_tracked_files, 64);
+        assert!(
+            s1[0].summary.contains("另有 6 份待下次扫描继续解析"),
+            "summary should note 6 deferred files: {}",
+            s1[0].summary
+        );
+
+        // Scan 2: automatically picks up files #65..#70 without permanently skipping them!
+        let DesktopView::WatchedFolderScanResult { results: s2 } = root
+            .scan_watched_folder_with_enqueuer(Some(&fid), freeze_and_accept)
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(s2[0].unchanged, 64);
+        assert_eq!(s2[0].added, 6);
+        assert_eq!(s2[0].queued_for_parse, 6);
+        assert_eq!(s2[0].total_tracked_files, 70);
+
+        // Scan 3: all 70 files are now cleanly committed and unchanged!
+        let DesktopView::WatchedFolderScanResult { results: s3 } = root
+            .scan_watched_folder_with_enqueuer(Some(&fid), freeze_and_accept)
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(s3[0].added, 0);
+        assert_eq!(s3[0].modified, 0);
+        assert_eq!(s3[0].unchanged, 70);
+        assert_eq!(s3[0].total_tracked_files, 70);
+
+        // Locked-file & busy-failure retry check:
+        let locked_path = sub_dir.join("locked_doc.md");
+        let ok_path = sub_dir.join("unlocked_doc.md");
+        std::fs::write(&locked_path, "被占用待解锁文档内容").unwrap();
+        std::fs::write(&ok_path, "可直接解析文档内容").unwrap();
+
+        // Hold an exclusive lock on `locked_doc.md` so `SelectedImport::open_within` fails for it.
+        let lock_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        let DesktopView::WatchedFolderScanResult { results: s4 } = root
+            .scan_watched_folder_with_enqueuer(Some(&fid), freeze_and_accept)
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(s4[0].added, 2);
+        assert_eq!(s4[0].queued_for_parse, 1);
+        assert_eq!(s4[0].total_tracked_files, 71);
+        drop(lock_guard);
+
+        // Simulate busy/failed adopt_batch (returns empty EnqueueOutcome): locked_doc must STAY uncommitted.
+        let DesktopView::WatchedFolderScanResult { results: s5 } = root
+            .scan_watched_folder_with_enqueuer(Some(&fid), |_| EnqueueOutcome::default())
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(s5[0].added, 1);
+        assert_eq!(s5[0].queued_for_parse, 0);
+        assert_eq!(s5[0].total_tracked_files, 71);
+
+        // Once idle & unlocked, Scan 6 picks up and commits `locked_doc.md`!
+        let DesktopView::WatchedFolderScanResult { results: s6 } = root
+            .scan_watched_folder_with_enqueuer(Some(&fid), freeze_and_accept)
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(s6[0].added, 1);
+        assert_eq!(s6[0].queued_for_parse, 1);
+        assert_eq!(s6[0].total_tracked_files, 72);
+    }
+
+    #[test]
+    fn watched_folder_scan_continues_healthy_folder_when_another_folder_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("待拔出移动盘目录");
+        let healthy_dir = tmp.path().join("正常本地项目库");
+        std::fs::create_dir_all(missing_dir.join("专项A")).unwrap();
+        std::fs::create_dir_all(healthy_dir.join("专项B")).unwrap();
+        std::fs::write(missing_dir.join("专项A\\旧文档.md"), "旧文档内容").unwrap();
+        std::fs::write(healthy_dir.join("专项B\\基线文档.md"), "基线文档内容").unwrap();
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+        let DesktopView::MemorySettings { settings } =
+            ask(&root, DesktopAction::GetMemorySettings {}).unwrap()
+        else {
+            panic!();
+        };
+        ask(
+            &root,
+            DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: settings.policy_revision,
+            },
+        )
+        .unwrap();
+
+        for p in [&missing_dir, &healthy_dir] {
+            ask(
+                &root,
+                DesktopAction::AddWatchedFolder {
+                    path: p.to_string_lossy().into_owned(),
+                    auto_parse_new: Some(false),
+                    large_file_threshold_mb: Some(10),
+                },
+            )
+            .unwrap();
+        }
+
+        // Remove the first directory (simulating unplugged drive or deleted folder)
+        // and add a new document to the healthy second folder.
+        std::fs::remove_dir_all(&missing_dir).unwrap();
+        std::fs::write(healthy_dir.join("专项B\\新增纪要.md"), "新增健康目录文档").unwrap();
+
+        let DesktopView::WatchedFolderScanResult { results } = ask(
+            &root,
+            DesktopAction::ScanWatchedFolder { id: None },
+        )
+        .unwrap()
+        else {
+            panic!("expected WatchedFolderScanResult even when one folder is missing");
+        };
+        assert_eq!(results.len(), 2);
+
+        let missing_res = results
+            .iter()
+            .find(|r| r.name == "待拔出移动盘目录")
+            .expect("missing folder should still report a calm per-folder summary");
+        assert!(
+            missing_res.summary.contains("暂不可访问"),
+            "missing folder summary should calmly note unavailability: {}",
+            missing_res.summary
+        );
+        assert_eq!(missing_res.added, 0);
+
+        let healthy_res = results
+            .iter()
+            .find(|r| r.name == "正常本地项目库")
+            .expect("healthy folder must still be scanned");
+        assert_eq!(healthy_res.added, 1);
+        assert_eq!(healthy_res.total_tracked_files, 2);
+
+        let kb = root.kb_store_for_test();
+        let nodes = kb.list_nodes(false).unwrap();
+        assert!(
+            nodes.iter().any(|n| n.title == "新增纪要.md"),
+            "healthy folder incremental KG update must succeed despite missing sibling folder"
         );
     }
 }

@@ -2,8 +2,11 @@ package memoweave.sync
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -11,6 +14,19 @@ import java.util.concurrent.TimeUnit
 
 internal interface CancellableHandle {
     fun cancel()
+}
+
+/**
+ * Returns true strictly for a usable non-loopback site-local / private IPv4 address
+ * (RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), rejecting 127.x loopback,
+ * 169.254.x link-local APIPA, 0.0.0.0, multicast, and non-IPv4 addresses.
+ */
+internal fun isUsableLanIpv4Address(address: InetAddress): Boolean {
+    if (address !is Inet4Address) return false
+    if (address.isLoopbackAddress || address.isAnyLocalAddress || address.isLinkLocalAddress || address.isMulticastAddress) {
+        return false
+    }
+    return address.isSiteLocalAddress
 }
 
 /**
@@ -25,47 +41,112 @@ internal class LanReconnectController(
     private val onReconnectReady: () -> Unit,
 ) {
     private val lock = Any()
+    private var currentWifiNetworkKey: String? = null
     private var activeWifiNetworkKey: String? = null
+    private var ipv4ReadyNetworkKey: String? = null
     private var pendingHandle: CancellableHandle? = null
     private var pendingSeq: Long = 0L
     private var lastTriggerAtMs: Long = Long.MIN_VALUE
 
     /**
      * Records the current default network state without triggering an immediate sync
-     * (prevents spurious reconnect triggers on initial callback registration when already on Wi-Fi).
+     * (prevents spurious reconnect triggers on initial callback registration when already on Wi-Fi
+     * with a valid private IPv4 lease). If Wi-Fi is still awaiting DHCP IPv4 (`hasPrivateIpv4 = false`),
+     * `activeWifiNetworkKey` is NOT latched so arrival of IPv4 triggers reconnect cleanly.
      */
-    fun seedInitialState(networkKey: String?, hasWifi: Boolean) {
+    fun seedInitialState(networkKey: String?, hasWifi: Boolean, hasPrivateIpv4: Boolean = true) {
         synchronized(lock) {
-            activeWifiNetworkKey = if (hasWifi) networkKey else null
+            if (hasWifi && networkKey != null) {
+                currentWifiNetworkKey = networkKey
+                ipv4ReadyNetworkKey = if (hasPrivateIpv4) networkKey else null
+                activeWifiNetworkKey = if (hasPrivateIpv4) networkKey else null
+            } else {
+                currentWifiNetworkKey = null
+                ipv4ReadyNetworkKey = null
+                activeWifiNetworkKey = null
+            }
         }
     }
 
-    fun onNetworkCapabilitiesObserved(networkKey: String, hasWifi: Boolean) {
-        val shouldSchedule: Boolean
-        val scheduledSeq: Long
+    fun onNetworkCapabilitiesObserved(
+        networkKey: String,
+        hasWifi: Boolean,
+        hasPrivateIpv4: Boolean? = null,
+    ) {
         synchronized(lock) {
             if (!hasWifi) {
+                currentWifiNetworkKey = null
+                ipv4ReadyNetworkKey = null
                 activeWifiNetworkKey = null
                 pendingSeq++
                 pendingHandle?.cancel()
                 pendingHandle = null
                 return
             }
-            val previousKey = activeWifiNetworkKey
-            activeWifiNetworkKey = networkKey
-            // Trigger on offline/cellular -> Wi-Fi OR Wi-Fi SSID/network handoff (different Network handle).
-            shouldSchedule = previousKey == null || previousKey != networkKey
-            if (!shouldSchedule) return
-            pendingHandle?.cancel()
-            scheduledSeq = ++pendingSeq
-            pendingHandle = scheduleTask(debounceMs) {
-                fireIfStillPending(scheduledSeq)
+            currentWifiNetworkKey = networkKey
+            if (hasPrivateIpv4 == true) {
+                ipv4ReadyNetworkKey = networkKey
             }
+            val ipv4Ready = when (hasPrivateIpv4) {
+                null -> true
+                true -> true
+                false -> ipv4ReadyNetworkKey == networkKey
+            }
+            if (!ipv4Ready) {
+                // Slow DHCP: TRANSPORT_WIFI arrived before a usable private IPv4 lease.
+                // Do not latch activeWifiNetworkKey yet so onLinkPropertiesObserved triggers cleanly once IPv4 arrives!
+                if (activeWifiNetworkKey != null) {
+                    activeWifiNetworkKey = null
+                    pendingSeq++
+                    pendingHandle?.cancel()
+                    pendingHandle = null
+                }
+                return
+            }
+            latchAndScheduleLocked(networkKey)
+        }
+    }
+
+    fun onLinkPropertiesObserved(networkKey: String, hasPrivateIpv4: Boolean) {
+        synchronized(lock) {
+            if (!hasPrivateIpv4) {
+                if (ipv4ReadyNetworkKey == networkKey) ipv4ReadyNetworkKey = null
+                if (activeWifiNetworkKey == networkKey) {
+                    activeWifiNetworkKey = null
+                    pendingSeq++
+                    pendingHandle?.cancel()
+                    pendingHandle = null
+                }
+                return
+            }
+            ipv4ReadyNetworkKey = networkKey
+            if (currentWifiNetworkKey == networkKey) {
+                latchAndScheduleLocked(networkKey)
+            }
+        }
+    }
+
+    private fun latchAndScheduleLocked(networkKey: String) {
+        val previousKey = activeWifiNetworkKey
+        activeWifiNetworkKey = networkKey
+        // Trigger on offline/cellular -> Wi-Fi, IPv4 arrival after slow DHCP, OR Wi-Fi SSID/network handoff.
+        val shouldSchedule = previousKey == null || previousKey != networkKey
+        if (!shouldSchedule) return
+        pendingHandle?.cancel()
+        val scheduledSeq = ++pendingSeq
+        pendingHandle = scheduleTask(debounceMs) {
+            fireIfStillPending(scheduledSeq)
         }
     }
 
     fun onNetworkLost(networkKey: String?) {
         synchronized(lock) {
+            if (networkKey == null || currentWifiNetworkKey == networkKey) {
+                currentWifiNetworkKey = null
+            }
+            if (networkKey == null || ipv4ReadyNetworkKey == networkKey) {
+                ipv4ReadyNetworkKey = null
+            }
             if (networkKey == null || activeWifiNetworkKey == networkKey) {
                 activeWifiNetworkKey = null
                 pendingSeq++
@@ -77,6 +158,8 @@ internal class LanReconnectController(
 
     fun reset() {
         synchronized(lock) {
+            currentWifiNetworkKey = null
+            ipv4ReadyNetworkKey = null
             activeWifiNetworkKey = null
             pendingSeq++
             pendingHandle?.cancel()
@@ -156,6 +239,11 @@ object LanReconnectMonitor {
 
     fun unregister() = release()
 
+    private fun hasUsableLanIpv4(linkProperties: LinkProperties?): Boolean {
+        val addresses = linkProperties?.linkAddresses ?: return false
+        return addresses.any { linkAddress -> isUsableLanIpv4Address(linkAddress.address) }
+    }
+
     private fun registerLocked(app: Context) {
         val cm = runCatching { app.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
         val ctrl = LanReconnectController(
@@ -177,7 +265,8 @@ object LanReconnectMonitor {
             val currentNet = cm.activeNetwork
             val caps = currentNet?.let { cm.getNetworkCapabilities(it) }
             val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            ctrl.seedInitialState(currentNet?.toString(), hasWifi)
+            val hasIpv4 = hasWifi && hasUsableLanIpv4(currentNet?.let { cm.getLinkProperties(it) })
+            ctrl.seedInitialState(currentNet?.toString(), hasWifi = hasWifi, hasPrivateIpv4 = hasIpv4)
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -185,13 +274,31 @@ object LanReconnectMonitor {
                     cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
                 }.getOrDefault(false)
                 if (hasWifi) {
-                    ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = true)
+                    val hasIpv4 = runCatching { hasUsableLanIpv4(cm.getLinkProperties(network)) }.getOrDefault(false)
+                    ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = true, hasPrivateIpv4 = hasIpv4)
                 }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = hasWifi)
+                val hasIpv4 = if (hasWifi) {
+                    runCatching { hasUsableLanIpv4(cm.getLinkProperties(network)) }.getOrDefault(false)
+                } else {
+                    false
+                }
+                ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = hasWifi, hasPrivateIpv4 = hasIpv4)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val hasIpv4 = hasUsableLanIpv4(linkProperties)
+                val hasWifi = runCatching {
+                    cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }.getOrDefault(false)
+                if (hasWifi && hasIpv4) {
+                    ctrl.onNetworkCapabilitiesObserved(network.toString(), hasWifi = true, hasPrivateIpv4 = true)
+                } else {
+                    ctrl.onLinkPropertiesObserved(network.toString(), hasPrivateIpv4 = hasIpv4)
+                }
             }
 
             override fun onLost(network: Network) {

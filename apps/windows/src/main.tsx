@@ -10,6 +10,7 @@ import {TimelineTopBar} from './app/TimelineTopBar';
 import {useAppPolling} from './app/useAppPolling';
 import {useSavedChatSessions} from './app/useSavedChatSessions';
 import {buildAudioActivityToast} from './features/audio/audioActivityHelpers';
+import {AppErrorBoundary} from './components/AppErrorBoundary';
 import {AppUpdatePushBanner} from './components/AppUpdatePushBanner';
 import {SlimOnboardingBanner} from './components/SlimOnboardingBanner';
 import {WindowControls} from './components/ui/WindowControls';
@@ -461,4 +462,4 @@ function App(){
   </main>
  </div></>;
 }
-createRoot(document.getElementById('root')!).render(<App/>);
+createRoot(document.getElementById('root')!).render(<AppErrorBoundary><App/></AppErrorBoundary>);

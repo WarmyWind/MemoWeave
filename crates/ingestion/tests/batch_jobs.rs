@@ -475,3 +475,131 @@ fn structured_gap_reasons_persist_across_database_reopen_and_legacy_rows_deseria
     );
     assert!(reopened.items[1].gap_reasons.is_empty());
 }
+
+fn complete_single_item_batch(jobs: &BatchJobs, batch_id: RunId) {
+    let b = jobs.get(batch_id).unwrap();
+    let item_id = b.items[0].id;
+    jobs.transition(
+        &b,
+        item_id,
+        BatchItemState::AwaitingBytes,
+        BatchItemState::Queued,
+        None,
+    )
+    .unwrap();
+    let b = jobs.get(batch_id).unwrap();
+    jobs.transition(
+        &b,
+        item_id,
+        BatchItemState::Queued,
+        BatchItemState::Running,
+        None,
+    )
+    .unwrap();
+    let b = jobs.get(batch_id).unwrap();
+    jobs.transition(
+        &b,
+        item_id,
+        BatchItemState::Running,
+        BatchItemState::Parsed,
+        Some(BatchItemResult {
+            revision: RevisionRef {
+                entity_id: EntityId::new(),
+                revision_id: RevisionId::new(),
+                number: 2,
+            },
+            units: 1,
+            gaps: 0,
+            processing_ms: 1,
+            gap_reasons: vec![],
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn rolling_terminal_batches_exceeding_64_succeeds_while_active_cap_still_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, jobs) = open(dir.path(), Arc::new(AtomicBool::new(true)));
+
+    // 1. Create and complete 75 batches sequentially: must roll past 64 cleanly without batch_history_full.
+    let mut created_ids = Vec::new();
+    for idx in 0..75i64 {
+        let (sel, sources) = selection(1);
+        let batch = jobs
+            .begin(
+                &sel,
+                &sources,
+                ImportPurpose::Background,
+                epochs(),
+                1_794_700_000_000 + idx,
+            )
+            .unwrap_or_else(|e| panic!("batch {idx} failed unexpectedly: {e:?}"));
+        if idx % 3 == 0 {
+            jobs.cancel(&batch).unwrap();
+        } else {
+            complete_single_item_batch(&jobs, batch.id);
+        }
+        created_ids.push(batch.id);
+    }
+
+    let listed = jobs.ids().unwrap();
+    assert_eq!(listed.len(), 64);
+    // Newest batch must be first; oldest 11 terminal batches must have been pruned.
+    assert_eq!(listed[0], *created_ids.last().unwrap());
+    for old_id in &created_ids[..11] {
+        assert!(!jobs.contains(*old_id).unwrap());
+    }
+    for kept_id in &created_ids[11..] {
+        assert!(jobs.contains(*kept_id).unwrap());
+    }
+
+    // 2. Now enqueue 64 concurrent in-flight batches: all 64 must succeed (pruning all prior terminal batches).
+    let mut active_ids = Vec::new();
+    for idx in 0..64i64 {
+        let (sel, sources) = selection(1);
+        let batch = jobs
+            .begin(
+                &sel,
+                &sources,
+                ImportPurpose::Background,
+                epochs(),
+                1_794_700_100_000 + idx,
+            )
+            .unwrap_or_else(|e| panic!("active batch {idx} failed unexpectedly: {e:?}"));
+        active_ids.push(batch.id);
+    }
+    assert_eq!(jobs.ids().unwrap().len(), 64);
+
+    // 3. A 65th concurrent in-flight batch must STILL be rejected by the 64-active cap.
+    let (sel_over, sources_over) = selection(1);
+    assert!(
+        jobs.begin(
+            &sel_over,
+            &sources_over,
+            ImportPurpose::Background,
+            epochs(),
+            1_794_700_200_000,
+        )
+        .is_err(),
+        "65th concurrent in-flight batch must be rejected"
+    );
+
+    // 4. Completing a single active batch immediately frees a slot for the next batch without pruning other active ones.
+    complete_single_item_batch(&jobs, active_ids[0]);
+    let (sel_next, sources_next) = selection(1);
+    let next_batch = jobs
+        .begin(
+            &sel_next,
+            &sources_next,
+            ImportPurpose::Background,
+            epochs(),
+            1_794_700_200_001,
+        )
+        .unwrap();
+    assert!(!jobs.contains(active_ids[0]).unwrap());
+    for still_active in &active_ids[1..] {
+        assert!(jobs.contains(*still_active).unwrap());
+    }
+    assert_eq!(jobs.ids().unwrap()[0], next_batch.id);
+}

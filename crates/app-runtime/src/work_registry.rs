@@ -55,6 +55,7 @@ struct State {
     active: BTreeMap<RunId, Entry>,
     closed_runs: BTreeSet<RunId>,
     draining: bool,
+    drain_waiters: usize,
     suspended: bool,
 }
 impl State {
@@ -76,6 +77,9 @@ impl Drop for OwnedWork {
     fn drop(&mut self) {
         if let Ok(mut state) = self.owner.state.lock() {
             state.active.remove(&self.id);
+            if state.draining && state.active.is_empty() && state.drain_waiters == 0 {
+                state.draining = false;
+            }
             self.owner.changed.notify_all();
         }
     }
@@ -233,7 +237,8 @@ impl RootWorkRegistry {
         Ok(())
     }
     /// Conservative global invalidation: independent work also stops. A timed
-    /// out wait keeps new work blocked; retry after real worker completion.
+    /// out wait keeps new work blocked until all active owners exit, after
+    /// which draining clears automatically.
     pub fn cancel_all_and_wait(&self, timeout: Duration) -> Result<(), WorkError> {
         self.cancel_and_wait(None, timeout)
     }
@@ -253,6 +258,7 @@ impl RootWorkRegistry {
             state.closed_runs.insert(run);
         } else {
             state.draining = true;
+            state.drain_waiters += 1;
         }
         let matches = |e: &Entry| {
             run.is_none() || matches!(e.scope,UseScope::RunOnly{run_id} if Some(run_id)==run)
@@ -263,6 +269,12 @@ impl RootWorkRegistry {
         while state.active.values().any(matches) {
             let now = Instant::now();
             if now >= deadline {
+                if run.is_none() {
+                    state.drain_waiters = state.drain_waiters.saturating_sub(1);
+                    if state.active.is_empty() && state.drain_waiters == 0 {
+                        state.draining = false;
+                    }
+                }
                 return Err(WorkError::Pending);
             }
             let (next, _) = self
@@ -272,8 +284,138 @@ impl RootWorkRegistry {
             state = next;
         }
         if run.is_none() {
-            state.draining = false;
+            state.drain_waiters = state.drain_waiters.saturating_sub(1);
+            if state.active.is_empty() && state.drain_waiters == 0 {
+                state.draining = false;
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn timed_out_drain_clears_automatically_when_last_active_work_exits() {
+        let work = RootWorkRegistry::new(2).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owned = work.clone();
+        let worker = std::thread::spawn(move || {
+            owned.execute(UseScope::LongTerm, Arc::new(|| true), |permit| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                assert!(!permit.is_live());
+                "slow-done"
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Timeout while the slow job is still running -> Pending, and draining stays true.
+        assert_eq!(
+            work.cancel_all_and_wait(Duration::from_millis(10)),
+            Err(WorkError::Pending)
+        );
+        assert!(work.is_draining().unwrap());
+        assert_eq!(
+            work.execute(UseScope::LongTerm, Arc::new(|| true), |_| ()),
+            Err(WorkError::Cancelled)
+        );
+        assert_eq!(
+            work.execute_agent(UseScope::LongTerm, Arc::new(|| true), |_| ()),
+            Err(WorkError::Cancelled)
+        );
+        assert_eq!(work.resume(), Err(WorkError::Pending));
+
+        // Once the slow job finishes and drops OwnedWork, draining MUST clear automatically
+        // without requiring a second cancel_all_and_wait() call.
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Err(WorkError::Cancelled));
+        assert_eq!(work.active_count().unwrap(), 0);
+        assert!(!work.is_draining().unwrap());
+        assert_eq!(work.resume(), Ok(()));
+        assert_eq!(
+            work.execute(UseScope::LongTerm, Arc::new(|| true), |_| 101),
+            Ok(101)
+        );
+        assert_eq!(
+            work.execute_agent(UseScope::LongTerm, Arc::new(|| true), |_| 202),
+            Ok(202)
+        );
+    }
+
+    #[test]
+    fn suspend_with_timed_out_drain_unblocks_resume_after_slow_job_exits() {
+        let work = RootWorkRegistry::new(2).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owned = work.clone();
+        let worker = std::thread::spawn(move || {
+            owned.execute(UseScope::LongTerm, Arc::new(|| true), |_permit| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        work.suspend().unwrap();
+        assert_eq!(
+            work.cancel_all_and_wait(Duration::from_millis(10)),
+            Err(WorkError::Pending)
+        );
+        assert!(work.is_draining().unwrap());
+        assert_eq!(work.resume(), Err(WorkError::Pending));
+
+        // After slow job exits, suspended stays true (emergency stop rule) until explicit resume(),
+        // but draining has cleared so resume() succeeds!
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Err(WorkError::Cancelled));
+        assert!(work.is_draining().unwrap());
+        assert_eq!(
+            work.execute(UseScope::LongTerm, Arc::new(|| true), |_| ()),
+            Err(WorkError::Cancelled)
+        );
+        assert_eq!(work.resume(), Ok(()));
+        assert!(!work.is_draining().unwrap());
+        assert_eq!(
+            work.execute(UseScope::LongTerm, Arc::new(|| true), |_| 7),
+            Ok(7)
+        );
+    }
+
+    #[test]
+    fn concurrent_drain_waiters_do_not_leak_draining_state() {
+        let work = RootWorkRegistry::new(2).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owned = work.clone();
+        let worker = std::thread::spawn(move || {
+            owned.execute(UseScope::LongTerm, Arc::new(|| true), |_permit| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let waiter_reg = work.clone();
+        let long_waiter = std::thread::spawn(move || {
+            waiter_reg.cancel_all_and_wait(Duration::from_secs(2))
+        });
+        // Short waiter times out while long_waiter is still waiting.
+        assert_eq!(
+            work.cancel_all_and_wait(Duration::from_millis(15)),
+            Err(WorkError::Pending)
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Err(WorkError::Cancelled));
+        assert_eq!(long_waiter.join().unwrap(), Ok(()));
+        assert!(!work.is_draining().unwrap());
+        assert_eq!(
+            work.execute(UseScope::LongTerm, Arc::new(|| true), |_| 9),
+            Ok(9)
+        );
     }
 }

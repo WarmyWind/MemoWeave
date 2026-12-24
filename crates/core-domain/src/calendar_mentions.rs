@@ -51,7 +51,7 @@ static NAMED_DATES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     ]
 });
 static ISO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?P<y>[0-9]{4})-(?P<m>[0-9]{1,2})(?:-(?P<d>[0-9]{1,2}))?\b").unwrap()
+    Regex::new(r"(?P<y>[0-9]{4})-(?P<m>[0-9]+)(?:-(?P<d>[0-9]+))?(?P<extra>(?:-[0-9]+)+)?").unwrap()
 });
 static YEARS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     [
@@ -300,19 +300,52 @@ pub fn calendar_mentions(text: &str, anchor: Option<NaiveDate>) -> Vec<CalendarM
         .into_iter()
         .chain(NAMED_DATES.iter())
     {
+        let is_iso = std::ptr::eq(re, &*ISO);
         for c in re.captures_iter(text) {
+            let at = c.get(0).unwrap();
+            if is_iso
+                && text[..at.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            {
+                continue;
+            }
             let date = (|| {
+                if c.name("extra").is_some() {
+                    return None;
+                }
+                let raw_m = &c["m"];
+                if raw_m.bytes().all(|b| b.is_ascii_digit()) && raw_m.len() > 2 {
+                    return None;
+                }
                 let year = year(&c["y"])?;
-                let month = number(&c["m"]).or_else(|| month_name(&c["m"]))?;
-                let day = c.name("d").and_then(|d| number(d.as_str()));
+                let month = number(raw_m).or_else(|| month_name(raw_m))?;
+                let day = match c.name("d") {
+                    Some(d) => {
+                        let raw_d = d.as_str();
+                        if raw_d.bytes().all(|b| b.is_ascii_digit()) && raw_d.len() > 2 {
+                            return None;
+                        }
+                        Some(number(raw_d)?)
+                    }
+                    None => None,
+                };
                 civil(year, month, day)
             })();
-            add(c.get(0).unwrap(), date, None, false);
+            add(at, date, None, false);
         }
     }
     for re in YEARS.iter() {
         for c in re.captures_iter(text) {
             let at = c.name("y").unwrap();
+            if text[..at.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_digit() || "零〇一二三四五六七八九".contains(ch))
+            {
+                continue;
+            }
             add(at, year(at.as_str()).and_then(full_year), None, false);
         }
     }
@@ -467,5 +500,52 @@ mod tests {
             }
         );
         assert_eq!(cue.anchor_day, Some(base));
+    }
+
+    #[test]
+    fn iso_and_year_cues_reject_serial_codes_invalid_days_and_long_digit_runs() {
+        for bogus in [
+            "SN-2024-12-001",
+            "工单SN-2024-12-001已归档",
+            "2024-12-99",
+            "2024-12-24-001",
+            "12024年",
+            "编号12024年汇报",
+            "12024-12-24",
+            "2024-123",
+        ] {
+            assert!(
+                calendar_mentions(bogus, None).is_empty(),
+                "expected no bogus date window for {bogus:?}, got {:?}",
+                calendar_mentions(bogus, None)
+            );
+        }
+
+        let ym = calendar_mentions("归档周期 2024-12 汇总", None);
+        assert_eq!(ym.len(), 1);
+        assert_eq!(ym[0].expression, "2024-12");
+        assert_eq!(
+            ym[0].window,
+            DayWindow {
+                start: day("2024-12-01"),
+                end: day("2024-12-31"),
+            }
+        );
+
+        let ymd = calendar_mentions("发布日期 2024-12-24 定稿", None);
+        assert_eq!(ymd.len(), 1);
+        assert_eq!(ymd[0].expression, "2024-12-24");
+        assert_eq!(ymd[0].window, DayWindow::day(day("2024-12-24")));
+
+        let yr = calendar_mentions("2024年总结", None);
+        assert_eq!(yr.len(), 1);
+        assert_eq!(yr[0].expression, "2024");
+        assert_eq!(
+            yr[0].window,
+            DayWindow {
+                start: day("2024-01-01"),
+                end: day("2024-12-31"),
+            }
+        );
     }
 }

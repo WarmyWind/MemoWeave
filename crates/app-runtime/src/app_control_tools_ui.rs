@@ -9,6 +9,47 @@ use memoweave_desktop::{
 };
 use serde_json::{Value, json};
 
+/// Exact canonical `settingsTargets` keys from `apps/windows/src/features/settings/settingsMeta.tsx`.
+pub(crate) const VALID_SETTINGS_TARGETS: &[&str] = &[
+    "capture",
+    "audio",
+    "microphone",
+    "meeting_dual_track",
+    "voice",
+    "screen",
+    "perception",
+    "watchlist",
+    "phone",
+    "memory",
+    "memory_switch",
+    "import",
+    "watched_folders",
+    "retention",
+    "backup",
+    "model",
+    "external_agents",
+    "builtin_llm",
+    "personal",
+    "owner",
+    "reminders",
+    "briefings",
+    "ergonomics",
+    "app_update",
+    "appearance",
+    "theme",
+    "font_size",
+    "onboarding",
+    "advanced",
+    "dev_integrations",
+    "local_mcp",
+    "telemetry",
+    "methods",
+    "system_maintenance",
+    "runtime",
+    "semantic",
+    "migration",
+];
+
 fn resolve_palette_color(raw: &str, is_primary: bool) -> Result<String, UiError> {
     let trimmed = raw.trim();
     if let Some(hex) = normalize_ui_hex_color(trimmed) {
@@ -181,11 +222,25 @@ fn exec_workspace_navigate(root: &DesktopRoot, args: &Value) -> Result<Value, Ui
             "page 必须是 chat、timeline、graph、people 或 settings 之一。",
         ));
     }
-    let settings_target = args
+    let settings_target = match args
         .get("settings_target")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && s.len() <= 64);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(target) => {
+            if !VALID_SETTINGS_TARGETS.contains(&target) {
+                return Err(error(
+                    "invalid_arguments",
+                    &format!(
+                        "不支持的设置子页面「{target}」，请使用有效的 settings_target（如 appearance、builtin_llm、capture、retention、backup、phone、local_mcp、watched_folders 等）。"
+                    ),
+                ));
+            }
+            Some(target.to_owned())
+        }
+        None => None,
+    };
     let node_id = args
         .get("node_id")
         .and_then(Value::as_str)
@@ -321,7 +376,8 @@ pub(crate) fn ui_domain_tools() -> Vec<ToolSpec> {
                     },
                     "settings_target": {
                         "type": "string",
-                        "description": "Optional settings sub-tab (e.g., appearance, llm, capture, data, backup, phone_sync)."
+                        "enum": VALID_SETTINGS_TARGETS,
+                        "description": "Optional settings sub-tab matching settingsMeta.tsx settingsTargets (e.g., appearance, builtin_llm, external_agents, capture, audio, screen, phone, import, watched_folders, retention, backup, local_mcp)."
                     },
                     "node_id": {
                         "type": "string",

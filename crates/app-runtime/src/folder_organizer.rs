@@ -10,7 +10,10 @@
 use crate::{
     desktop_imports::DesktopImports,
     kb_store::{KbStore, StoredKbEdge, StoredKbNode, StoredTimelineEntry, now_ms},
-    native_batch::{BatchStaging, FrozenBatch, validate_local_directory},
+    native_batch::{
+        BatchStaging, FrozenBatch, clean_display_path, strip_verbatim_prefix,
+        validate_local_directory_verbatim, verbatim_fs_path,
+    },
     profile::LocalProfile,
 };
 use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
@@ -39,6 +42,8 @@ pub(crate) const HISTORICAL_AGE_MS: i64 = HISTORICAL_AGE_DAYS * 86_400_000;
 const RECENT_COPY_WINDOW_MS: i64 = 14 * 86_400_000;
 const EXPLICIT_DATE_GAP_MS: i64 = 30 * 86_400_000;
 const MAX_SCAN_DEPTH: usize = 20;
+const MAX_SCAN_FILES: usize = 50_000;
+const MAX_SKIPPED_NOISE_DIR_SAMPLES: usize = 64;
 const MAX_PLAN_CACHE: usize = 8;
 const MAX_REPRESENTATIVE_CHILDREN_PER_GROUP: usize = 8;
 const PRIORITY_BATCH_MAX_FILES: usize = 200;
@@ -268,6 +273,12 @@ pub(crate) struct ScannedFileRecord {
 pub(crate) struct StoredFolderPlan {
     pub plan: FolderImportPlan,
     pub files: Vec<ScannedFileRecord>,
+    #[serde(default)]
+    pub scan_truncated: bool,
+    #[serde(default)]
+    pub skipped_noise_dirs: u32,
+    #[serde(default)]
+    pub skipped_unreadable: u32,
 }
 
 #[derive(Default)]
@@ -496,6 +507,38 @@ pub(crate) fn shanghai_ymd_hm(ts_ms: i64) -> Option<(i32, u32, u32, String, Stri
     ))
 }
 
+fn preceded_by_id_prefix(chars: &[char], digit_start: usize) -> bool {
+    let mut end = digit_start;
+    while end > 0 && matches!(chars[end - 1], ' ' | '-' | '_' | '.' | ':' | '：' | '/') {
+        end -= 1;
+    }
+    if end == 0 {
+        return false;
+    }
+    if chars[end - 1] == '#' {
+        return true;
+    }
+    let tail_start = end.saturating_sub(2);
+    let tail: String = chars[tail_start..end].iter().collect();
+    if ["单号", "工单", "订单", "发票", "编号", "单", "号"]
+        .iter()
+        .any(|kw| tail.ends_with(kw))
+    {
+        return true;
+    }
+    if end >= 2 {
+        let ascii_pair: String = chars[end - 2..end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let left_boundary_ok = end == 2 || !chars[end - 3].is_ascii_alphabetic();
+        if left_boundary_ok && matches!(ascii_pair.as_str(), "id" | "no" | "sn") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extracts an explicit calendar period/date hint from a filename or path
 /// (e.g. `2026年3月`, `26年3月`, `2026-03-18`, `2026-03`, `202603`, `20251120`).
 /// Returns the latest valid timestamp `<= now` found in `text`.
@@ -552,11 +595,13 @@ pub(crate) fn extract_explicit_period_ms(text: &str, now: i64) -> Option<i64> {
             continue;
         }
         if run_len == 6 {
-            // YYYYMM (e.g. 202603)
-            let (y, _) = parse_digits(i, 4);
-            let (m, _) = parse_digits(i + 4, 2);
-            if (2000..=2099).contains(&y) && (1..=12).contains(&m) {
-                consider(y as i32, m, 15);
+            // YYYYMM (e.g. 202603), ignoring document/ticket/invoice IDs like 工单202401 / SN-202503.
+            if !preceded_by_id_prefix(&chars, i) {
+                let (y, _) = parse_digits(i, 4);
+                let (m, _) = parse_digits(i + 4, 2);
+                if (2000..=2099).contains(&y) && (1..=12).contains(&m) {
+                    consider(y as i32, m, 15);
+                }
             }
             i = run_end;
             continue;
@@ -591,10 +636,17 @@ pub(crate) fn extract_explicit_period_ms(text: &str, now: i64) -> Option<i64> {
                         m_end += 1;
                     }
                     let m_len = m_end - m_start;
-                    if (1..=2).contains(&m_len) {
+                    // Require a 2-digit month after `_` / `.` so version/sequence suffixes
+                    // such as `v2024_1.docx` or `img_2025_2.png` are not misread as periods.
+                    let min_m_len = if matches!(sep, '_' | '.') { 2 } else { 1 };
+                    if (min_m_len..=2).contains(&m_len) {
                         let (m, _) = parse_digits(m_start, m_len);
                         if (1..=12).contains(&m) {
-                            if m_end < len && chars[m_end] == sep {
+                            if m_end < len
+                                && chars[m_end] == sep
+                                && m_end + 1 < len
+                                && chars[m_end + 1].is_ascii_digit()
+                            {
                                 let d_start = m_end + 1;
                                 let mut d_end = d_start;
                                 while d_end < len && chars[d_end].is_ascii_digit() {
@@ -605,10 +657,10 @@ pub(crate) fn extract_explicit_period_ms(text: &str, now: i64) -> Option<i64> {
                                     let (d, _) = parse_digits(d_start, d_len);
                                     if (1..=31).contains(&d) {
                                         consider(y as i32, m, d);
-                                        i = d_end;
-                                        continue;
                                     }
                                 }
+                                i = d_end;
+                                continue;
                             }
                             consider(y as i32, m, 15);
                         }
@@ -783,27 +835,59 @@ struct WalkItem {
     in_noise_dir: bool,
 }
 
+struct WalkState {
+    total_dirs: u32,
+    skipped_noise_dirs: u32,
+    skipped_noise_dir_paths: Vec<String>,
+    skipped_unreadable: u32,
+    truncated: bool,
+    max_files: usize,
+    items: Vec<WalkItem>,
+}
+
 fn walk_readonly(
     root: &Path,
     dir: &Path,
     rel_prefix: &[String],
     depth: usize,
-    in_noise_dir: bool,
     scan_now_ms: i64,
-    total_dirs: &mut u32,
-    out: &mut Vec<WalkItem>,
+    state: &mut WalkState,
 ) {
     if depth > MAX_SCAN_DEPTH {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    if state.items.len() >= state.max_files {
+        state.truncated = true;
         return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            state.skipped_unreadable = state.skipped_unreadable.saturating_add(1);
+            return;
+        }
     };
-    let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(x) => children.push(x.path()),
+            Err(_) => {
+                state.skipped_unreadable = state.skipped_unreadable.saturating_add(1);
+            }
+        }
+    }
     children.sort();
     for child in children {
-        let Ok(meta) = std::fs::symlink_metadata(&child) else {
-            continue;
+        if state.items.len() >= state.max_files {
+            state.truncated = true;
+            break;
+        }
+        let meta = match std::fs::symlink_metadata(&child) {
+            Ok(meta) => meta,
+            Err(_) => {
+                state.skipped_unreadable = state.skipped_unreadable.saturating_add(1);
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
             continue;
@@ -816,43 +900,39 @@ fn walk_readonly(
             continue;
         }
         if meta.is_dir() {
-            *total_dirs = total_dirs.saturating_add(1);
+            state.total_dirs = state.total_dirs.saturating_add(1);
             let mut next_rel = rel_prefix.to_vec();
             next_rel.push(name.clone());
-            let next_noise = in_noise_dir || is_noise_dir_name(&name);
-            walk_readonly(
-                root,
-                &child,
-                &next_rel,
-                depth + 1,
-                next_noise,
-                scan_now_ms,
-                total_dirs,
-                out,
-            );
+            // Never recurse into known engineering dependency / cache / VCS noise directories
+            // (.venv, node_modules, .git, target, site-packages, __pycache__, .cache, etc.).
+            if is_noise_dir_name(&name) {
+                state.skipped_noise_dirs = state.skipped_noise_dirs.saturating_add(1);
+                if state.skipped_noise_dir_paths.len() < MAX_SKIPPED_NOISE_DIR_SAMPLES {
+                    state.skipped_noise_dir_paths.push(next_rel.join("\\"));
+                }
+                continue;
+            }
+            walk_readonly(root, &child, &next_rel, depth + 1, scan_now_ms, state);
         } else if meta.is_file() {
             let ext = child
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            let modified_ms = if in_noise_dir {
-                None
-            } else {
-                meta.modified()
-                    .ok()
-                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis())
-                    .and_then(|ms| sanitize_file_mtime_ms(ms, scan_now_ms))
-            };
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis())
+                .and_then(|ms| sanitize_file_mtime_ms(ms, scan_now_ms));
             let mut rel = rel_prefix.to_vec();
             rel.push(name.clone());
-            out.push(WalkItem {
+            state.items.push(WalkItem {
                 abs_path: child,
                 rel_components: rel,
                 file_name: name,
                 ext,
                 size_bytes: meta.len(),
                 modified_ms,
-                in_noise_dir,
+                in_noise_dir: false,
             });
         }
     }
@@ -864,31 +944,64 @@ pub(crate) fn analyze_folder_readonly(
     folder_path: &Path,
     large_file_threshold_mb: Option<u64>,
 ) -> Result<StoredFolderPlan, UiError> {
+    analyze_folder_readonly_with_cap(folder_path, large_file_threshold_mb, MAX_SCAN_FILES)
+}
+
+fn analyze_folder_readonly_with_cap(
+    folder_path: &Path,
+    large_file_threshold_mb: Option<u64>,
+    max_files: usize,
+) -> Result<StoredFolderPlan, UiError> {
     let started = Instant::now();
     let scan_now_ms = now_ms();
-    let canonical = validate_local_directory(folder_path)?;
-    let root_name = canonical
+    // Preserve `\\?\` verbatim path during Win32 traversal so nested >260-char paths work cleanly,
+    // while stripping `\\?\` when formatting user-facing display strings and stored metadata.
+    let verbatim_root = validate_local_directory_verbatim(folder_path)?;
+    let display_root = strip_verbatim_prefix(&verbatim_root);
+    let root_path_display = clean_display_path(&verbatim_root);
+    let root_name = display_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
+        .unwrap_or_else(|| root_path_display.clone());
     let threshold_mb = large_file_threshold_mb
         .unwrap_or(DEFAULT_LARGE_FILE_THRESHOLD_MB)
         .clamp(1, 102_400);
     let threshold_bytes = threshold_mb * 1024 * 1024;
 
-    let mut total_dirs = 0u32;
-    let mut raw_items = Vec::new();
+    let mut walk = WalkState {
+        total_dirs: 0,
+        skipped_noise_dirs: 0,
+        skipped_noise_dir_paths: Vec::new(),
+        skipped_unreadable: 0,
+        truncated: false,
+        max_files: max_files.max(1),
+        items: Vec::new(),
+    };
     walk_readonly(
-        &canonical,
-        &canonical,
+        &verbatim_root,
+        &verbatim_root,
         &[],
         0,
-        false,
         scan_now_ms,
-        &mut total_dirs,
-        &mut raw_items,
+        &mut walk,
     );
+    let total_dirs = walk.total_dirs;
+    let skipped_noise_dirs = walk.skipped_noise_dirs;
+    let skipped_noise_dir_paths = walk.skipped_noise_dir_paths;
+    let skipped_unreadable = walk.skipped_unreadable;
+    let scan_truncated = walk.truncated;
+    let raw_items = walk.items;
+    if skipped_unreadable > 0 || scan_truncated {
+        eprintln!(
+            "folder_organizer: scan '{}' finished (files={}, skipped_noise_dirs={}, skipped_unreadable={}, truncated={})",
+            root_path_display,
+            raw_items.len(),
+            skipped_noise_dirs,
+            skipped_unreadable,
+            scan_truncated
+        );
+    }
 
     // Phase 1: Bottom-up detection of code/workflow-script subtrees.
     // First detect depth-2 subtrees (e.g. `业务运营数据经营分析\月度经营PPT工作流`),
@@ -1136,7 +1249,7 @@ pub(crate) fn analyze_folder_readonly(
 
         let file_idx = scanned_files.len();
         scanned_files.push(ScannedFileRecord {
-            abs_path: item.abs_path.to_string_lossy().into_owned(),
+            abs_path: clean_display_path(&item.abs_path),
             rel_path,
             file_name: item.file_name,
             ext: item.ext,
@@ -1348,6 +1461,28 @@ pub(crate) fn analyze_folder_readonly(
         });
     }
 
+    if skipped_noise_dirs > 0 {
+        groups.push(FolderClusterGroup {
+            id: format!("grp-{}", short_hash("__skipped_noise_dirs__")),
+            canonical_name: format!("已跳过依赖与缓存目录（{} 处）", skipped_noise_dirs),
+            category: "noise".into(),
+            importance: "low".into(),
+            file_count: skipped_noise_dirs,
+            parseable_count: 0,
+            total_bytes: 0,
+            large_file_count: 0,
+            merged_from: Vec::new(),
+            sub_topics: Vec::new(),
+            sample_files: skipped_noise_dir_paths.iter().take(5).cloned().collect(),
+            rationale: "识别为 .venv / node_modules / .git / __pycache__ / target 等工程依赖与缓存目录，已直接跳过未递归扫描".into(),
+            default_include: false,
+            earliest_modified_ms: None,
+            latest_modified_ms: None,
+            dominant_period: None,
+            is_historical: false,
+        });
+    }
+
     // Sort groups cleanly: project (high -> medium -> low) -> knowledge -> ambiguous -> unrelated -> noise.
     let cat_rank = |c: &str| match c {
         "project" => 0u8,
@@ -1371,6 +1506,8 @@ pub(crate) fn analyze_folder_readonly(
         threshold_mb,
         noise_files,
         noise_bytes,
+        skipped_noise_dirs,
+        &skipped_noise_dir_paths,
         parseable_files,
         merged_group_count,
     );
@@ -1393,9 +1530,25 @@ pub(crate) fn analyze_folder_readonly(
         _ => String::new(),
     };
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let noise_dir_note = if skipped_noise_dirs > 0 {
+        format!("、直接跳过 {} 个工程依赖/缓存目录", skipped_noise_dirs)
+    } else {
+        String::new()
+    };
+    let mut extra_notes = String::new();
+    if skipped_unreadable > 0 {
+        extra_notes.push_str(&format!("另有 {} 处不可读条目已跳过。", skipped_unreadable));
+    }
+    if scan_truncated {
+        extra_notes.push_str(&format!(
+            "文件总数已达到单次扫描上限（{} 份），其余条目已自动截断以保障响应速度。",
+            max_files
+        ));
+    }
+    let reported_noise_files = noise_files.saturating_add(skipped_noise_dirs);
 
     let summary = format!(
-        "目录「{}」体检完成（耗时 {} ms）：共扫描 {} 个目录、{} 个文件（{}），识别出 {} 个推进项目、{} 个知识资料集（跨目录归并 {} 组），自动隔离 {} 个程序/缓存/数据文件，发现 {} 个超 {} MB 大文件。{}",
+        "目录「{}」体检完成（耗时 {} ms）：共扫描 {} 个目录、{} 个文件（{}），识别出 {} 个推进项目、{} 个知识资料集（跨目录归并 {} 组），自动隔离 {} 个程序/缓存/数据文件{}，发现 {} 个超 {} MB 大文件。{}{}",
         root_name,
         elapsed_ms,
         total_dirs,
@@ -1405,14 +1558,16 @@ pub(crate) fn analyze_folder_readonly(
         knowledge_cnt,
         merged_group_count,
         noise_files,
+        noise_dir_note,
         large_files.len(),
         threshold_mb,
         period_suffix,
+        extra_notes,
     );
 
     let plan = FolderImportPlan {
         plan_id: format!("fplan-{}", RunId::new()),
-        root_path: canonical.to_string_lossy().into_owned(),
+        root_path: root_path_display,
         root_name,
         large_file_threshold_mb: threshold_mb,
         scan_elapsed_ms: elapsed_ms,
@@ -1420,7 +1575,7 @@ pub(crate) fn analyze_folder_readonly(
         total_files: scanned_files.len() as u32,
         total_bytes,
         parseable_files,
-        noise_files,
+        noise_files: reported_noise_files,
         noise_bytes,
         large_files,
         groups,
@@ -1432,6 +1587,9 @@ pub(crate) fn analyze_folder_readonly(
     Ok(StoredFolderPlan {
         plan,
         files: scanned_files,
+        scan_truncated,
+        skipped_noise_dirs,
+        skipped_unreadable,
     })
 }
 
@@ -1458,12 +1616,15 @@ fn pick_canonical_group_name(raw_labels: &[(String, bool)]) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_clarification_questions(
     groups: &[FolderClusterGroup],
     large_files: &[FolderLargeFileItem],
     threshold_mb: u64,
     noise_files: u32,
     noise_bytes: u64,
+    skipped_noise_dirs: u32,
+    skipped_noise_dir_paths: &[String],
     parseable_files: u32,
     merged_group_count: u32,
 ) -> Vec<ImportClarificationQuestion> {
@@ -1506,12 +1667,24 @@ fn build_clarification_questions(
 
     let unrelated_groups: Vec<&FolderClusterGroup> =
         groups.iter().filter(|g| g.category == "unrelated").collect();
-    if noise_files > 0 || !unrelated_groups.is_empty() {
+    if noise_files > 0 || skipped_noise_dirs > 0 || !unrelated_groups.is_empty() {
         let mut examples: Vec<String> = unrelated_groups
             .iter()
             .take(3)
             .map(|g| format!("杂项目录：{}（{} 个文件）", g.canonical_name, g.file_count))
             .collect();
+        if skipped_noise_dirs > 0 {
+            let sample = skipped_noise_dir_paths
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            examples.insert(
+                0,
+                format!("已直接跳过依赖/缓存目录：{} 处（{}）", skipped_noise_dirs, sample),
+            );
+        }
         if noise_files > 0 {
             examples.insert(
                 0,
@@ -1718,7 +1891,13 @@ pub(crate) fn load_folder_plan(
         .map_err(|_| error("folder_plan_invalid", "目录分析方案数据损坏，请重新分析。"))?;
     let files: Vec<ScannedFileRecord> = serde_json::from_str(&row.1)
         .map_err(|_| error("folder_plan_invalid", "目录文件列表数据损坏，请重新分析。"))?;
-    let stored = StoredFolderPlan { plan, files };
+    let stored = StoredFolderPlan {
+        plan,
+        files,
+        scan_truncated: false,
+        skipped_noise_dirs: 0,
+        skipped_unreadable: 0,
+    };
     state.insert(stored.clone());
     Ok(stored)
 }
@@ -2397,7 +2576,7 @@ pub(crate) fn execute_folder_plan(
             break;
         }
         let pb = PathBuf::from(&cand.abs_path);
-        if pb.is_file() {
+        if verbatim_fs_path(&pb).is_file() {
             queued_bytes = queued_bytes.saturating_add(cand.size_bytes);
             selected_paths.push(pb);
         }
@@ -2406,23 +2585,52 @@ pub(crate) fn execute_folder_plan(
     let mut batch_id = None;
     let mut queued_for_parse = 0u32;
     if !selected_paths.is_empty() && imports.ready() {
-        if let Ok(frozen) = FrozenBatch::from_files(&selected_paths)
-            && !frozen.preview.files.is_empty()
-            && let Ok(staged) = batch_staging.stage(frozen)
-        {
-            let policy_epoch = profile
-                .policy()
-                .cache_stamp()
-                .map(|s| s.epochs.policy)
-                .unwrap_or(1);
-            match imports.adopt_batch(batch_staging, staged.id, ImportUse::Background, policy_epoch) {
-                Ok(batch) => {
-                    queued_for_parse = batch.items.len() as u32;
-                    batch_id = Some(batch.id);
+        match FrozenBatch::from_files(&selected_paths) {
+            Ok(frozen) if !frozen.preview.files.is_empty() => match batch_staging.stage(frozen) {
+                Ok(staged) => {
+                    let policy_epoch = profile
+                        .policy()
+                        .cache_stamp()
+                        .map(|s| s.epochs.policy)
+                        .unwrap_or(1);
+                    match imports.adopt_batch(
+                        batch_staging,
+                        staged.id,
+                        ImportUse::Background,
+                        policy_epoch,
+                    ) {
+                        Ok(batch) => {
+                            queued_for_parse = batch.items.len() as u32;
+                            batch_id = Some(batch.id);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "folder_organizer: adopt_batch failed (plan={}, staged={}): [{}] {}",
+                                plan.plan_id, staged.id, err.code, err.message
+                            );
+                            let _ = batch_staging.discard(staged.id);
+                        }
+                    }
                 }
-                Err(_) => {
-                    let _ = batch_staging.discard(staged.id);
+                Err(err) => {
+                    eprintln!(
+                        "folder_organizer: batch_staging.stage failed (plan={}, files={}): [{}] {}",
+                        plan.plan_id,
+                        selected_paths.len(),
+                        err.code,
+                        err.message
+                    );
                 }
+            },
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "folder_organizer: FrozenBatch::from_files failed (plan={}, files={}): [{}] {}",
+                    plan.plan_id,
+                    selected_paths.len(),
+                    err.code,
+                    err.message
+                );
             }
         }
     }
@@ -2697,7 +2905,14 @@ mod tests {
         };
 
         assert_eq!(plan.large_files.len(), 1);
-        assert!(plan.noise_files >= 24);
+        // 12 `.py` noise files + 1 skipped `__pycache__` noise directory (not recursed into!)
+        assert!(plan.noise_files >= 13);
+        assert!(
+            plan.groups
+                .iter()
+                .any(|g| g.category == "noise" && g.canonical_name.contains("已跳过依赖与缓存目录")),
+            "expected concise skipped-noise-dir summary group"
+        );
         assert!(plan.merged_group_count >= 2);
         assert!(!plan.questions.is_empty());
         for q in &plan.questions {
@@ -2739,7 +2954,7 @@ mod tests {
         assert!(exec1.documents_linked >= 5);
         assert!(exec1.edges_created >= 8);
         assert_eq!(exec1.indexed_large_files, 1);
-        assert!(exec1.skipped_files >= 24);
+        assert!(exec1.skipped_files >= 12);
 
         let kb = root.kb_store_for_test();
         let nodes1 = kb.list_nodes(false).unwrap();
@@ -3208,5 +3423,152 @@ mod tests {
                 .all(|n| n["recency_status"].as_str().is_some_and(|s| s.contains("历史阶段"))),
             "all fallback nodes must be explicitly labeled 历史阶段: {nodes:?}"
         );
+    }
+
+    #[test]
+    fn walk_readonly_skips_noise_dirs_without_recursing_and_enforces_file_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("工程工作区");
+        std::fs::create_dir_all(root.join("业务专项")).unwrap();
+        std::fs::write(root.join("业务专项\\方案.md"), "核心业务方案").unwrap();
+
+        // Populate multiple known noise directories with nested subdirs and many files.
+        for noise_dir in [
+            ".venv\\Lib\\site-packages\\pkg",
+            "node_modules\\react\\cjs",
+            ".git\\objects\\ab",
+            "target\\debug\\deps",
+            ".cache\\pip\\http",
+        ] {
+            let full = root.join(noise_dir);
+            std::fs::create_dir_all(&full).unwrap();
+            for i in 0..20 {
+                std::fs::write(full.join(format!("junk_{i}.md")), "noise content").unwrap();
+            }
+        }
+
+        let stored = analyze_folder_readonly(&root, Some(100)).unwrap();
+        assert_eq!(
+            stored.files.len(),
+            1,
+            "noise directories MUST NOT be recursed into: {:?}",
+            stored.files.iter().map(|f| &f.rel_path).collect::<Vec<_>>()
+        );
+        assert_eq!(stored.skipped_noise_dirs, 5);
+        assert_eq!(stored.plan.total_files, 1);
+        assert_eq!(stored.plan.noise_files, 5);
+        assert!(
+            stored.plan.summary.contains("直接跳过 5 个工程依赖/缓存目录"),
+            "summary should report skipped noise dirs cleanly: {}",
+            stored.plan.summary
+        );
+        assert!(
+            stored
+                .plan
+                .groups
+                .iter()
+                .any(|g| g.category == "noise" && g.file_count == 5)
+        );
+
+        // Enforce hard scanned-file ceiling cleanly without OOM or unbounded growth.
+        let cap_root = tmp.path().join("大目录上限测试");
+        let sub = cap_root.join("资料集");
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..40 {
+            std::fs::write(sub.join(format!("doc_{i:03}.md")), format!("doc {i}")).unwrap();
+        }
+        let capped = analyze_folder_readonly_with_cap(&cap_root, Some(100), 15).unwrap();
+        assert_eq!(capped.files.len(), 15);
+        assert_eq!(capped.plan.total_files, 15);
+        assert!(capped.scan_truncated);
+        assert!(
+            capped.plan.summary.contains("单次扫描上限"),
+            "truncated summary should mention cap: {}",
+            capped.plan.summary
+        );
+    }
+
+    #[test]
+    fn analyze_folder_readonly_handles_long_windows_paths_without_leaking_verbatim_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("长路径归档");
+        let mut deep = root.join("核心专项");
+        for i in 0..6 {
+            deep.push(format!("层级目录_{i:02}_{}", "x".repeat(38)));
+        }
+        let deep_file = deep.join("超长路径会议纪要.md");
+        assert!(
+            deep_file.to_string_lossy().len() > 260,
+            "expected >260 char path, got {}",
+            deep_file.to_string_lossy().len()
+        );
+        std::fs::create_dir_all(verbatim_fs_path(&deep)).unwrap();
+        std::fs::write(verbatim_fs_path(&deep_file), "超长路径正文内容").unwrap();
+
+        let stored = analyze_folder_readonly(&root, Some(100)).unwrap();
+        assert_eq!(stored.files.len(), 1, "deep >260-char file must be discovered");
+        assert_eq!(stored.files[0].file_name, "超长路径会议纪要.md");
+        assert!(
+            !stored.plan.root_path.starts_with(r"\\?\"),
+            "root_path must not leak verbatim prefix: {}",
+            stored.plan.root_path
+        );
+        assert!(
+            !stored.files[0].abs_path.starts_with(r"\\?\"),
+            "abs_path must not leak verbatim prefix: {}",
+            stored.files[0].abs_path
+        );
+    }
+
+    #[test]
+    fn extract_explicit_period_ms_rejects_version_suffixes_and_id_numbers_while_keeping_real_periods() {
+        let now = shanghai_date_to_ms(2026, 12, 24, 12).unwrap();
+
+        // Version/sequence suffixes with 1-digit numbers after `_` or `.` MUST NOT be treated as dates!
+        for non_period in [
+            "v2024_1.docx",
+            "img_2025_2.png",
+            "draft_2024.1.pdf",
+            "report_2025_9.md",
+            "工单202401.docx",
+            "工单_202401.md",
+            "单号202503.pdf",
+            "单号:202503.pdf",
+            "订单-202401.xlsx",
+            "发票202503.pdf",
+            "编号 202401.docx",
+            "单202401.txt",
+            "号202503.txt",
+            "id202401.md",
+            "ID_202401.docx",
+            "no.202503.pdf",
+            "SN-202503.xlsx",
+            "#202401.md",
+            "2024-12-99.md",
+            "SN-2024-12-001.md",
+        ] {
+            assert_eq!(
+                extract_explicit_period_ms(non_period, now),
+                None,
+                "expected no historical period for {non_period:?}"
+            );
+        }
+
+        // Valid periods MUST still resolve accurately!
+        for (name, expected_ym) in [
+            ("2026年3月经营复盘.md", (2026, 3)),
+            ("report_2024_03.docx", (2024, 3)),
+            ("report_2024.03.docx", (2024, 3)),
+            ("report_2024_03_18.docx", (2024, 3)),
+            ("2025-11-20会议纪要.md", (2025, 11)),
+            ("2024-3-8纪要.md", (2024, 3)),
+            ("202403_月报.xlsx", (2024, 3)),
+            ("valid_202401.md", (2024, 1)),
+        ] {
+            let ms = extract_explicit_period_ms(name, now)
+                .unwrap_or_else(|| panic!("expected valid period for {name:?}"));
+            let (y, m, _, _, _) = shanghai_ymd_hm(ms).unwrap();
+            assert_eq!((y, m), expected_ym, "wrong period for {name:?}");
+        }
     }
 }

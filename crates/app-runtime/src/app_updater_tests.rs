@@ -366,3 +366,136 @@ fn github_releases_api_payload_parses_windows_installer_and_sha256_digest() {
     assert_eq!(res.sha256.as_deref(), Some(sha.as_str()));
     assert!(res.release_notes.as_deref().unwrap_or("").contains("Auto-update push"));
 }
+
+#[test]
+fn production_update_dispatch_pins_verified_update_rejects_http_and_uses_nsis_update_relaunch_args() {
+    assert_eq!(NSIS_SILENT_UPDATE_ARGS, &["/S", "/UPDATE", "/R"]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(tmp.path(), None).unwrap();
+    let sha = "e".repeat(64);
+    let https_url = "https://github.com/WarmyWind/MemoWeave/releases/download/v0.2.9/MemoWeave_0.2.9_x64-setup.exe";
+
+    // 1. Production IPC dispatch rejects non-HTTPS http:// URL (even loopback) immediately.
+    let http_err = root
+        .handle(&IpcRequest {
+            schema_version: 1,
+            request_id: memoweave_domain::RunId::new(),
+            action: DesktopAction::DownloadAndInstallUpdate {
+                download_url: "http://127.0.0.1:8080/setup.exe".into(),
+                expected_sha256: sha.clone(),
+                launch_installer: Some(false),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(http_err.code, "invalid_update_url");
+
+    // 2. Without a prior signature-verified CheckAppUpdate, BOTH launch_installer=false AND true are rejected!
+    for launch_opt in [Some(false), None, Some(true)] {
+        let unverified_err = root
+            .handle(&IpcRequest {
+                schema_version: 1,
+                request_id: memoweave_domain::RunId::new(),
+                action: DesktopAction::DownloadAndInstallUpdate {
+                    download_url: https_url.into(),
+                    expected_sha256: sha.clone(),
+                    launch_installer: launch_opt,
+                },
+            })
+            .unwrap_err();
+        assert_eq!(
+            unverified_err.code, "update_signature_unverified",
+            "unpinned DownloadAndInstallUpdate must be rejected for launch_installer={launch_opt:?}"
+        );
+        assert_eq!(
+            unverified_err.message,
+            "更新包未通过官方签名校验，已拒绝自动安装，请前往 GitHub Releases 手动下载。"
+        );
+    }
+
+    // 3. Recording a signature-verified CheckAppUpdate pins (url, sha256) in DesktopRoot.
+    root.sync_verified_update_from_check(&AppUpdateCheckResult {
+        current_version: "0.1.68".into(),
+        latest_version: Some("0.2.9".into()),
+        update_available: true,
+        signature_verified: true,
+        updater_configured: true,
+        pub_date: None,
+        release_notes: None,
+        download_url: Some(https_url.into()),
+        sha256: Some(sha.clone()),
+        mirror_node_label: None,
+        message: "发现新版本".into(),
+    });
+    let pinned = root.verified_update_candidate().expect("verified update pinned");
+    assert_eq!(pinned.version, "0.2.9");
+    assert!(validate_production_update_install(Some(&pinned), https_url, &sha, false).is_ok());
+    assert!(validate_production_update_install(Some(&pinned), https_url, &sha, true).is_ok());
+
+    // An unverified candidate struct (signature_verified == false) MUST also be rejected even for launch_installer=false.
+    let mut unverified_candidate = pinned.clone();
+    unverified_candidate.signature_verified = false;
+    assert_eq!(
+        validate_production_update_install(Some(&unverified_candidate), https_url, &sha, false)
+            .unwrap_err()
+            .code,
+        "update_signature_unverified"
+    );
+
+    // Mismatched URL or SHA-256 against Core-pinned candidate MUST be rejected for BOTH launch_installer=false and true!
+    for launch_opt in [Some(false), Some(true)] {
+        let mismatch_url = root
+            .handle(&IpcRequest {
+                schema_version: 1,
+                request_id: memoweave_domain::RunId::new(),
+                action: DesktopAction::DownloadAndInstallUpdate {
+                    download_url: "https://evil.example.com/fake.exe".into(),
+                    expected_sha256: sha.clone(),
+                    launch_installer: launch_opt,
+                },
+            })
+            .unwrap_err();
+        assert_eq!(mismatch_url.code, "update_signature_unverified");
+
+        let mismatch_sha = root
+            .handle(&IpcRequest {
+                schema_version: 1,
+                request_id: memoweave_domain::RunId::new(),
+                action: DesktopAction::DownloadAndInstallUpdate {
+                    download_url: https_url.into(),
+                    expected_sha256: "f".repeat(64),
+                    launch_installer: launch_opt,
+                },
+            })
+            .unwrap_err();
+        assert_eq!(mismatch_sha.code, "update_signature_unverified");
+    }
+
+    // 4. An unsigned CheckAppUpdate result MUST clear previously pinned verified_update!
+    root.sync_verified_update_from_check(&AppUpdateCheckResult {
+        current_version: "0.1.68".into(),
+        latest_version: Some("0.2.10".into()),
+        update_available: true,
+        signature_verified: false,
+        updater_configured: true,
+        pub_date: None,
+        release_notes: None,
+        download_url: Some(https_url.into()),
+        sha256: Some(sha.clone()),
+        mirror_node_label: None,
+        message: "未签名".into(),
+    });
+    assert!(root.verified_update_candidate().is_none());
+    assert_eq!(
+        validate_production_update_install(None, https_url, &sha, false)
+            .unwrap_err()
+            .code,
+        "update_signature_unverified"
+    );
+    assert_eq!(
+        validate_production_update_install(None, https_url, &sha, true)
+            .unwrap_err()
+            .code,
+        "update_signature_unverified"
+    );
+}

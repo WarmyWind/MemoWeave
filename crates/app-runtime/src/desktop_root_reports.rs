@@ -682,10 +682,27 @@ impl DesktopRoot {
                     return range.start.utc < period.end.utc && range.end.utc >= period.start.utc;
                 }
                 OccurrenceTime::Unknown { .. } => {
-                    if let Some(m_at) = self.modules.sources.imported_modified_at(&record.source)
-                        && m_at.utc.timestamp_millis() >= crate::folder_organizer::MIN_VALID_WORK_MS
+                    let mtime_raw = self
+                        .modules
+                        .sources
+                        .imported_modified_at(&record.source)
+                        .map(|m| m.utc.timestamp_millis())
+                        .filter(|&ms| ms >= crate::folder_organizer::MIN_VALID_WORK_MS);
+                    let ref_now_ms = period.end.utc.timestamp_millis();
+                    let explicit_hint = crate::folder_organizer::extract_explicit_period_ms(
+                        &record.display_name,
+                        ref_now_ms,
+                    );
+                    let resolved_ms = match (mtime_raw, explicit_hint) {
+                        (Some(m), Some(h)) if m.saturating_sub(h) > 30 * 86_400_000 => Some(h),
+                        (Some(m), _) => Some(m),
+                        (None, Some(h)) => Some(h),
+                        (None, None) => None,
+                    };
+                    if let Some(work_ms) = resolved_ms
+                        && let Some(dt) = chrono::DateTime::from_timestamp_millis(work_ms)
                     {
-                        let m_date = m_at.utc.with_timezone(&zone).date_naive();
+                        let m_date = dt.with_timezone(&zone).date_naive();
                         return m_date >= period_start_date && m_date <= period_end_date;
                     }
                 }

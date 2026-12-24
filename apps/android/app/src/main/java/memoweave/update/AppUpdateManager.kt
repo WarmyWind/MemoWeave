@@ -226,12 +226,171 @@ object AppUpdateManager {
         }
     }
 
+    internal sealed class ApkDownloadOutcome {
+        data class ReadyToInstall(
+            val apkFile: File,
+            val routeLabel: String,
+            val verifiedSha256: String,
+        ) : ApkDownloadOutcome()
+
+        data class RefusedBrowserFallback(
+            val reasonMessage: String,
+            val releasePageUrl: String,
+        ) : ApkDownloadOutcome()
+    }
+
+    internal fun computeFileSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun downloadAndVerifyApk(
+        info: AppUpdateInfo,
+        updatesDir: File,
+        routesProvider: (String) -> List<ResolvedMirrorRoute>,
+        routeDownloader: (route: ResolvedMirrorRoute, partFile: File, onProgress: (Int) -> Unit) -> Unit,
+        onRouteChanged: (ResolvedMirrorRoute, Int) -> Unit = { _, _ -> },
+        onProgress: (Int) -> Unit = {},
+        onLaunchInstaller: (File, String) -> Unit,
+    ): ApkDownloadOutcome {
+        val preflight = evaluateInAppInstallPreflight(info)
+        if (preflight is InAppInstallPreflight.RefusedOpenBrowser) {
+            return ApkDownloadOutcome.RefusedBrowserFallback(
+                reasonMessage = preflight.reasonMessage,
+                releasePageUrl = preflight.releasePageUrl,
+            )
+        }
+        val allowed = preflight as InAppInstallPreflight.Allowed
+        updatesDir.mkdirs()
+        val partFile = File(updatesDir, "memoweave-update.apk.part")
+        val finalFile = File(updatesDir, "memoweave-update.apk")
+        if (partFile.exists()) partFile.delete()
+
+        val routes = routesProvider(allowed.apkDownloadUrl).filter { route ->
+            // Defense in depth: non-direct mirror routes require both verified signature and 64-hex SHA-256.
+            route.isDirect || (info.signatureVerified && extractSha256Digest(info.expectedSha256) != null)
+        }
+        var succeededRoute: ResolvedMirrorRoute? = null
+        var verifiedSha: String? = null
+        var lastErr: Exception? = null
+        for ((idx, route) in routes.withIndex()) {
+            try {
+                onRouteChanged(route, idx)
+                routeDownloader(route, partFile, onProgress)
+                if (!partFile.isFile) {
+                    lastErr = IllegalStateException("未找到已下载的安装包临时文件")
+                    continue
+                }
+                val actualSha = computeFileSha256Hex(partFile)
+                if (!actualSha.equals(allowed.expectedSha256, ignoreCase = true)) {
+                    partFile.delete()
+                    lastErr = IllegalStateException(
+                        if (idx < routes.lastIndex) {
+                            "镜像文件 SHA-256 校验失败，正在切换备用节点..."
+                        } else {
+                            "安装包 SHA-256 校验不匹配，已删除临时文件并取消安装"
+                        },
+                    )
+                    if (idx < routes.lastIndex) {
+                        onProgress(0)
+                    }
+                    continue
+                }
+                succeededRoute = route
+                verifiedSha = actualSha
+                break
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        if (succeededRoute == null || verifiedSha == null) {
+            partFile.delete()
+            throw lastErr ?: IllegalStateException("所有加速节点与官方源均下载失败")
+        }
+        if (finalFile.exists()) finalFile.delete()
+        if (!partFile.renameTo(finalFile)) {
+            partFile.delete()
+            throw IllegalStateException("无法保存已下载的 APK")
+        }
+        onLaunchInstaller(finalFile, succeededRoute.nodeLabel)
+        return ApkDownloadOutcome.ReadyToInstall(
+            apkFile = finalFile,
+            routeLabel = succeededRoute.nodeLabel,
+            verifiedSha256 = verifiedSha,
+        )
+    }
+
+    private fun downloadRouteToFile(
+        route: ResolvedMirrorRoute,
+        partFile: File,
+        expectedSizeBytes: Long?,
+        onProgress: (Int) -> Unit,
+    ) {
+        val existingBytes = if (partFile.exists()) partFile.length() else 0L
+        val headers = if (existingBytes > 0L) {
+            mapOf("Range" to "bytes=$existingBytes-")
+        } else {
+            emptyMap()
+        }
+        val conn = openSecureConnection(route.url, headers)
+        val status = conn.responseCode
+        if (status == 416 && existingBytes > 0L) {
+            conn.disconnect()
+            return
+        }
+        if (status !in listOf(200, 206)) {
+            conn.disconnect()
+            throw IllegalStateException("HTTP $status")
+        }
+        val append = status == 206 && existingBytes > 0L
+        var readTotal = if (append) existingBytes else 0L
+        val contentLen = conn.contentLengthLong
+        val totalBytes = when {
+            append && contentLen > 0L -> existingBytes + contentLen
+            !append && contentLen > 0L -> contentLen
+            else -> expectedSizeBytes ?: -1L
+        }
+        try {
+            conn.inputStream.use { input ->
+                java.io.FileOutputStream(partFile, append).use { out ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        readTotal += n
+                        if (totalBytes > 0L) {
+                            val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                            onProgress(pct)
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun downloadAndInstall(context: Context) {
         ensureLoaded(context)
         val info = mutableState.value.info ?: return
-        val apkUrl = info.apkDownloadUrl
-        if (!isSafeHttpsUrl(apkUrl)) {
-            openReleasePage(context)
+        val preflight = evaluateInAppInstallPreflight(info)
+        if (preflight is InAppInstallPreflight.RefusedOpenBrowser) {
+            mutableState.update {
+                it.copy(
+                    downloading = false,
+                    error = preflight.reasonMessage,
+                    statusNotice = null,
+                )
+            }
             return
         }
         if (!downloadInFlight.compareAndSet(false, true)) return
@@ -241,26 +400,27 @@ object AppUpdateManager {
                 downloading = true,
                 downloadProgress = 0,
                 error = null,
-                statusNotice = "正在从 GitHub 下载更新包…",
+                statusNotice = "正在准备下载已校验的官方更新包…",
             )
         }
         scope.launch {
             try {
                 val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
-                val partFile = File(updatesDir, "memoweave-update.apk.part")
-                val finalFile = File(updatesDir, "memoweave-update.apk")
-                if (partFile.exists()) partFile.delete()
-
-                val routes = DownloadMirrorRouter.buildRoutesForUrl(appCtx, apkUrl!!, allowProbe = true)
-                var succeededRoute: ResolvedMirrorRoute? = null
-                var lastErr: Exception? = null
-                for ((idx, route) in routes.withIndex()) {
-                    try {
-                        val existingBytes = if (partFile.exists()) partFile.length() else 0L
-                        val notice = if (idx == 0) {
-                            "正在通过 ${route.nodeLabel} 下载更新包…"
-                        } else {
-                            "已自动切换至 ${route.nodeLabel} 断点续传…"
+                val outcome = downloadAndVerifyApk(
+                    info = info,
+                    updatesDir = updatesDir,
+                    routesProvider = { apkUrl ->
+                        DownloadMirrorRouter.buildRoutesForUrl(appCtx, apkUrl, allowProbe = true)
+                    },
+                    routeDownloader = { route, partFile, onProgress ->
+                        downloadRouteToFile(route, partFile, info.apkSizeBytes, onProgress)
+                    },
+                    onRouteChanged = { route, idx ->
+                        val resuming = idx > 0 && File(updatesDir, "memoweave-update.apk.part").length() > 0L
+                        val notice = when {
+                            idx == 0 -> "正在通过 ${route.nodeLabel} 下载更新包…"
+                            resuming -> "已自动切换至 ${route.nodeLabel} 断点续传…"
+                            else -> "已自动切换至 ${route.nodeLabel} 重新下载…"
                         }
                         mutableState.update {
                             it.copy(
@@ -268,83 +428,31 @@ object AppUpdateManager {
                                 statusNotice = notice,
                             )
                         }
-                        val headers = if (existingBytes > 0L) {
-                            mapOf("Range" to "bytes=$existingBytes-")
-                        } else {
-                            emptyMap()
+                    },
+                    onProgress = { pct ->
+                        mutableState.update { it.copy(downloadProgress = pct) }
+                    },
+                    onLaunchInstaller = { finalFile, routeLabel ->
+                        mutableState.update {
+                            it.copy(
+                                downloading = false,
+                                downloadProgress = 100,
+                                downloadedApkPath = finalFile.absolutePath,
+                                statusNotice = "已通过 $routeLabel 下载并校验完成，正在拉起安装程序…",
+                            )
                         }
-                        val conn = openSecureConnection(route.url, headers)
-                        val status = conn.responseCode
-                        if (status == 416 && existingBytes > 0L) {
-                            conn.disconnect()
-                            succeededRoute = route
-                            break
-                        }
-                        if (status !in listOf(200, 206)) {
-                            conn.disconnect()
-                            throw IllegalStateException("HTTP $status")
-                        }
-                        val append = status == 206 && existingBytes > 0L
-                        var readTotal = if (append) existingBytes else 0L
-                        val contentLen = conn.contentLengthLong
-                        val totalBytes = when {
-                            append && contentLen > 0L -> existingBytes + contentLen
-                            !append && contentLen > 0L -> contentLen
-                            else -> info.apkSizeBytes ?: -1L
-                        }
-                        conn.inputStream.use { input ->
-                            java.io.FileOutputStream(partFile, append).use { out ->
-                                val buf = ByteArray(32 * 1024)
-                                while (true) {
-                                    val n = input.read(buf)
-                                    if (n <= 0) break
-                                    out.write(buf, 0, n)
-                                    readTotal += n
-                                    if (totalBytes > 0L) {
-                                        val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                        mutableState.update { it.copy(downloadProgress = pct) }
-                                    }
-                                }
-                            }
-                        }
-                        conn.disconnect()
-                        succeededRoute = route
-                        break
-                    } catch (e: Exception) {
-                        lastErr = e
+                        launchApkInstaller(appCtx, finalFile)
+                    },
+                )
+                if (outcome is ApkDownloadOutcome.RefusedBrowserFallback) {
+                    mutableState.update {
+                        it.copy(
+                            downloading = false,
+                            error = outcome.reasonMessage,
+                            statusNotice = null,
+                        )
                     }
                 }
-                if (succeededRoute == null) {
-                    throw lastErr ?: IllegalStateException("所有加速节点与官方源均下载失败")
-                }
-
-                val digest = MessageDigest.getInstance("SHA-256")
-                partFile.inputStream().use { input ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        digest.update(buf, 0, n)
-                    }
-                }
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                val expectedSha = info.expectedSha256?.lowercase()
-                if (expectedSha != null && actualSha != expectedSha) {
-                    partFile.delete()
-                    throw IllegalStateException("安装包 SHA-256 校验不匹配，已取消安装")
-                }
-                if (finalFile.exists()) finalFile.delete()
-                check(partFile.renameTo(finalFile)) { "无法保存已下载的 APK" }
-
-                mutableState.update {
-                    it.copy(
-                        downloading = false,
-                        downloadProgress = 100,
-                        downloadedApkPath = finalFile.absolutePath,
-                        statusNotice = "已通过 ${succeededRoute.nodeLabel} 下载并校验完成，正在拉起安装程序…",
-                    )
-                }
-                launchApkInstaller(appCtx, finalFile)
             } catch (e: Exception) {
                 mutableState.update {
                     it.copy(
@@ -392,6 +500,55 @@ object AppUpdateManager {
         appCtx.startActivity(installIntent)
     }
 
+    internal fun resolveLatestUpdateFromRoutes(
+        routes: List<ResolvedMirrorRoute>,
+        currentVersion: String,
+        currentVersionCode: Int,
+        httpGet: (String) -> Pair<Int, String?>,
+        fallbackReleasesApiUrl: String = OfficialUpdateChannel.DEFAULT_RELEASES_API_URL,
+        pubKeyB64: String = OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+    ): AppUpdateInfo {
+        for (route in routes) {
+            val res = runCatching { httpGet(route.url) }.getOrNull() ?: continue
+            if (res.first in 200..299 && res.second != null) {
+                val parsed = runCatching {
+                    parseAndroidUpdatePayload(
+                        rawJson = res.second!!,
+                        currentVersion = currentVersion,
+                        currentVersionCode = currentVersionCode,
+                        pubKeyB64 = pubKeyB64,
+                    )
+                }.getOrNull() ?: continue
+                // Reject invalid/tampered signatures from any source (including direct).
+                if (parsed.signature != null && !parsed.signatureVerified) {
+                    continue
+                }
+                // Unconditionally reject ALL non-direct mirror responses unless Ed25519 signature verified,
+                // so a compromised mirror returning unsigned {"version":"0.1.0","platforms":{}} cannot freeze updates.
+                if (!route.isDirect && !parsed.signatureVerified) {
+                    continue
+                }
+                return parsed.copy(
+                    mirrorNodeLabel = route.nodeLabel,
+                    message = "${parsed.message}（节点：${route.nodeLabel}）",
+                )
+            }
+        }
+        val fallback = httpGet(fallbackReleasesApiUrl)
+        if (fallback.first == 404) {
+            return buildUpToDateInfo(currentVersion, currentVersionCode)
+        }
+        if (fallback.first in 200..299 && fallback.second != null) {
+            return parseAndroidUpdatePayload(
+                rawJson = fallback.second!!,
+                currentVersion = currentVersion,
+                currentVersionCode = currentVersionCode,
+                pubKeyB64 = pubKeyB64,
+            ).copy(mirrorNodeLabel = "GitHub 官方 API")
+        }
+        throw IllegalStateException("HTTP ${fallback.first}")
+    }
+
     private fun fetchLatestUpdateInfo(
         context: Context,
         currentVersion: String,
@@ -402,34 +559,12 @@ object AppUpdateManager {
             OfficialUpdateChannel.DEFAULT_FEED_URL,
             allowProbe = true,
         )
-        for (route in routes) {
-            val res = runCatching { httpGetJson(route.url) }.getOrNull() ?: continue
-            if (res.first in 200..299 && res.second != null) {
-                val parsed = runCatching {
-                    parseAndroidUpdatePayload(res.second!!, currentVersion, currentVersionCode)
-                }.getOrNull() ?: continue
-                // Reject invalid or unsigned manifests coming from third-party mirrors.
-                if (parsed.signature != null && !parsed.signatureVerified) {
-                    continue
-                }
-                if (!route.isDirect && parsed.apkDownloadUrl != null && !parsed.signatureVerified) {
-                    continue
-                }
-                return parsed.copy(
-                    mirrorNodeLabel = route.nodeLabel,
-                    message = "${parsed.message}（节点：${route.nodeLabel}）",
-                )
-            }
-        }
-        val fallback = httpGetJson(OfficialUpdateChannel.DEFAULT_RELEASES_API_URL)
-        if (fallback.first == 404) {
-            return buildUpToDateInfo(currentVersion, currentVersionCode)
-        }
-        if (fallback.first in 200..299 && fallback.second != null) {
-            return parseAndroidUpdatePayload(fallback.second!!, currentVersion, currentVersionCode)
-                .copy(mirrorNodeLabel = "GitHub 官方 API")
-        }
-        throw IllegalStateException("HTTP ${fallback.first}")
+        return resolveLatestUpdateFromRoutes(
+            routes = routes,
+            currentVersion = currentVersion,
+            currentVersionCode = currentVersionCode,
+            httpGet = ::httpGetJson,
+        )
     }
 
     private fun httpGetJson(url: String): Pair<Int, String?> {

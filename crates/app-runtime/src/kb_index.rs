@@ -75,17 +75,46 @@ pub(crate) fn extract_terms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) 
                     }
                 }
             }
-        } else if chars[i].is_ascii_alphanumeric() {
+        } else if chars[i].is_ascii_alphanumeric()
+            || (chars[i] == '.'
+                && i + 1 < chars.len()
+                && chars[i + 1].is_ascii_alphabetic()
+                && (i == 0 || !chars[i - 1].is_ascii_alphanumeric()))
+        {
             let start = i;
             while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_' | '.'))
+                && (chars[i].is_ascii_alphanumeric()
+                    || matches!(chars[i], '-' | '_' | '.' | '+' | '#'))
             {
                 i += 1;
             }
-            let word: String = chars[start..i].iter().collect();
-            let word = word.trim_matches(['-', '_', '.']);
+            let raw: String = chars[start..i].iter().collect();
+            let word = raw
+                .trim_start_matches(['-', '_'])
+                .trim_end_matches(['-', '_', '.']);
+            let word = if word.starts_with('.')
+                && !word.as_bytes().get(1).is_some_and(|b| b.is_ascii_alphabetic())
+            {
+                word.trim_start_matches('.')
+            } else {
+                word
+            };
             if word.len() >= 2 && !is_stop(word) {
                 ascii.insert(word.to_owned());
+                if let Some(stripped) = word.strip_prefix('.')
+                    && stripped.len() >= 2
+                    && !is_stop(stripped)
+                {
+                    ascii.insert(stripped.to_owned());
+                }
+                if word.contains(['+', '#']) {
+                    for part in word.split(['+', '#']) {
+                        let p = part.trim_matches(['-', '_', '.']);
+                        if p.len() >= 2 && !is_stop(p) {
+                            ascii.insert(p.to_owned());
+                        }
+                    }
+                }
             }
         } else {
             i += 1;
@@ -95,18 +124,32 @@ pub(crate) fn extract_terms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) 
 }
 
 pub(crate) fn contains_ascii_word(hay: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
     let mut from = 0;
     while let Some(pos) = hay[from..].find(word) {
         let abs = from + pos;
-        let left_ok =
-            abs == 0 || !hay[..abs].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+        let left_ok = abs == 0
+            || !hay[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
         let end = abs + word.len();
-        let right_ok =
-            end == hay.len() || !hay[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        let next_ch = hay[end..].chars().next();
+        let right_ok = match next_ch {
+            None => true,
+            Some(c) => {
+                !c.is_ascii_alphanumeric()
+                    && !(word.ends_with('+') && c == '+')
+                    && !(word.ends_with('#') && c == '#')
+            }
+        };
         if left_ok && right_ok {
             return true;
         }
-        from = abs + 1;
+        let step = hay[abs..].chars().next().map_or(1, char::len_utf8);
+        from = abs + step;
     }
     false
 }
@@ -385,6 +428,148 @@ pub(crate) fn l2_normalize_vec(vec: &mut [f32]) {
     }
 }
 
+const EMBED_SUMMARY_SHORT_LIMIT: usize = 900;
+const EMBED_HEAD_CHARS: usize = 420;
+const EMBED_MID_CHARS: usize = 580;
+const EMBED_TAIL_CHARS: usize = 300;
+const EMBED_TOTAL_MAX_CHARS: usize = 1550;
+
+const HIGH_SALIENCE_MARKERS: &[&str] = &[
+    "核心决议", "关键事实", "最终核准", "结论", "决议", "决定", "验收", "核准", "签字",
+    "decision", "conclusion",
+];
+
+const STD_SALIENCE_MARKERS: &[&str] = &[
+    "核心", "风险", "方案", "负责人", "预算", "经费", "截至", "截止", "有效期", "排期",
+    "里程碑", "回滚", "停机", "切换", "折扣", "成本", "owner", "budget", "deadline", "risk",
+];
+
+fn score_salient_span(text: &str, line_freq: usize) -> f64 {
+    let lc = text.to_lowercase();
+    let mut score = 0.0f64;
+    for marker in HIGH_SALIENCE_MARKERS {
+        if lc.contains(marker) {
+            score += 4.0;
+        }
+    }
+    for marker in STD_SALIENCE_MARKERS {
+        if lc.contains(marker) {
+            score += 2.0;
+        }
+    }
+    if score > 0.0 && lc.chars().any(|c| c.is_ascii_digit()) {
+        score += 1.5;
+    }
+    if line_freq > 1 {
+        score /= (line_freq as f64) * 2.0;
+    }
+    score
+}
+
+/// Builds a balanced multi-span summary for neural embedding when `summary` exceeds 900 chars:
+/// preserves head (~420 chars) + highest-salience/middle span (~580 chars) + tail (~300 chars)
+/// using char-indexed slices so UTF-8 boundaries are always valid.
+pub(crate) fn extract_balanced_embed_summary(summary: &str) -> String {
+    let trimmed = summary.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= EMBED_SUMMARY_SHORT_LIMIT {
+        return trimmed.to_owned();
+    }
+
+    let head_end = EMBED_HEAD_CHARS.min(chars.len());
+    let tail_start = chars.len().saturating_sub(EMBED_TAIL_CHARS).max(head_end);
+    if tail_start <= head_end {
+        return chars.into_iter().take(EMBED_TOTAL_MAX_CHARS).collect();
+    }
+
+    // Split into line spans with char indices and count line repetition frequency
+    // so repeated boilerplate headers/footers do not outscore unique fact paragraphs.
+    let mut lines: Vec<(usize, usize, String)> = Vec::new();
+    let mut line_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut cursor = 0usize;
+    while cursor < chars.len() {
+        let mut end = cursor;
+        while end < chars.len() && chars[end] != '\n' {
+            end += 1;
+        }
+        let line: String = chars[cursor..end].iter().collect();
+        let norm = line.trim().to_owned();
+        if !norm.is_empty() {
+            *line_counts.entry(norm.clone()).or_default() += 1;
+            lines.push((cursor, end, norm));
+        }
+        cursor = end + 1;
+    }
+
+    let mut best: Option<(f64, usize, usize)> = None;
+    for (ls, le, norm) in &lines {
+        if *le <= head_end || *ls >= tail_start {
+            continue;
+        }
+        let freq = line_counts.get(norm).copied().unwrap_or(1);
+        let seg_start = (*ls).max(head_end);
+        let seg_end = (*le).min(tail_start);
+        let seg_len = seg_end.saturating_sub(seg_start);
+        if seg_len <= EMBED_MID_CHARS {
+            let text: String = chars[seg_start..seg_end].iter().collect();
+            let sc = score_salient_span(&text, freq);
+            if sc > 0.0 && best.is_none_or(|(b_sc, _, _)| sc > b_sc) {
+                best = Some((sc, seg_start, seg_end));
+            }
+        } else {
+            // Long single-paragraph document without newlines: scan sliding 240-char windows.
+            const WIN: usize = 240;
+            const STEP: usize = 120;
+            let mut pos = seg_start;
+            while pos < seg_end {
+                let wend = (pos + WIN).min(seg_end);
+                let text: String = chars[pos..wend].iter().collect();
+                let sc = score_salient_span(&text, freq);
+                if sc > 0.0 && best.is_none_or(|(b_sc, _, _)| sc > b_sc) {
+                    best = Some((sc, pos, wend));
+                }
+                if wend == seg_end {
+                    break;
+                }
+                pos += STEP;
+            }
+        }
+    }
+
+    let (mid_start, mid_end) = if let Some((_, bs, be)) = best {
+        let span = be.saturating_sub(bs);
+        let lead = EMBED_MID_CHARS.saturating_sub(span) / 4;
+        let max_start = tail_start.saturating_sub(EMBED_MID_CHARS).max(head_end);
+        let ms = bs.saturating_sub(lead).clamp(head_end, max_start);
+        let me = (ms + EMBED_MID_CHARS).min(tail_start);
+        (ms, me)
+    } else {
+        // Fallback: balanced middle third of the document.
+        let center = chars.len() / 2;
+        let max_start = tail_start.saturating_sub(EMBED_MID_CHARS).max(head_end);
+        let ms = center
+            .saturating_sub(EMBED_MID_CHARS / 2)
+            .clamp(head_end, max_start);
+        let me = (ms + EMBED_MID_CHARS).min(tail_start);
+        (ms, me)
+    };
+
+    let head: String = chars[..head_end].iter().collect();
+    let mid: String = chars[mid_start..mid_end].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+    let mut out = String::with_capacity(head.len() + mid.len() + tail.len() + 12);
+    out.push_str(head.trim_end());
+    if !mid.trim().is_empty() {
+        out.push_str(" … ");
+        out.push_str(mid.trim());
+    }
+    if !tail.trim().is_empty() {
+        out.push_str(" … ");
+        out.push_str(tail.trim_start());
+    }
+    out
+}
+
 pub(crate) fn format_node_embed_text(
     title: &str,
     aliases: &[String],
@@ -402,9 +587,9 @@ pub(crate) fn format_node_embed_text(
         parts.push(format!("标签：{}", tags.join("、")));
     }
     if !summary.trim().is_empty() {
-        parts.push(summary.trim().chars().take(900).collect());
+        parts.push(extract_balanced_embed_summary(summary));
     }
-    parts.join("；").chars().take(1200).collect()
+    parts.join("；").chars().take(EMBED_TOTAL_MAX_CHARS).collect()
 }
 
 pub(crate) trait KbTextEmbedder: Send + Sync {
@@ -416,5 +601,71 @@ pub(crate) trait KbTextEmbedder: Send + Sync {
             .into_iter()
             .next()
             .ok_or_else(|| "empty_query_embedding".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_08_format_node_embed_text_preserves_head_salient_middle_and_tail_on_long_docs() {
+        let short = "短文档摘要内容，长度不足900字符。";
+        assert_eq!(extract_balanced_embed_summary(short), short);
+
+        let pre = "【背景说明】例行巡检与会议室排班记录，常规行政模板说明，不构成最终预算签批或正式合同变更依据。\n";
+        let post = "【附录备忘】每周三上午十点例会，投影仪由行政维护，文档编号 WIKI-001。\n";
+        let mut long_doc = String::new();
+        for _ in 0..24 {
+            long_doc.push_str(pre);
+        }
+        long_doc.push_str("核心决议与关键事实：停机窗口严格控制在12分钟以内，回滚演练由何志远签字验收。\n");
+        for _ in 0..20 {
+            long_doc.push_str(post);
+        }
+        long_doc.push_str("尾部归档签收编号 END-MARKER-9981。");
+        assert!(long_doc.chars().count() > 2000);
+
+        let embed = format_node_embed_text(
+            "星桥数据库迁移白皮书",
+            &["星桥方案".into()],
+            &["迁移".into()],
+            &long_doc,
+        );
+        assert!(embed.chars().count() <= EMBED_TOTAL_MAX_CHARS);
+        assert!(embed.contains("星桥数据库迁移白皮书"));
+        assert!(embed.contains("【背景说明】"));
+        assert!(
+            embed.contains("核心决议与关键事实：停机窗口严格控制在12分钟以内"),
+            "embed text lost middle core fact: {embed}"
+        );
+        assert!(embed.contains("END-MARKER-9981"));
+
+        // Single-line Unicode/emoji document without newlines must also stay UTF-8 safe & capture middle fact.
+        let mut no_nl = "🚀常规背景段落描述".repeat(120);
+        no_nl.push_str("最终核准预算金额为260万元，负责人林知微。");
+        no_nl.push_str(&"📌尾部附加说明信息".repeat(100));
+        let embed_no_nl = format_node_embed_text("无换行长文", &[], &[], &no_nl);
+        assert!(embed_no_nl.chars().count() <= EMBED_TOTAL_MAX_CHARS);
+        assert!(embed_no_nl.contains("260万元"));
+        assert!(embed_no_nl.contains("林知微"));
+    }
+
+    #[test]
+    fn p2_09_extract_terms_and_fts_preserve_symbol_tokens() {
+        let (_, asc) = extract_terms("后端采用 C++ / C# 与 F# 和 .NET 混合架构");
+        assert!(asc.contains("c++"), "missing c++ in {asc:?}");
+        assert!(asc.contains("c#"), "missing c# in {asc:?}");
+        assert!(asc.contains("f#"), "missing f# in {asc:?}");
+        assert!(asc.contains(".net"), "missing .net in {asc:?}");
+
+        assert!(contains_ascii_word("后端使用c++开发", "c++"));
+        assert!(contains_ascii_word("采用 c#/.net 框架", "c#"));
+        assert!(contains_ascii_word("采用 c#/.net 框架", ".net"));
+        assert!(!contains_ascii_word("abc# 标记", "c#"));
+
+        let expr = build_query_fts_expr("C++ 与 C#");
+        assert!(expr.contains(&fts_encode_token("c++")));
+        assert!(expr.contains(&fts_encode_token("c#")));
     }
 }

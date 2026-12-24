@@ -188,3 +188,138 @@ impl PolicySnapshot {
         result
     }
 }
+
+/// Maximum number of recently revoked grants retained in `PolicySnapshot.grants`
+/// for short-term audit/diagnostics before older revoked records are pruned.
+pub const MAX_RETAINED_REVOKED_GRANTS: usize = 8;
+
+/// Prune already-expired `Permission::Perception` grants and cap retained
+/// `revoked == true` grants to the most recent `MAX_RETAINED_REVOKED_GRANTS`
+/// entries so long-running profiles never grow `PolicySnapshot.grants` unboundedly.
+pub fn compact_grants(grants: &mut Vec<Grant>, now: DateTime<Utc>) {
+    grants.retain(|g| {
+        !(g.permission == Permission::Perception
+            && g.expires_at.is_some_and(|expiry| expiry <= now))
+    });
+    let revoked_count = grants.iter().filter(|g| g.revoked).count();
+    if revoked_count > MAX_RETAINED_REVOKED_GRANTS {
+        let mut to_drop = revoked_count - MAX_RETAINED_REVOKED_GRANTS;
+        grants.retain(|g| {
+            if g.revoked && to_drop > 0 {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// Mark the matching non-revoked grant as revoked, move it to the tail so it
+/// remains inside the recent audit window, and compact stale revoked/expired
+/// entries. Returns `true` only if an active grant transitioned to revoked.
+pub fn revoke_grant(grants: &mut Vec<Grant>, id: GrantId, now: DateTime<Utc>) -> bool {
+    let Some(pos) = grants.iter().position(|g| g.id == id && !g.revoked) else {
+        return false;
+    };
+    let mut revoked = grants.remove(pos);
+    revoked.revoked = true;
+    grants.push(revoked);
+    compact_grants(grants, now);
+    true
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn sample_grant(permission: Permission, id_suffix: &str, expires_at: Option<DateTime<Utc>>, revoked: bool) -> Grant {
+        Grant {
+            id: GrantId::new(),
+            permission,
+            resources: BTreeSet::from([Resource {
+                channel: Channel::Window,
+                id: format!("root-screen:{id_suffix}"),
+            }]),
+            purposes: BTreeSet::from(["work_memory".into()]),
+            use_scope: UseScope::LongTerm,
+            external_providers: BTreeSet::new(),
+            expires_at,
+            revoked,
+        }
+    }
+
+    #[test]
+    fn compact_grants_bounds_revoked_and_prunes_expired_perception_while_preserving_active() {
+        let now = Utc::now();
+        let mut grants = Vec::new();
+        // Add an active long-term memory grant with no expiry.
+        let active_mem = sample_grant(Permission::Memory, "kept-mem", None, false);
+        let active_mem_id = active_mem.id;
+        grants.push(active_mem);
+
+        // Add an expired perception grant (should be dropped).
+        let expired_perc = sample_grant(
+            Permission::Perception,
+            "expired-perc",
+            Some(now - Duration::seconds(1)),
+            false,
+        );
+        let expired_perc_id = expired_perc.id;
+        grants.push(expired_perc);
+
+        // Add 25 perception grants and revoke each one in order.
+        let mut revoked_ids = Vec::new();
+        for i in 0..25 {
+            let g = sample_grant(
+                Permission::Perception,
+                &format!("win-{i}"),
+                Some(now + Duration::days(180)),
+                false,
+            );
+            let gid = g.id;
+            grants.push(g);
+            assert!(revoke_grant(&mut grants, gid, now));
+            // Second revoke on the same grant must be a no-op.
+            assert!(!revoke_grant(&mut grants, gid, now));
+            revoked_ids.push(gid);
+        }
+
+        // Active memory grant preserved, expired perception removed, revoked capped at window.
+        assert!(grants.iter().any(|g| g.id == active_mem_id && !g.revoked));
+        assert!(!grants.iter().any(|g| g.id == expired_perc_id));
+        let kept_revoked: Vec<GrantId> = grants
+            .iter()
+            .filter(|g| g.revoked)
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(kept_revoked.len(), MAX_RETAINED_REVOKED_GRANTS);
+        assert_eq!(
+            kept_revoked,
+            revoked_ids[revoked_ids.len() - MAX_RETAINED_REVOKED_GRANTS..]
+        );
+
+        // Memory grant with `expires_at: None` stays valid past 180 days (e.g., +3650 days).
+        let snap = PolicySnapshot {
+            epochs: Epochs {
+                policy: 1,
+                deletion: 1,
+            },
+            grants,
+        };
+        let query = ScopeQuery {
+            stage: Stage::QueryDisplay,
+            resource: Resource {
+                channel: Channel::Window,
+                id: "root-screen:kept-mem".into(),
+            },
+            purpose: "work_memory".into(),
+            use_scope: UseScope::LongTerm,
+            route: DataRoute::LocalProcess,
+            epochs: snap.epochs.clone(),
+        };
+        assert!(snap.decide(&query, now + Duration::days(365)).allowed);
+        assert!(snap.decide(&query, now + Duration::days(3650)).allowed);
+    }
+}

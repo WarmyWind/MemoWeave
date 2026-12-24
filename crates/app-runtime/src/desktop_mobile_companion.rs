@@ -649,7 +649,12 @@ impl RootMobileCompanion {
             _ => return None,
         };
         let deadline = Instant::now() + Duration::from_secs(90);
+        let mut cancelled = false;
         while Instant::now() < deadline {
+            if root.controls.blocked() || !root.phone_sync.listening() {
+                cancelled = true;
+                break;
+            }
             if let Some(ref msg) = final_msg {
                 if matches!(
                     msg.state.as_str(),
@@ -664,6 +669,10 @@ impl RootMobileCompanion {
                 }
             }
             std::thread::sleep(Duration::from_millis(180));
+            if root.controls.blocked() || !root.phone_sync.listening() {
+                cancelled = true;
+                break;
+            }
             match chat.read(msg_id) {
                 Ok(DesktopView::ChatMessage { message: next }) => {
                     final_msg = Some(next);
@@ -672,6 +681,12 @@ impl RootMobileCompanion {
             }
         }
         let _ = chat.close(msg_id);
+        if cancelled {
+            return Some((
+                "电脑端已停止同步，本次手机对话已取消。".into(),
+                provider_label,
+            ));
+        }
         let final_msg = final_msg?;
         let reply = if let Some(md) = final_msg.markdown.filter(|s| !s.trim().is_empty()) {
             md
@@ -708,7 +723,15 @@ impl RootMobileCompanion {
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut reply: Option<String> = None;
         while Instant::now() < deadline {
+            if root.controls.blocked() || !root.phone_sync.listening() {
+                reply = Some("电脑端已停止同步，本次手机对话已取消。".into());
+                break;
+            }
             std::thread::sleep(Duration::from_millis(180));
+            if root.controls.blocked() || !root.phone_sync.listening() {
+                reply = Some("电脑端已停止同步，本次手机对话已取消。".into());
+                break;
+            }
             let Ok(DesktopView::BuiltinSession { session: cur }) = root.pi.read(session_id) else {
                 break;
             };
@@ -744,40 +767,46 @@ impl RootMobileCompanion {
         } else {
             format!("mobile-{session_id}")
         };
-        let mut sessions = root.load_saved_chat_sessions().unwrap_or_default();
         let ts = now_ms();
         let turn_id = format!("m-{}", RunId::new());
-        let turn = SavedChatTurn {
-            id: turn_id.clone(),
-            question: question.to_owned(),
-            answer: answer.to_owned(),
-            state: "answered".into(),
-            citations: vec![],
-            tool_steps: vec![],
-            thinking_summary: None,
-            workspace_view: None,
-            model: Some(provider.to_owned()),
-            created_at_ms: ts,
-        };
-        if let Some(existing) = sessions.iter_mut().find(|s| s.id == full_id) {
-            existing.turns.push(turn);
-            existing.updated_at_ms = ts;
-            existing.source = Some("mobile".into());
-            let _ = root.save_chat_session(&existing.clone());
-        } else {
-            let preview: String = question.chars().take(48).collect();
-            let created = SavedChatSession {
-                id: full_id.clone(),
-                title: format!("[手机] {preview}"),
-                backend: "mobile".into(),
-                model: Some(provider.to_owned()),
-                updated_at_ms: ts,
-                pinned: false,
-                custom_title: false,
-                source: Some("mobile".into()),
-                turns: vec![turn],
-            };
-            let _ = root.save_chat_session(&created);
+        {
+            if let Ok(_guard) = root.chat_sessions_lock().lock() {
+                let mut sessions = root.load_saved_chat_sessions_unlocked().unwrap_or_default();
+                let turn = SavedChatTurn {
+                    id: turn_id.clone(),
+                    question: question.to_owned(),
+                    answer: answer.to_owned(),
+                    state: "answered".into(),
+                    citations: vec![],
+                    tool_steps: vec![],
+                    thinking_summary: None,
+                    workspace_view: None,
+                    model: Some(provider.to_owned()),
+                    created_at_ms: ts,
+                };
+                let target = if let Some(existing) = sessions.iter_mut().find(|s| s.id == full_id) {
+                    existing.turns.push(turn);
+                    existing.updated_at_ms = ts;
+                    existing.source = Some("mobile".into());
+                    existing.clone()
+                } else {
+                    let preview: String = question.chars().take(48).collect();
+                    SavedChatSession {
+                        id: full_id.clone(),
+                        title: format!("[手机] {preview}"),
+                        backend: "mobile".into(),
+                        model: Some(provider.to_owned()),
+                        updated_at_ms: ts,
+                        pinned: false,
+                        custom_title: false,
+                        source: Some("mobile".into()),
+                        turns: vec![turn],
+                    }
+                };
+                if DesktopRoot::upsert_chat_session_in_list(&mut sessions, &target).is_ok() {
+                    let _ = root.persist_saved_chat_sessions_unlocked(&sessions);
+                }
+            }
         }
         let preview: String = question.chars().take(48).collect();
         let memo_body = format!("手机记录：{question}\n\n电脑回复（{provider}）：{answer}");
@@ -988,73 +1017,94 @@ impl MobileCompanionProvider for RootMobileCompanion {
         drafts: &[MobileDraftItem],
     ) -> Result<(Vec<String>, Vec<MobileChatSessionSummary>), TransferError> {
         let root = self.upgrade()?;
-        let mut sessions = root.load_saved_chat_sessions().unwrap_or_default();
         let mut synced_ids = Vec::with_capacity(drafts.len());
 
-        if !drafts.is_empty() {
-            let inbox_id = "mobile-handoff-inbox".to_owned();
-            let existing_idx = sessions.iter().position(|s| s.id == inbox_id);
-            let mut inbox = existing_idx
-                .map(|i| sessions[i].clone())
-                .unwrap_or_else(|| SavedChatSession {
-                    id: inbox_id.clone(),
-                    title: "来自手机的备忘与对话".into(),
-                    backend: "mobile".into(),
-                    model: Some("手机同步".into()),
-                    updated_at_ms: now_ms(),
-                    pinned: false,
-                    custom_title: true,
-                    source: Some("mobile".into()),
-                    turns: vec![],
-                });
-
-            for draft in drafts {
-                let turn_id = format!("mobile-draft-{}", draft.id);
-                let text = draft.text.trim();
-                let draft_ms = chrono::DateTime::parse_from_rfc3339(&draft.updated_at)
-                    .map(|dt| dt.timestamp_millis().max(0) as u64)
-                    .unwrap_or_else(|_| now_ms());
-                if !text.is_empty() && !inbox.turns.iter().any(|t| t.id == turn_id) {
-                    let date_note = draft
-                        .reference_date
-                        .as_deref()
-                        .filter(|d| !d.is_empty())
-                        .map(|d| format!(" · 参考日期 {d}"))
-                        .unwrap_or_default();
-                    inbox.turns.push(SavedChatTurn {
-                        id: turn_id.clone(),
-                        question: text.to_owned(),
-                        answer: format!(
-                            "已从手机同步至电脑端织记{date_note}。你可以直接在此会话中继续向 AI 提问或整理。"
-                        ),
-                        state: "answered".into(),
-                        citations: vec![],
-                        tool_steps: vec![],
-                        thinking_summary: None,
-                        workspace_view: None,
+        let mut sessions = if !drafts.is_empty() {
+            let mut kb_memos: Vec<(String, String, String, Option<String>, i64)> = Vec::new();
+            let updated_sessions = {
+                let _guard = root
+                    .chat_sessions_lock()
+                    .lock()
+                    .map_err(|_| TransferError::Denied)?;
+                let mut sessions = root.load_saved_chat_sessions_unlocked().unwrap_or_default();
+                let inbox_id = "mobile-handoff-inbox".to_owned();
+                let existing_idx = sessions.iter().position(|s| s.id == inbox_id);
+                let mut inbox = existing_idx
+                    .map(|i| sessions[i].clone())
+                    .unwrap_or_else(|| SavedChatSession {
+                        id: inbox_id.clone(),
+                        title: "来自手机的备忘与对话".into(),
+                        backend: "mobile".into(),
                         model: Some("手机同步".into()),
-                        created_at_ms: draft_ms,
+                        updated_at_ms: now_ms(),
+                        pinned: false,
+                        custom_title: true,
+                        source: Some("mobile".into()),
+                        turns: vec![],
                     });
-                    inbox.updated_at_ms = inbox.updated_at_ms.max(draft_ms).max(now_ms());
+
+                for draft in drafts {
+                    let turn_id = format!("mobile-draft-{}", draft.id);
+                    let text = draft.text.trim();
+                    let draft_ms = chrono::DateTime::parse_from_rfc3339(&draft.updated_at)
+                        .map(|dt| dt.timestamp_millis().max(0) as u64)
+                        .unwrap_or_else(|_| now_ms());
+                    if !text.is_empty() && !inbox.turns.iter().any(|t| t.id == turn_id) {
+                        let date_note = draft
+                            .reference_date
+                            .as_deref()
+                            .filter(|d| !d.is_empty())
+                            .map(|d| format!(" · 参考日期 {d}"))
+                            .unwrap_or_default();
+                        inbox.turns.push(SavedChatTurn {
+                            id: turn_id.clone(),
+                            question: text.to_owned(),
+                            answer: format!(
+                                "已从手机同步至电脑端织记{date_note}。你可以直接在此会话中继续向 AI 提问或整理。"
+                            ),
+                            state: "answered".into(),
+                            citations: vec![],
+                            tool_steps: vec![],
+                            thinking_summary: None,
+                            workspace_view: None,
+                            model: Some("手机同步".into()),
+                            created_at_ms: draft_ms,
+                        });
+                        inbox.updated_at_ms = inbox.updated_at_ms.max(draft_ms).max(now_ms());
+                    }
+                    if !text.is_empty() {
+                        let preview: String = text.chars().take(48).collect();
+                        kb_memos.push((
+                            format!("mobile-session-turn:{inbox_id}:{turn_id}"),
+                            format!("[手机] {preview}"),
+                            text.to_owned(),
+                            draft.reference_date.clone(),
+                            draft_ms as i64,
+                        ));
+                    }
+                    synced_ids.push(draft.id.clone());
                 }
-                if !text.is_empty() {
-                    let preview: String = text.chars().take(48).collect();
-                    let _ = root.kb.upsert_mobile_memo(
-                        &format!("mobile-session-turn:{inbox_id}:{turn_id}"),
-                        &format!("[手机] {preview}"),
-                        text,
-                        draft.reference_date.as_deref(),
-                        draft_ms as i64,
-                    );
+                inbox.source = Some("mobile".into());
+                if DesktopRoot::upsert_chat_session_in_list(&mut sessions, &inbox).is_ok() {
+                    let _ = root.persist_saved_chat_sessions_unlocked(&sessions);
                 }
-                synced_ids.push(draft.id.clone());
+                sessions
+            };
+            for (dedupe, title, body, ref_date, draft_ms) in kb_memos {
+                let _ = root.kb.upsert_mobile_memo(
+                    &dedupe,
+                    &title,
+                    &body,
+                    ref_date.as_deref(),
+                    draft_ms,
+                );
             }
-            inbox.source = Some("mobile".into());
-            let _ = root.save_chat_session(&inbox);
-            sessions = root.load_saved_chat_sessions().unwrap_or(sessions);
             root.notify_agent_state_changed();
             root.notify_control_state_changed();
-        }
+            updated_sessions
+        } else {
+            root.load_saved_chat_sessions().unwrap_or_default()
+        };
 
         sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         let summaries = sessions

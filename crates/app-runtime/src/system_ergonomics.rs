@@ -159,13 +159,13 @@ pub(crate) fn set_autostart_in_subkey(
     }
 }
 
-pub(crate) fn query_autostart_in_subkey(subkey: &str, value_name: &str) -> bool {
+pub(crate) fn query_autostart_command_in_subkey(subkey: &str, value_name: &str) -> Option<String> {
     let sub_w = wide(subkey);
     let val_w = wide(value_name);
     let mut hkey: HKey = ptr::null_mut();
     let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
     if rc != ERROR_SUCCESS || hkey.is_null() {
-        return false;
+        return None;
     }
     let _guard = RegKeyGuard(hkey);
     let mut kind = 0u32;
@@ -180,7 +180,55 @@ pub(crate) fn query_autostart_in_subkey(subkey: &str, value_name: &str) -> bool 
             &mut cb,
         )
     };
-    rc2 == ERROR_SUCCESS && kind == REG_SZ && cb > 2
+    if rc2 != ERROR_SUCCESS || kind != REG_SZ || cb <= 2 || cb > 8192 {
+        return None;
+    }
+    let mut buf = vec![0u16; (cb as usize).div_ceil(2)];
+    let mut actual = (buf.len() * 2) as u32;
+    let rc3 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            ptr::null(),
+            &mut kind,
+            buf.as_mut_ptr().cast(),
+            &mut actual,
+        )
+    };
+    if rc3 != ERROR_SUCCESS || kind != REG_SZ || actual <= 2 {
+        return None;
+    }
+    let u16_len = (actual as usize / 2).min(buf.len());
+    let decoded = String::from_utf16_lossy(&buf[..u16_len])
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+pub(crate) fn query_autostart_in_subkey(subkey: &str, value_name: &str) -> bool {
+    query_autostart_command_in_subkey(subkey, value_name).is_some()
+}
+
+pub(crate) fn is_installed_desktop_exe(exe_path: &Path) -> bool {
+    let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("memoweave-desktop.exe") {
+        return false;
+    }
+    let clean = clean_exe_path(exe_path).to_ascii_lowercase();
+    let temp_prefix = clean_exe_path(&std::env::temp_dir()).to_ascii_lowercase();
+    if !temp_prefix.is_empty() && clean.starts_with(&temp_prefix) {
+        return false;
+    }
+    if clean.contains(r"\target\debug\")
+        || clean.contains(r"\target\release\")
+        || clean.contains(r"\target\deps\")
+    {
+        return false;
+    }
+    true
 }
 
 pub fn normalize_shortcut_combo(raw: &str) -> Result<String, String> {
@@ -280,6 +328,31 @@ impl SystemErgonomicsStore {
 
     pub fn autostart_registered(&self) -> bool {
         query_autostart_in_subkey(&self.run_subkey, AUTOSTART_VALUE_NAME)
+    }
+
+    pub(crate) fn reconcile_launch_at_login_for_exe(&self, exe_path: &Path) -> Result<bool, String> {
+        if !self.settings().launch_at_login {
+            return Ok(false);
+        }
+        let expected_cmd = format!("\"{}\" --autostart", clean_exe_path(exe_path));
+        if let Some(existing) =
+            query_autostart_command_in_subkey(&self.run_subkey, AUTOSTART_VALUE_NAME)
+            && existing.eq_ignore_ascii_case(&expected_cmd)
+        {
+            return Ok(false);
+        }
+        set_autostart_in_subkey(&self.run_subkey, AUTOSTART_VALUE_NAME, true, exe_path)?;
+        Ok(true)
+    }
+
+    pub fn reconcile_launch_at_login(&self) -> Result<bool, String> {
+        let Ok(exe) = std::env::current_exe() else {
+            return Ok(false);
+        };
+        if !is_installed_desktop_exe(&exe) {
+            return Ok(false);
+        }
+        self.reconcile_launch_at_login_for_exe(&exe)
     }
 
     pub fn shortcut_warnings(&self) -> Vec<String> {

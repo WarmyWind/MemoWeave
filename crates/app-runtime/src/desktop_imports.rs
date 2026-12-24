@@ -436,6 +436,7 @@ impl DesktopImports {
             id: format!("root-import-{}", source.stream_id),
         };
         let mut grants = snapshot.grants;
+        memoweave_policy::compact_grants(&mut grants, now.utc);
         grants.push(Grant {
             id: GrantId::new(),
             permission: Permission::Memory,
@@ -443,7 +444,7 @@ impl DesktopImports {
             purposes: BTreeSet::from(["work_memory".into()]),
             use_scope: UseScope::LongTerm,
             external_providers: BTreeSet::new(),
-            expires_at: Some(now.utc + chrono::Duration::days(180)),
+            expires_at: None,
             revoked: false,
         });
         crate::agent_background::extend(&mut grants, &resource);

@@ -8,9 +8,12 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Stateful Silero VAD speech-activity tracker and proactive utterance segmenter (16 kHz mono):
@@ -271,6 +274,7 @@ class AudioPipeline(
     private var manualMaxFrameRms=0f
     @Volatile var discardedMicroClipOnClose: Boolean = false
         private set
+    private val aborted = AtomicBoolean(false)
     private var closed=false
     private var streamId=UUID.randomUUID().toString()
     private var startUtc:String?=null
@@ -389,27 +393,72 @@ class AudioPipeline(
         valid=0;frame.fill(0);unavailableFrame=false
         while(gaps.firstOrNull()?.let {it.last<position-ring.size}==true)gaps.removeFirst()
     }
+    /** Marks this pipeline as aborted (e.g., remote emergency stop / revocation) so pending/tail encodes bail out cleanly. */
+    fun abort() {
+        aborted.set(true)
+    }
+
+    /** Waits up to [timeoutMs] for all in-flight Opus encode/save tasks to drain (`outstanding == 0`). */
+    fun awaitDrain(timeoutMs: Long): Boolean = Companion.awaitDrain(timeoutMs)
+
+    private fun isCaptureAuthorized(): Boolean =
+        !aborted.get() && memoweave.sync.PhoneControls.captureAllowed(app)
+
     private fun submit(segment:AudioSegment) {
         check(segment.inputStart>=position-ring.size && segment.inputEnd<=position)
+        if (!isCaptureAuthorized()) return
         emittedSamples += (segment.coreEnd - segment.coreStart).coerceAtLeast(0L)
         emittedSegments++
         val pcm=ShortArray((segment.inputEnd-segment.inputStart).toInt()) {ring[((segment.inputStart+it)%ring.size).toInt()]}
         val next=++sequence
         val quality=if(gaps.any {it.first<segment.inputEnd && it.last>=segment.inputStart})"source_unavailable" else segment.quality
-        outstanding.incrementAndGet()
         try {
-            encoder.execute {
+            submitTracked(
+                targetExecutor = encoder,
+                onRejected = {
+                    pcm.fill(0)
+                    runCatching {
+                        android.util.Log.w(
+                            "MemoWeaveAudio",
+                            "Opus encoder queue full (capacity=$ENCODER_QUEUE_CAPACITY); dropped segment seq=$next without aborting capture",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    pcm.fill(0)
+                    if (isCaptureAuthorized()) onFailure(error)
+                },
+            ) {
                 try {
-                    val opus=OpusEncoder(app).encode(pcm)
+                    if (!isCaptureAuthorized()) return@submitTracked
+                    val opus = OpusEncoder(app).encode(pcm)
                     try {
-                        val manifest=CachedAudio(id=UUID.randomUUID().toString(),deviceId=deviceId,streamId=streamId,sequence=next,bootId=bootId,
-                            captureStartUtc=requireNotNull(startUtc),originalTimezone=timezone,captureStartElapsedMs=requireNotNull(startElapsedMs),inputStart=segment.inputStart,inputEnd=segment.inputEnd,
-                            coreStart=segment.coreStart,coreEnd=segment.coreEnd,vadSha256=SileroVad.SHA256,audioSha256=AudioCache.sha256(opus),audioBytes=opus.size,quality=quality,captureControl=captureControl,clockUncertaintyMs=clockUncertaintyMs)
-                        cache.save(manifest,opus)
-                        val wire=memoweave.sync.ManifestCodec.build(manifest,opus)
-                        memoweave.sync.ReceiptLedger(app).bind(wire.source,memoweave.sync.ManifestCodec.hash(wire),wire,manifest.id)
-                        CaptureState.update {it.copy(savedOnPhone=cache.committedCount(),cacheBytes=cache.bytesUsed())}
-                        if (OfflineDraftRepository.get(app).current().enabled) {
+                        if (!isCaptureAuthorized()) return@submitTracked
+                        val manifest = CachedAudio(
+                            id = UUID.randomUUID().toString(),
+                            deviceId = deviceId,
+                            streamId = streamId,
+                            sequence = next,
+                            bootId = bootId,
+                            captureStartUtc = requireNotNull(startUtc),
+                            originalTimezone = timezone,
+                            captureStartElapsedMs = requireNotNull(startElapsedMs),
+                            inputStart = segment.inputStart,
+                            inputEnd = segment.inputEnd,
+                            coreStart = segment.coreStart,
+                            coreEnd = segment.coreEnd,
+                            vadSha256 = SileroVad.SHA256,
+                            audioSha256 = AudioCache.sha256(opus),
+                            audioBytes = opus.size,
+                            quality = quality,
+                            captureControl = captureControl,
+                            clockUncertaintyMs = clockUncertaintyMs,
+                        )
+                        cache.save(manifest, opus)
+                        val wire = memoweave.sync.ManifestCodec.build(manifest, opus)
+                        memoweave.sync.ReceiptLedger(app).bind(wire.source, memoweave.sync.ManifestCodec.hash(wire), wire, manifest.id)
+                        CaptureState.update { it.copy(savedOnPhone = cache.committedCount(), cacheBytes = cache.bytesUsed()) }
+                        if (isCaptureAuthorized() && OfflineDraftRepository.get(app).current().enabled) {
                             val occurredInstant = Instant.parse(manifest.captureStartUtc).plusNanos(manifest.coreStart * 62500L)
                             val zoned = occurredInstant.atZone(ZoneId.of(manifest.originalTimezone))
                             val sid = "${manifest.deviceId}:${manifest.streamId}:${manifest.sequence}"
@@ -422,16 +471,25 @@ class AudioPipeline(
                                 pcm16kMono = pcm.copyOf(),
                             )
                         }
+                        if (!isCaptureAuthorized()) return@submitTracked
                         memoweave.sync.SyncCoordinator.triggerUploadNow(app)
                         memoweave.sync.SyncCoordinator.schedule(app)
-                    }finally{opus.fill(0)}
-                }catch(error:Exception){onFailure(error)}finally{pcm.fill(0);outstanding.decrementAndGet()}
+                    } finally {
+                        opus.fill(0)
+                    }
+                } finally {
+                    pcm.fill(0)
+                }
             }
-        }catch(error:Exception){pcm.fill(0);outstanding.decrementAndGet();throw error}
+        } catch (error: Exception) {
+            pcm.fill(0)
+            throw error
+        }
     }
     override fun close() {
         if(closed)return
         try {
+            if (aborted.get()) return
             if(valid>0)consumeFrame()
             if (proactiveVad) {
                 val wasSpeaking = vadTracker.active
@@ -489,7 +547,123 @@ class AudioPipeline(
         }
     }
     companion object {
-        private val encoder=ThreadPoolExecutor(1,1,30,TimeUnit.SECONDS,ArrayBlockingQueue(2),{r->Thread(r,"memoweave-opus").apply {isDaemon=true}},ThreadPoolExecutor.AbortPolicy())
-        val outstanding=AtomicInteger(0)
+        internal const val ENCODER_QUEUE_CAPACITY = 16
+        internal const val ENCODER_THREAD_NAME = "memoweave-opus"
+        private val encoderThreadId = AtomicLong(-1L)
+        private val inEncoderTask = ThreadLocal<Boolean>()
+        private val encoder = ThreadPoolExecutor(
+            1,
+            1,
+            30,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(ENCODER_QUEUE_CAPACITY),
+            { r ->
+                Thread(r, ENCODER_THREAD_NAME).apply {
+                    isDaemon = true
+                    @Suppress("DEPRECATION")
+                    encoderThreadId.set(id)
+                }
+            },
+            ThreadPoolExecutor.AbortPolicy(),
+        )
+        val outstanding = AtomicInteger(0)
+        val backpressureDrops = AtomicLong(0)
+        private val drainLock = Object()
+
+        @Suppress("DEPRECATION")
+        internal fun isOnEncoderThread(): Boolean {
+            val current = Thread.currentThread()
+            return current.id == encoderThreadId.get() ||
+                current.name == ENCODER_THREAD_NAME ||
+                inEncoderTask.get() == true
+        }
+
+        internal fun incrementOutstanding(): Int = outstanding.incrementAndGet()
+
+        internal fun decrementOutstanding(): Int {
+            val remaining = outstanding.decrementAndGet()
+            if (remaining <= 0) {
+                synchronized(drainLock) {
+                    drainLock.notifyAll()
+                }
+            }
+            return remaining
+        }
+
+        /**
+         * Submits [work] onto [targetExecutor] with tracked [outstanding] accounting, catching
+         * [RejectedExecutionException] without propagating it to the caller (records backpressure).
+         * On failure, decrements [outstanding] once BEFORE invoking [onFailure] so failure handlers
+         * never observe a phantom in-flight task or self-deadlock on [awaitDrain].
+         */
+        internal fun submitTracked(
+            targetExecutor: ThreadPoolExecutor = encoder,
+            onRejected: () -> Unit = {},
+            onFailure: ((Exception) -> Unit)? = null,
+            work: () -> Unit,
+        ): Boolean {
+            incrementOutstanding()
+            return try {
+                targetExecutor.execute {
+                    if (targetExecutor === encoder) {
+                        @Suppress("DEPRECATION")
+                        encoderThreadId.set(Thread.currentThread().id)
+                    }
+                    inEncoderTask.set(true)
+                    var decremented = false
+                    fun releaseOutstandingOnce() {
+                        if (!decremented) {
+                            decremented = true
+                            decrementOutstanding()
+                        }
+                    }
+                    try {
+                        work()
+                    } catch (error: Exception) {
+                        releaseOutstandingOnce()
+                        if (onFailure != null) {
+                            onFailure(error)
+                        } else {
+                            throw error
+                        }
+                    } finally {
+                        releaseOutstandingOnce()
+                        inEncoderTask.remove()
+                    }
+                }
+                true
+            } catch (_: RejectedExecutionException) {
+                decrementOutstanding()
+                backpressureDrops.incrementAndGet()
+                onRejected()
+                false
+            } catch (error: Exception) {
+                decrementOutstanding()
+                throw error
+            }
+        }
+
+        fun awaitDrain(timeoutMs: Long): Boolean {
+            if (outstanding.get() <= 0) return true
+            // Defense-in-depth: never self-block when called from the memoweave-opus encoder thread.
+            if (isOnEncoderThread()) return outstanding.get() <= 0
+            if (timeoutMs <= 0L) return outstanding.get() <= 0
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            synchronized(drainLock) {
+                while (outstanding.get() > 0) {
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) return false
+                    val waitMs = remainingNs / 1_000_000L
+                    val waitNs = (remainingNs % 1_000_000L).toInt()
+                    try {
+                        drainLock.wait(waitMs, waitNs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return outstanding.get() <= 0
+                    }
+                }
+                return true
+            }
+        }
     }
 }

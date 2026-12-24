@@ -2,6 +2,14 @@
 use memoweave_domain::{EntityId, SourceRef};
 use serde::{Deserialize, Serialize};
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KbArchiveMode {
@@ -134,11 +142,23 @@ pub struct KbUpdateNodeInput {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub aliases: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub project_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub role: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub identity: Option<Option<String>>,
     #[serde(default)]
     pub verified: Option<bool>,
@@ -164,7 +184,11 @@ pub struct KbUpdateEdgeInput {
     pub relation: Option<String>,
     #[serde(default)]
     pub relation_label: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub note: Option<Option<String>>,
 }
 
@@ -310,11 +334,19 @@ pub struct KbUpdateTimelineEntryInput {
     pub occurred_time: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub project_id: Option<Option<String>>,
     #[serde(default)]
     pub person_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub todo_status: Option<Option<String>>,
 }
 
@@ -860,4 +892,80 @@ pub struct VoiceBookmarkItem {
     #[serde(default)]
     pub note: String,
     pub created_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kb_update_node_input_distinguishes_missing_null_and_value_for_double_options() {
+        let cleared: KbUpdateNodeInput = serde_json::from_str(
+            r#"{"node_id":"n1","project_id":null,"role":null,"identity":null}"#,
+        )
+        .expect("deserialize explicit nulls");
+        assert_eq!(cleared.node_id, "n1");
+        assert_eq!(cleared.project_id, Some(None));
+        assert_eq!(cleared.role, Some(None));
+        assert_eq!(cleared.identity, Some(None));
+
+        let unchanged: KbUpdateNodeInput =
+            serde_json::from_str(r#"{"node_id":"n1"}"#).expect("deserialize omitted fields");
+        assert_eq!(unchanged.project_id, None);
+        assert_eq!(unchanged.role, None);
+        assert_eq!(unchanged.identity, None);
+
+        let updated: KbUpdateNodeInput =
+            serde_json::from_str(r#"{"node_id":"n1","project_id":"p1"}"#)
+                .expect("deserialize string value");
+        assert_eq!(updated.project_id, Some(Some("p1".to_owned())));
+        assert_eq!(updated.role, None);
+        assert_eq!(updated.identity, None);
+
+        // Round-trip serialization preserves None vs Some(None) vs Some(Some(_)).
+        let rt_unchanged: KbUpdateNodeInput =
+            serde_json::from_str(&serde_json::to_string(&unchanged).unwrap()).unwrap();
+        assert_eq!(rt_unchanged.project_id, None);
+        let rt_cleared: KbUpdateNodeInput =
+            serde_json::from_str(&serde_json::to_string(&cleared).unwrap()).unwrap();
+        assert_eq!(rt_cleared.project_id, Some(None));
+        assert_eq!(rt_cleared.role, Some(None));
+        assert_eq!(rt_cleared.identity, Some(None));
+        let rt_updated: KbUpdateNodeInput =
+            serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
+        assert_eq!(rt_updated.project_id, Some(Some("p1".to_owned())));
+    }
+
+    #[test]
+    fn kb_update_edge_and_timeline_inputs_distinguish_missing_null_and_value() {
+        let edge_cleared: KbUpdateEdgeInput =
+            serde_json::from_str(r#"{"edge_id":"e1","note":null}"#).unwrap();
+        assert_eq!(edge_cleared.note, Some(None));
+        let edge_omitted: KbUpdateEdgeInput =
+            serde_json::from_str(r#"{"edge_id":"e1"}"#).unwrap();
+        assert_eq!(edge_omitted.note, None);
+        let edge_set: KbUpdateEdgeInput =
+            serde_json::from_str(r#"{"edge_id":"e1","note":"updated"}"#).unwrap();
+        assert_eq!(edge_set.note, Some(Some("updated".to_owned())));
+
+        let eid = EntityId::new();
+        let tl_cleared: KbUpdateTimelineEntryInput = serde_json::from_str(&format!(
+            r#"{{"entry_id":"{eid}","project_id":null,"todo_status":null}}"#
+        ))
+        .unwrap();
+        assert_eq!(tl_cleared.project_id, Some(None));
+        assert_eq!(tl_cleared.todo_status, Some(None));
+
+        let tl_omitted: KbUpdateTimelineEntryInput =
+            serde_json::from_str(&format!(r#"{{"entry_id":"{eid}"}}"#)).unwrap();
+        assert_eq!(tl_omitted.project_id, None);
+        assert_eq!(tl_omitted.todo_status, None);
+
+        let tl_set: KbUpdateTimelineEntryInput = serde_json::from_str(&format!(
+            r#"{{"entry_id":"{eid}","project_id":"p2","todo_status":"done"}}"#
+        ))
+        .unwrap();
+        assert_eq!(tl_set.project_id, Some(Some("p2".to_owned())));
+        assert_eq!(tl_set.todo_status, Some(Some("done".to_owned())));
+    }
 }

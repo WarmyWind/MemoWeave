@@ -41,5 +41,13 @@
     Abort
 
   memoweave_runtime_checked:
+    ; Sweep any stale __pycache__/*.pyc left in $INSTDIR\local-runtime from older versions on in-place upgrade.
+    IfFileExists "$INSTDIR\local-runtime\python\python.exe" 0 memoweave_pycache_done
+      Push $1
+      nsExec::ExecToStack '"$INSTDIR\local-runtime\python\python.exe" -B -c "import pathlib,shutil,sys;r=pathlib.Path(sys.argv[1]);[shutil.rmtree(p,ignore_errors=True) for p in r.rglob(sys.argv[2])];[p.unlink(missing_ok=True) for p in r.rglob(sys.argv[3])]" "$INSTDIR\local-runtime" "__pycache__" "*.pyc"'
+      Pop $0
+      Pop $1
+      Pop $1
+    memoweave_pycache_done:
     Pop $0
 !macroend

@@ -29,6 +29,8 @@ const MOBILE_BOOKMARK_FALLBACK_SPAN_MS: i64 = 45_000;
 const MOBILE_PENDING_ATTACH_BEFORE_MS: i64 = 30_000;
 const MOBILE_PENDING_ATTACH_AFTER_MS: i64 = 60_000;
 const MOBILE_PENDING_ATTACH_START_WINDOW_MS: i64 = 30_000;
+const MOBILE_PENDING_SEARCH_WINDOW_MS: i64 = 12 * 3_600_000;
+const MOBILE_PENDING_ORPHAN_TTL_MS: i64 = 7 * 24 * 3_600_000;
 const MOBILE_PENDING_SOURCE_PREFIX: &str = "mobile-bm-pending:";
 
 fn normalize_category(raw: Option<&str>) -> Result<String, UiError> {
@@ -100,11 +102,37 @@ fn mobile_bookmark_id(
     )
 }
 
-/// Extracts the latest `[HH:MM:SS]` line timestamp (in Asia/Shanghai, anchored to `entry_start_ms`)
-/// from a coalesced voice timeline entry body. Handles midnight rollover cleanly.
-fn parse_last_hms_line_ms(body: &str, entry_start_ms: i64) -> Option<i64> {
-    let start_local = chrono::DateTime::from_timestamp_millis(entry_start_ms)?
-        .with_timezone(&chrono_tz::Asia::Shanghai);
+fn resolve_hms_in_tz<Tz: TimeZone>(
+    tz: &Tz,
+    base_date: chrono::NaiveDate,
+    t: NaiveTime,
+    entry_start_ms: i64,
+    max_reasonable_ms: i64,
+) -> Option<i64> {
+    let mut cand_ms = tz
+        .from_local_datetime(&base_date.and_time(t))
+        .earliest()
+        .map(|dt| dt.to_utc().timestamp_millis())?;
+    if cand_ms < entry_start_ms.saturating_sub(60_000)
+        && let Some(next_day_ms) = tz
+            .from_local_datetime(&(base_date + Duration::days(1)).and_time(t))
+            .earliest()
+            .map(|dt| dt.to_utc().timestamp_millis())
+        && next_day_ms >= entry_start_ms.saturating_sub(2_000)
+        && next_day_ms <= max_reasonable_ms
+    {
+        cand_ms = next_day_ms;
+    }
+    (cand_ms >= entry_start_ms.saturating_sub(2_000) && cand_ms <= max_reasonable_ms)
+        .then_some(cand_ms)
+}
+
+fn parse_last_hms_line_ms_in_tz<Tz: TimeZone>(
+    body: &str,
+    entry_start_ms: i64,
+    tz: &Tz,
+) -> Option<i64> {
+    let start_local = chrono::DateTime::from_timestamp_millis(entry_start_ms)?.with_timezone(tz);
     let base_date = start_local.date_naive();
     let max_reasonable_ms = entry_start_ms.saturating_add(12 * 3_600_000);
     let mut latest: Option<i64> = None;
@@ -132,28 +160,21 @@ fn parse_last_hms_line_ms(body: &str, entry_start_ms: i64) -> Option<i64> {
         let Some(t) = NaiveTime::from_hms_opt(h, m, s) else {
             continue;
         };
-        let Some(mut cand_ms) = chrono_tz::Asia::Shanghai
-            .from_local_datetime(&base_date.and_time(t))
-            .earliest()
-            .map(|dt| dt.to_utc().timestamp_millis())
-        else {
-            continue;
-        };
-        if cand_ms < entry_start_ms.saturating_sub(60_000)
-            && let Some(next_day_ms) = chrono_tz::Asia::Shanghai
-                .from_local_datetime(&(base_date + Duration::days(1)).and_time(t))
-                .earliest()
-                .map(|dt| dt.to_utc().timestamp_millis())
-            && next_day_ms >= entry_start_ms.saturating_sub(2_000)
-            && next_day_ms <= max_reasonable_ms
+        if let Some(cand_ms) =
+            resolve_hms_in_tz(tz, base_date, t, entry_start_ms, max_reasonable_ms)
         {
-            cand_ms = next_day_ms;
-        }
-        if cand_ms >= entry_start_ms.saturating_sub(2_000) && cand_ms <= max_reasonable_ms {
             latest = Some(latest.map_or(cand_ms, |prev| prev.max(cand_ms)));
         }
     }
     latest
+}
+
+/// Extracts the latest `[HH:MM:SS]` line timestamp (anchored to `entry_start_ms`)
+/// from a coalesced voice timeline entry body using the local system timezone,
+/// falling back to `Asia/Shanghai` only if unavailable/unmatched. Handles midnight rollover cleanly.
+fn parse_last_hms_line_ms(body: &str, entry_start_ms: i64) -> Option<i64> {
+    parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono::Local)
+        .or_else(|| parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono_tz::Asia::Shanghai))
 }
 
 /// Computes a voice timeline entry's tight actual recording span `[entry_start_ms, entry_end_ms]`:
@@ -261,6 +282,12 @@ pub(crate) fn attach_pending_mobile_bookmarks(
     if !kb.is_readable() {
         return Ok(0);
     }
+    let window_min_ms = recorded_at_ms.saturating_sub(MOBILE_PENDING_SEARCH_WINDOW_MS);
+    let window_max_ms = recorded_at_ms.saturating_add(MOBILE_PENDING_SEARCH_WINDOW_MS);
+    let expiry_cutoff_ms = now_ms()
+        .min(recorded_at_ms)
+        .saturating_sub(MOBILE_PENDING_ORPHAN_TTL_MS);
+
     let pending: Vec<(String, Option<String>, i64, i64)> = kb
         .storage_reader()
         .query(|db| {
@@ -269,15 +296,31 @@ pub(crate) fn attach_pending_mobile_bookmarks(
                  FROM kbg_audio_bookmarks
                  WHERE timeline_entry_id IS NULL
                    AND source_id LIKE 'mobile-bm-pending:%'
+                   AND created_at >= ?1
+                   AND created_at <= ?2
+                 ORDER BY created_at DESC
                  LIMIT 200",
-                [],
+                rusqlite::params![window_min_ms, window_max_ms],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0))),
             )
         })
         .map_err(|_| bookmark_err())?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
+    let has_expired_orphans = kb
+        .storage_reader()
+        .query(|db| {
+            db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM kbg_audio_bookmarks
+                     WHERE timeline_entry_id IS NULL
+                       AND source_id LIKE 'mobile-bm-pending:%'
+                       AND created_at < ?1
+                 )",
+                [expiry_cutoff_ms],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .unwrap_or(0)
+        != 0;
     let ts_min_ms = recorded_at_ms.saturating_sub(MOBILE_PENDING_ATTACH_BEFORE_MS);
     let ts_max_ms = recorded_at_ms.saturating_add(MOBILE_PENDING_ATTACH_AFTER_MS);
     let start_min_ms = recorded_at_ms.saturating_sub(MOBILE_PENDING_ATTACH_START_WINDOW_MS);
@@ -298,7 +341,7 @@ pub(crate) fn attach_pending_mobile_bookmarks(
             ((ts_in_window && !starts_clearly_later) || start_in_window).then_some(id)
         })
         .collect();
-    if matched_ids.is_empty() {
+    if matched_ids.is_empty() && !has_expired_orphans {
         return Ok(0);
     }
     let tid_str = entry_id.to_string();
@@ -306,7 +349,7 @@ pub(crate) fn attach_pending_mobile_bookmarks(
     let count = matched_ids.len() as u32;
     kb.commit_kbg(
         "voice_bookmark_attach_mobile",
-        &(&tid_str, &clean_source, &matched_ids),
+        &(&tid_str, &clean_source, &matched_ids, expiry_cutoff_ms),
         |tx| {
             for id in &matched_ids {
                 tx.execute(
@@ -316,9 +359,21 @@ pub(crate) fn attach_pending_mobile_bookmarks(
                     rusqlite::params![id, tid_str, clean_source],
                 )?;
             }
+            let expired_deleted = if has_expired_orphans {
+                tx.execute(
+                    "DELETE FROM kbg_audio_bookmarks
+                     WHERE timeline_entry_id IS NULL
+                       AND source_id LIKE 'mobile-bm-pending:%'
+                       AND created_at < ?1",
+                    [expiry_cutoff_ms],
+                )?
+            } else {
+                0
+            };
             Ok(serde_json::json!({
                 "timeline_entry_id": tid_str,
                 "attached": count,
+                "expired_orphans_deleted": expired_deleted,
             }))
         },
     )?;
@@ -1290,6 +1345,128 @@ mod tests {
         assert!(
             bm_explicit_other.timeline_entry_id.is_none(),
             "bookmark whose explicit recording_started_ms is >60s away must stay pending"
+        );
+    }
+
+    #[test]
+    fn p2_07_many_old_pending_orphans_never_starve_new_bookmark_and_expire_after_7_days() {
+        let (_dir, root) = open_enabled_root();
+        let kb = root.kb_store_for_test();
+        let now = now_ms();
+        let eight_days_ago = now - 8 * 24 * 3_600_000;
+        let two_hours_ago = now - 2 * 3_600_000;
+
+        // Seed 260 older pending orphans (220 expired >7d ago + 40 within 12h window) BEFORE the fresh bookmark.
+        kb.commit_kbg("seed_orphans", &now, |tx| {
+            for i in 0..260i64 {
+                let ts = if i < 220 {
+                    eight_days_ago - i * 1_000
+                } else {
+                    two_hours_ago - (i - 220) * 60_000
+                };
+                tx.execute(
+                    "INSERT INTO kbg_audio_bookmarks(id,source_id,timeline_entry_id,offset_ms,label,category,note,created_at)
+                     VALUES(?1,?2,NULL,1000,'孤立标记','highlight','',?3)",
+                    rusqlite::params![
+                        format!("mob-bm-orphan-{i}"),
+                        format!("{MOBILE_PENDING_SOURCE_PREFIX}{ts}"),
+                        ts,
+                    ],
+                )?;
+            }
+            Ok(serde_json::json!({"seeded": 260}))
+        })
+        .unwrap();
+
+        // Insert a brand-new pending bookmark for a recording happening right now.
+        let rec_ts = now;
+        let bm_ts = rec_ts + 8_000;
+        let fresh = root
+            .add_mobile_voice_bookmark_impl(
+                Some("bm-fresh-after-260-orphans"),
+                bm_ts,
+                8_000,
+                Some(rec_ts),
+                Some("decision"),
+                Some("最新重点"),
+                None,
+            )
+            .unwrap();
+        assert!(fresh.timeline_entry_id.is_none());
+
+        let entry_id = EntityId::new();
+        let attached = attach_pending_mobile_bookmarks(kb, entry_id, "src-live-audio", rec_ts).unwrap();
+        assert_eq!(
+            attached, 1,
+            "260 older orphans must never starve attachment of a new pending bookmark"
+        );
+
+        let attached_item = get_bookmark_by_id(kb, &fresh.id).unwrap().unwrap();
+        assert_eq!(
+            attached_item.timeline_entry_id.as_deref(),
+            Some(entry_id.to_string().as_str())
+        );
+        assert_eq!(attached_item.source_id.as_deref(), Some("src-live-audio"));
+
+        // All 220 expired (>7 days old) orphans must be automatically purged, while the 40 recent ones stay.
+        let remaining_pending: i64 = kb
+            .storage_reader()
+            .query(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM kbg_audio_bookmarks
+                     WHERE timeline_entry_id IS NULL
+                       AND source_id LIKE 'mobile-bm-pending:%'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            remaining_pending, 40,
+            "expired >7d orphans must be deleted while recent pending bookmarks remain"
+        );
+    }
+
+    #[test]
+    fn p2_07_parse_last_hms_line_ms_resolves_non_utc8_timezones_and_midnight_rollover() {
+        let ny_tz = chrono::FixedOffset::west_opt(5 * 3600).unwrap(); // UTC-5 (America/New_York)
+        let berlin_tz = chrono::FixedOffset::east_opt(2 * 3600).unwrap(); // UTC+2 (Europe/Berlin)
+
+        // 1. UTC-5 recording spanning >45s (09:10:00 -> 09:14:35)
+        let start_ny = ny_tz
+            .with_ymd_and_hms(2026, 12, 23, 9, 10, 0)
+            .unwrap()
+            .to_utc()
+            .timestamp_millis();
+        let body_ny = "[09:10:00] First segment\n[09:14:35] Bookmark anchor segment";
+        let end_ny = parse_last_hms_line_ms_in_tz(body_ny, start_ny, &ny_tz).unwrap();
+        assert_eq!(end_ny - start_ny, 275_000);
+
+        // 2. UTC+2 midnight rollover (23:58:30 -> 00:02:15 next day)
+        let start_berlin = berlin_tz
+            .with_ymd_and_hms(2026, 12, 23, 23, 58, 30)
+            .unwrap()
+            .to_utc()
+            .timestamp_millis();
+        let body_berlin = "[23:58:30] Late call start\n[00:02:15] Past midnight update";
+        let end_berlin =
+            parse_last_hms_line_ms_in_tz(body_berlin, start_berlin, &berlin_tz).unwrap();
+        assert_eq!(end_berlin - start_berlin, 225_000);
+
+        // 3. System-local timezone resolution via `parse_last_hms_line_ms`
+        let local_start_dt = chrono::Local::now() - Duration::minutes(5);
+        let local_end_dt = local_start_dt + Duration::seconds(130);
+        let local_body = format!(
+            "[{}] Start\n[{}] End",
+            local_start_dt.format("%H:%M:%S"),
+            local_end_dt.format("%H:%M:%S")
+        );
+        let resolved =
+            parse_last_hms_line_ms(&local_body, local_start_dt.timestamp_millis()).unwrap();
+        let delta_ms = resolved - local_start_dt.timestamp_millis();
+        assert!(
+            (129_000..=131_000).contains(&delta_ms),
+            "system-local [HH:MM:SS] span must resolve accurately (~130s), got delta_ms={delta_ms}"
         );
     }
 }

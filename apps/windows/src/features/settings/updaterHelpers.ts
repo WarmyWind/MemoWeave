@@ -72,6 +72,7 @@ export interface AppUpdateSummaryDisplay {
 export function describeAppUpdateStatus(res: AppUpdateCheckResult): AppUpdateSummaryDisplay {
   const canInstall = Boolean(
     res.update_available &&
+    res.signature_verified === true &&
     res.download_url &&
     isSafeHttpDownloadUrl(res.download_url) &&
     res.sha256 &&
@@ -82,7 +83,11 @@ export function describeAppUpdateStatus(res: AppUpdateCheckResult): AppUpdateSum
       ? `发现新版本 v${(res.latest_version ?? '').replace(/^v/i, '') || '新版本'}`
       : '当前已是最新版本',
     tone: res.update_available ? 'accent' : 'positive',
-    signatureLabel: res.signature_verified ? 'Ed25519 签名已校验' : '未签名 / 未配置公钥',
+    signatureLabel: res.signature_verified
+      ? 'Ed25519 签名已校验'
+      : res.update_available
+        ? '未通过官方签名校验 · 请前往 GitHub Releases 手动下载'
+        : '未签名 / 未配置公钥',
     signatureVerified: Boolean(res.signature_verified),
     canInstall,
   };

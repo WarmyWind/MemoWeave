@@ -172,6 +172,7 @@ pub struct DesktopRoot {
     shortcuts_changed: Mutex<Option<Arc<dyn Fn(SystemErgonomicsSettings) -> Vec<String> + Send + Sync>>>,
     hydration_progress: Arc<Mutex<RuntimeHydrationProgress>>,
     hydration_cancel: Arc<std::sync::atomic::AtomicBool>,
+    verified_update: Mutex<Option<crate::app_updater::VerifiedUpdateCandidate>>,
     ergonomics: Arc<crate::system_ergonomics::SystemErgonomicsStore>,
     ui_preferences: Arc<crate::ui_preferences::UiPreferencesStore>,
     local_mcp: Arc<crate::local_mcp_server::LocalMcpManager>,
@@ -180,6 +181,8 @@ pub struct DesktopRoot {
     work_briefing_scheduler: Mutex<Option<crate::work_briefings::WorkBriefingScheduler>>,
     kb_undo: Mutex<crate::kb_undo::KbUndoStack>,
     folder_organizer: crate::folder_organizer::FolderOrganizerState,
+    pub(crate) chat_sessions_lock: Mutex<()>,
+    pub(crate) people_meta_lock: Mutex<()>,
     #[cfg(test)]
     test_external_readonly: Mutex<Option<TestExternalReadonly>>,
 }
@@ -213,6 +216,12 @@ impl DesktopRoot {
         std::sync::PoisonError<std::sync::MutexGuard<'_, crate::kb_undo::KbUndoStack>>,
     > {
         self.kb_undo.lock()
+    }
+    pub(crate) fn chat_sessions_lock(&self) -> &Mutex<()> {
+        &self.chat_sessions_lock
+    }
+    pub(crate) fn people_meta_lock(&self) -> &Mutex<()> {
+        &self.people_meta_lock
     }
     /// Trusted Root adapters only; never returned through WebView IPC.
     pub fn profile(&self) -> &Arc<LocalProfile> {
@@ -728,6 +737,19 @@ impl DesktopRoot {
     pub(crate) fn hydration_cancel_flag(&self) -> &Arc<std::sync::atomic::AtomicBool> {
         &self.hydration_cancel
     }
+    pub(crate) fn record_verified_update(
+        &self,
+        candidate: Option<crate::app_updater::VerifiedUpdateCandidate>,
+    ) {
+        if let Ok(mut slot) = self.verified_update.lock() {
+            *slot = candidate;
+        }
+    }
+    pub(crate) fn verified_update_candidate(
+        &self,
+    ) -> Option<crate::app_updater::VerifiedUpdateCandidate> {
+        self.verified_update.lock().ok().and_then(|slot| slot.clone())
+    }
     pub(crate) fn ergonomics_store(&self) -> &crate::system_ergonomics::SystemErgonomicsStore {
         &self.ergonomics
     }
@@ -959,17 +981,16 @@ impl DesktopRoot {
         self.pi.request_global_stop();
         self.llm.request_global_stop();
         self.imports.request_global_stop();
+        self.llm.cancel();
+        let _ = self.invalidate_chat();
         self.phone_sync.stop_processing();
         self.phone_sync.close();
         if let Some(reminders)=&self.reminders {reminders.stop();}
         self.notice_health.stop();
         self.import_analysis.stop();
         self.import_memory.stop();
-        self.llm.cancel();
-        self.pi.invalidate();
         self.copy_publisher.close_all();
         self.imports.stop_batches();
-        let _ = self.invalidate_chat();
         self.signal_agent_state();
     }
 }

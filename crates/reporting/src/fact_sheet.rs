@@ -135,16 +135,247 @@ impl RelatedWork {
 }
 
 const MIN_VALID_IMPORTED_MTIME_MS: i64 = 946_684_800_000;
+const EXPLICIT_PERIOD_GAP_MS: i64 = 30 * 86_400_000;
+
+fn preceded_by_id_marker(chars: &[char], run_start: usize) -> bool {
+    let mut k = run_start;
+    while k > 0 && matches!(chars[k - 1], ' ' | '\t' | ':' | '：' | '-' | '_' | '.' | '·') {
+        k -= 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    if matches!(chars[k - 1], '#' | '№') {
+        return true;
+    }
+    let prefix: String = chars[..k].iter().collect();
+    let lower = prefix.to_ascii_lowercase();
+    for m in ["单号", "编号", "订单", "工单", "发票"] {
+        if prefix.ends_with(m) {
+            return true;
+        }
+    }
+    for m in ["id", "no", "sn"] {
+        if let Some(before) = lower.strip_suffix(m)
+            && !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts an explicit calendar period/date from an imported filename/title
+/// (e.g. `2025年3月总结.docx`, `2025-03-18`, `2025-03`, `202503`, `20250318`, `25年3月`).
+pub(crate) fn extract_explicit_period_ms(
+    text: &str,
+    max_ms: i64,
+    zone: chrono_tz::Tz,
+) -> Option<i64> {
+    use chrono::TimeZone;
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut best: Option<i64> = None;
+
+    let mut consider = |year: i32, month: u32, day: u32| {
+        if !(2000..=2099).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day)
+        {
+            return;
+        }
+        let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+            return;
+        };
+        let Some(t) = chrono::NaiveTime::from_hms_opt(12, 0, 0) else {
+            return;
+        };
+        let Some(dt) = zone.from_local_datetime(&d.and_time(t)).earliest() else {
+            return;
+        };
+        let ms = dt.to_utc().timestamp_millis();
+        if ms >= MIN_VALID_IMPORTED_MTIME_MS && ms <= max_ms {
+            best = Some(best.map_or(ms, |old| old.max(ms)));
+        }
+    };
+
+    let parse_digits = |start: usize, max_len: usize| -> (u32, usize) {
+        let mut val = 0u32;
+        let mut cnt = 0usize;
+        while start + cnt < len && cnt < max_len && chars[start + cnt].is_ascii_digit() {
+            val = val * 10 + (chars[start + cnt] as u32 - '0' as u32);
+            cnt += 1;
+        }
+        (val, cnt)
+    };
+
+    let mut i = 0usize;
+    while i < len {
+        if !chars[i].is_ascii_digit() || (i > 0 && chars[i - 1].is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let mut run_end = i;
+        while run_end < len && chars[run_end].is_ascii_digit() {
+            run_end += 1;
+        }
+        let run_len = run_end - i;
+        if run_len == 8 && !preceded_by_id_marker(&chars, i) {
+            let (y, _) = parse_digits(i, 4);
+            let (m, _) = parse_digits(i + 4, 2);
+            let (d, _) = parse_digits(i + 6, 2);
+            consider(y as i32, m, d);
+        } else if run_len == 6 && !preceded_by_id_marker(&chars, i) {
+            let (y, _) = parse_digits(i, 4);
+            let (m, _) = parse_digits(i + 4, 2);
+            consider(y as i32, m, 15);
+        } else if run_len == 4 {
+            let (y, _) = parse_digits(i, 4);
+            if (2000..=2099).contains(&y) && run_end < len {
+                let sep = chars[run_end];
+                if sep == '年' {
+                    let (m, m_len) = parse_digits(run_end + 1, 2);
+                    if m_len > 0
+                        && (1..=12).contains(&m)
+                        && run_end + 1 + m_len < len
+                        && chars[run_end + 1 + m_len] == '月'
+                    {
+                        let after_m = run_end + 1 + m_len + 1;
+                        let (d, d_len) = parse_digits(after_m, 2);
+                        if d_len > 0
+                            && (1..=31).contains(&d)
+                            && after_m + d_len < len
+                            && matches!(chars[after_m + d_len], '日' | '号')
+                        {
+                            consider(y as i32, m, d);
+                        } else {
+                            consider(y as i32, m, 15);
+                        }
+                    }
+                } else if matches!(sep, '-' | '/' | '.' | '_') {
+                    let m_start = run_end + 1;
+                    let mut m_end = m_start;
+                    while m_end < len && chars[m_end].is_ascii_digit() {
+                        m_end += 1;
+                    }
+                    let m_len = m_end - m_start;
+                    if (1..=2).contains(&m_len) {
+                        let (m, _) = parse_digits(m_start, m_len);
+                        if (1..=12).contains(&m) {
+                            if m_end < len && chars[m_end] == sep {
+                                let d_start = m_end + 1;
+                                let mut d_end = d_start;
+                                while d_end < len && chars[d_end].is_ascii_digit() {
+                                    d_end += 1;
+                                }
+                                let d_len = d_end - d_start;
+                                if (1..=2).contains(&d_len) {
+                                    let (d, _) = parse_digits(d_start, d_len);
+                                    if (1..=31).contains(&d) {
+                                        consider(y as i32, m, d);
+                                        i = d_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            consider(y as i32, m, 15);
+                        }
+                    }
+                }
+            }
+        } else if run_len == 2 && run_end < len && chars[run_end] == '年' {
+            let (yy, _) = parse_digits(i, 2);
+            if (20..=39).contains(&yy) {
+                let (m, m_len) = parse_digits(run_end + 1, 2);
+                if m_len > 0
+                    && (1..=12).contains(&m)
+                    && run_end + 1 + m_len < len
+                    && chars[run_end + 1 + m_len] == '月'
+                {
+                    let after_m = run_end + 1 + m_len + 1;
+                    let (d, d_len) = parse_digits(after_m, 2);
+                    if d_len > 0
+                        && (1..=31).contains(&d)
+                        && after_m + d_len < len
+                        && matches!(chars[after_m + d_len], '日' | '号')
+                    {
+                        consider(2000 + yy as i32, m, d);
+                    } else {
+                        consider(2000 + yy as i32, m, 15);
+                    }
+                }
+            }
+        }
+        i = run_end;
+    }
+    best
+}
+
+pub(crate) fn effective_imported_work_mark(
+    modified_at: Option<TimeMark>,
+    display_name: &str,
+    max_ms: i64,
+    zone: chrono_tz::Tz,
+    timezone_name: &str,
+) -> Option<TimeMark> {
+    let m_at = modified_at.filter(|m| m.utc.timestamp_millis() >= MIN_VALID_IMPORTED_MTIME_MS);
+    let hint_ms = extract_explicit_period_ms(display_name, max_ms, zone);
+    match (m_at, hint_ms) {
+        (Some(m), Some(h))
+            if m.utc.timestamp_millis().saturating_sub(h) > EXPLICIT_PERIOD_GAP_MS =>
+        {
+            chrono::DateTime::from_timestamp_millis(h).map(|utc| TimeMark {
+                utc,
+                original_timezone: timezone_name.to_owned(),
+                uncertainty_ms: 86_400_000,
+            })
+        }
+        (Some(m), _) => Some(m),
+        (None, Some(h)) => chrono::DateTime::from_timestamp_millis(h).map(|utc| TimeMark {
+            utc,
+            original_timezone: timezone_name.to_owned(),
+            uncertainty_ms: 86_400_000,
+        }),
+        (None, None) => None,
+    }
+}
 
 impl ReportEngine {
-    fn resolved_imported_modified_at(&self, e: &WorkEventRecord) -> Option<TimeMark> {
+    fn resolved_imported_modified_at(
+        &self,
+        e: &WorkEventRecord,
+        request: &SheetRequest,
+    ) -> Option<TimeMark> {
+        let zone: chrono_tz::Tz = request
+            .spec
+            .timezone
+            .parse()
+            .unwrap_or(chrono_tz::Asia::Shanghai);
+        let max_ms = request
+            .spec
+            .business_as_of
+            .utc
+            .max(request.spec.knowledge_as_of.utc)
+            .timestamp_millis();
         let mut latest: Option<TimeMark> = None;
         for reference in e.supporting_evidence() {
-            if let Some(m_at) = self.sources.imported_modified_at(&reference.source)
-                && m_at.utc.timestamp_millis() >= MIN_VALID_IMPORTED_MTIME_MS
-                && latest.as_ref().is_none_or(|cur| m_at.utc > cur.utc)
+            let m_at = self.sources.imported_modified_at(&reference.source);
+            let display_name = self
+                .sources
+                .current(&reference.source, &request.use_scope)
+                .ok()
+                .map(|r| r.display_name)
+                .unwrap_or_default();
+            if let Some(work_mark) = effective_imported_work_mark(
+                m_at,
+                &display_name,
+                max_ms,
+                zone,
+                &request.spec.timezone,
+            ) && latest.as_ref().is_none_or(|cur| work_mark.utc > cur.utc)
             {
-                latest = Some(m_at);
+                latest = Some(work_mark);
             }
         }
         latest
@@ -327,7 +558,7 @@ impl ReportEngine {
                         if spec.project.is_some() && event.event.project != spec.project {
                             continue;
                         }
-                        if let Some(m_at) = self.resolved_imported_modified_at(&event) {
+                        if let Some(m_at) = self.resolved_imported_modified_at(&event, request) {
                             let m_date = m_at.utc.with_timezone(&zone).date_naive();
                             if m_date < period_start_date || m_date > period_end_date {
                                 excluded_unknown += 1;
@@ -447,7 +678,7 @@ impl ReportEngine {
         }
         let effective_occurred = match &e.occurred {
             OccurrenceTime::Unknown { .. } => {
-                if let Some(m_at) = self.resolved_imported_modified_at(e) {
+                if let Some(m_at) = self.resolved_imported_modified_at(e, request) {
                     OccurrenceTime::Known {
                         at: TimeMark {
                             utc: m_at.utc,
@@ -512,5 +743,54 @@ impl ReportEngine {
             return Err(ReportingError::Incomplete);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p1_22_filename_period_tests {
+    use super::*;
+    use chrono::{Datelike, TimeZone};
+
+    #[test]
+    fn copied_historical_filename_overrides_fresh_ntfs_mtime_for_fact_sheet() {
+        let tz = chrono_tz::Asia::Shanghai;
+        let dec_now = tz.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap().to_utc();
+        let fresh_mtime = TimeMark {
+            utc: dec_now,
+            original_timezone: "Asia/Shanghai".into(),
+            uncertainty_ms: 0,
+        };
+        let resolved = effective_imported_work_mark(
+            Some(fresh_mtime.clone()),
+            "2025年3月总结.docx",
+            dec_now.timestamp_millis(),
+            tz,
+            "Asia/Shanghai",
+        )
+        .expect("must resolve explicit historical period");
+        let local = resolved.utc.with_timezone(&tz);
+        assert_eq!((local.year(), local.month()), (2025, 3));
+
+        // Current-month filename keeps exact mtime
+        let current = effective_imported_work_mark(
+            Some(fresh_mtime.clone()),
+            "2026年12月周报.docx",
+            dec_now.timestamp_millis(),
+            tz,
+            "Asia/Shanghai",
+        )
+        .expect("must keep current mtime");
+        assert_eq!(current.utc, fresh_mtime.utc);
+
+        // Identifier numbers like 工单20250399 must NOT falsely override mtime
+        let ticket = effective_imported_work_mark(
+            Some(fresh_mtime.clone()),
+            "工单20250399进展.docx",
+            dec_now.timestamp_millis(),
+            tz,
+            "Asia/Shanghai",
+        )
+        .expect("must keep mtime for ticket ID");
+        assert_eq!(ticket.utc, fresh_mtime.utc);
     }
 }

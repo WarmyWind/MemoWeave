@@ -393,3 +393,134 @@ fn cancel_mid_download_stops_promptly_keeps_part_and_resumes_to_done() {
     assert!(!part.exists());
     assert_eq!(progress.lock().unwrap().state, "done");
 }
+
+#[test]
+fn production_component_dispatch_pins_manifest_sha256_and_enforces_trusted_download_hosts() {
+    let install = tempfile::tempdir().unwrap();
+    let pinned_local_sha = "1".repeat(64);
+    let pinned_pi_sha = "2".repeat(64);
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "app_version": "0.1.68",
+        "distribution_mode": "slim",
+        "components": [
+            {
+                "id": "local-runtime",
+                "label": "本地运行时",
+                "version": "py3.11.11",
+                "sha256": pinned_local_sha,
+                "bytes": 1024,
+                "url_template": "https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.68/MemoWeave_0.1.68_local-runtime-win64.zip"
+            },
+            {
+                "id": "pi-runtime",
+                "label": "内置 Agent 运行时",
+                "version": "node22",
+                "sha256": pinned_pi_sha,
+                "bytes": 512,
+                "url_template": "https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.68/MemoWeave_0.1.68_pi-runtime-win64.zip"
+            }
+        ]
+    });
+    fs::write(
+        install.path().join("runtime-components.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let approved = vec![
+        "https://edgeone.gh-proxy.org/".to_owned(),
+        "https://dl.memoweave.cn/releases/".to_owned(),
+    ];
+
+    // 1. Canonical GitHub URL, objects.githubusercontent.com, and approved mirror URLs pass with pinned hash.
+    let gh_url = "https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.68/MemoWeave_0.1.68_local-runtime-win64.zip";
+    assert!(
+        validate_production_component_download(install.path(), "local-runtime", gh_url, &pinned_local_sha, &approved)
+            .is_ok()
+    );
+    let obj_url = "https://objects.githubusercontent.com/github-production-release-asset/local-runtime.zip";
+    assert!(
+        validate_production_component_download(install.path(), "local-runtime", obj_url, &pinned_local_sha, &approved)
+            .is_ok()
+    );
+    let mirror_gh = format!("https://edgeone.gh-proxy.org/{gh_url}");
+    assert!(
+        validate_production_component_download(install.path(), "local-runtime", &mirror_gh, &pinned_local_sha, &approved)
+            .is_ok()
+    );
+    let release_mirror = "https://dl.memoweave.cn/releases/v0.1.68/MemoWeave_0.1.68_local-runtime-win64.zip";
+    assert!(
+        validate_production_component_download(install.path(), "local-runtime", release_mirror, &pinned_local_sha, &approved)
+            .is_ok()
+    );
+
+    // 2. Mismatched SHA-256 against runtime-components.json MUST be rejected (both online & local)!
+    let wrong_sha = "9".repeat(64);
+    assert_eq!(
+        validate_production_component_download(install.path(), "local-runtime", gh_url, &wrong_sha, &approved)
+            .unwrap_err()
+            .code,
+        "manifest_sha256_mismatch"
+    );
+    assert_eq!(
+        validate_production_component_local_hydrate(install.path(), "pi-runtime", &wrong_sha)
+            .unwrap_err()
+            .code,
+        "manifest_sha256_mismatch"
+    );
+
+    // 3. Untrusted third-party HTTPS URL, open-proxy mirror abuse, and HTTP URLs MUST be rejected!
+    assert_eq!(
+        validate_production_component_download(
+            install.path(),
+            "local-runtime",
+            "https://evil.attacker.example/local-runtime.zip",
+            &pinned_local_sha,
+            &approved,
+        )
+        .unwrap_err()
+        .code,
+        "untrusted_component_url"
+    );
+    assert_eq!(
+        validate_production_component_download(
+            install.path(),
+            "local-runtime",
+            "https://edgeone.gh-proxy.org/https://evil.attacker.example/local-runtime.zip",
+            &pinned_local_sha,
+            &approved,
+        )
+        .unwrap_err()
+        .code,
+        "untrusted_component_url"
+    );
+    assert_eq!(
+        validate_production_component_download(
+            install.path(),
+            "local-runtime",
+            "http://127.0.0.1:8080/local-runtime.zip",
+            &pinned_local_sha,
+            &approved,
+        )
+        .unwrap_err()
+        .code,
+        "untrusted_component_url"
+    );
+
+    // 4. End-to-end DesktopRoot IPC dispatch rejects untrusted third-party URL cleanly.
+    let profile = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(profile.path(), None).unwrap();
+    let ipc_err = root
+        .handle(&IpcRequest {
+            schema_version: 1,
+            request_id: memoweave_domain::RunId::new(),
+            action: DesktopAction::DownloadAndHydrateRuntimeComponent {
+                component_id: "local-runtime".into(),
+                download_url: "https://evil.attacker.example/trojan.zip".into(),
+                expected_sha256: pinned_local_sha,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(ipc_err.code, "untrusted_component_url");
+}

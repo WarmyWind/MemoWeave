@@ -6,7 +6,10 @@ import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -29,7 +32,7 @@ data class BackgroundSyncConfig(
     val uniqueWorkName: String = BackgroundSyncWorker.UNIQUE_WORK_NAME,
     val repeatIntervalMinutes: Long = BackgroundSyncWorker.REPEAT_INTERVAL_MINUTES,
     val existingWorkPolicy: ExistingPeriodicWorkPolicy = ExistingPeriodicWorkPolicy.KEEP,
-    val requiredNetworkType: NetworkType = NetworkType.CONNECTED,
+    val requiredNetworkType: NetworkType = NetworkType.UNMETERED,
     val backoffPolicy: BackoffPolicy = BackoffPolicy.EXPONENTIAL,
     val backoffDelaySeconds: Long = 30L,
 )
@@ -50,6 +53,8 @@ object BackgroundSyncScheduler {
     private val mutableStatus = MutableStateFlow(BackgroundSyncStatus())
     val status: StateFlow<BackgroundSyncStatus> = mutableStatus.asStateFlow()
 
+    const val ONE_TIME_WORK_NAME = "memoweave-lan-unmetered-once"
+
     val defaultConfig: BackgroundSyncConfig = BackgroundSyncConfig()
 
     fun buildPeriodicWorkRequest(config: BackgroundSyncConfig = defaultConfig): PeriodicWorkRequest {
@@ -64,6 +69,29 @@ object BackgroundSyncScheduler {
             .setBackoffCriteria(config.backoffPolicy, config.backoffDelaySeconds, TimeUnit.SECONDS)
             .addTag(config.uniqueWorkName)
             .build()
+    }
+
+    fun buildOneTimeUnmeteredWorkRequest(config: BackgroundSyncConfig = defaultConfig): OneTimeWorkRequest {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .build()
+        return OneTimeWorkRequestBuilder<BackgroundSyncWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(config.backoffPolicy, config.backoffDelaySeconds, TimeUnit.SECONDS)
+            .addTag(ONE_TIME_WORK_NAME)
+            .build()
+    }
+
+    fun enqueueOneTimeUnmeteredSync(context: Context) {
+        val app = context.applicationContext
+        if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) return
+        runCatching {
+            WorkManager.getInstance(app).enqueueUniqueWork(
+                ONE_TIME_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                buildOneTimeUnmeteredWorkRequest(defaultConfig),
+            )
+        }
     }
 
     fun loadStatus(context: Context): BackgroundSyncStatus {
@@ -108,8 +136,9 @@ object BackgroundSyncScheduler {
 
     fun cancel(context: Context) {
         runCatching {
-            WorkManager.getInstance(context.applicationContext)
-                .cancelUniqueWork(defaultConfig.uniqueWorkName)
+            val wm = WorkManager.getInstance(context.applicationContext)
+            wm.cancelUniqueWork(defaultConfig.uniqueWorkName)
+            wm.cancelUniqueWork(ONE_TIME_WORK_NAME)
         }
     }
 
@@ -120,7 +149,8 @@ object BackgroundSyncScheduler {
 }
 
 /**
- * Silent periodic background LAN auto-sync (WorkManager, every 15 min on CONNECTED network).
+ * Silent periodic & one-time background LAN auto-sync (WorkManager, UNMETERED Wi-Fi/LAN network).
+ * Avoids waking on cellular data and accumulating multi-hour exponential backoff.
  * Automatically runs UDP/NSD LAN discovery if the paired Desktop IP changed via DHCP,
  * uploads pending encrypted audio clips, syncs hotwords & pending speaker claims, and
  * refreshes KB snapshot (which also supersedes any local offline drafts once transcribed).
@@ -132,7 +162,10 @@ class BackgroundSyncWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext
-        if (!BackgroundSyncScheduler.isEnabled(app)) return@withContext Result.success()
+        val isOneTimePendingSync = tags.contains(BackgroundSyncScheduler.ONE_TIME_WORK_NAME)
+        if (!isOneTimePendingSync && !BackgroundSyncScheduler.isEnabled(app)) {
+            return@withContext Result.success()
+        }
         if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) {
             return@withContext Result.success()
         }

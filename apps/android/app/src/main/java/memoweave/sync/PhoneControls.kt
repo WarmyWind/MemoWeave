@@ -152,6 +152,42 @@ object PhoneControls {
             memoweave.capture.CaptureState.notifyControlStateChanged(false)
         }
     }
+
+    internal fun transitionRestoreAfterFailedPairing(
+        current: LocalControls,
+        previousBeforeAttempt: LocalControls,
+    ): LocalControls {
+        val mergedCompleted = (previousBeforeAttempt.completedPurges + current.completedPurges).distinct()
+        val mergedPending = (previousBeforeAttempt.pendingPurges + current.pendingPurges)
+            .distinctBy { it.operation_id }
+            .filterNot { it.operation_id in mergedCompleted }
+        return previousBeforeAttempt.copy(
+            denied = (previousBeforeAttempt.denied + current.denied).distinct(),
+            binaryDenied = (previousBeforeAttempt.binaryDenied + current.binaryDenied).distinct(),
+            completedPurges = mergedCompleted,
+            pendingPurges = mergedPending,
+        )
+    }
+
+    internal fun restoreAfterFailedPairing(
+        context: Context,
+        previousBeforeAttempt: LocalControls,
+    ) = synchronized(serial) {
+        val restored = transitionRestoreAfterFailedPairing(current(context), previousBeforeAttempt)
+        val prefs = preferences(context)
+        val edit = prefs.edit().putString("state", json.encodeToString(restored))
+        val primary = restored.primaryDeviceId
+        if (primary != null) {
+            edit.putString(PRIMARY_BINDING, json.encodeToString(PrimaryControlBinding(primary, restored.previousPrimaries)))
+        } else {
+            edit.remove(PRIMARY_BINDING)
+        }
+        check(edit.commit())
+        states[prefs] = indexed(restored)
+        memoweave.capture.CaptureState.notifyControlStateChanged(
+            evaluateCaptureAllowed(restored, PhoneIds.boot(context), SystemClock.elapsedRealtime()),
+        )
+    }
     internal fun evaluateCaptureAllowed(
         state: LocalControls,
         currentBootId: String,

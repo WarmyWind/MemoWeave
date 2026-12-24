@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.widget.RemoteViews
 import memoweave.R
 import memoweave.capture.CapturePermissions
@@ -90,7 +91,13 @@ class QuickRecordWidgetProvider : AppWidgetProvider() {
             return
         }
 
-        val startedDirectly = if (CapturePermissions.ready(app) && PhoneControls.captureAllowed(app)) {
+        val canStartDirectly = !CaptureQuickActions.shouldRouteQuickStartViaActivity(
+            sdkInt = Build.VERSION.SDK_INT,
+            alreadyCapturing = false,
+            appInForeground = CaptureQuickActions.isProcessInForeground(),
+        ) && CapturePermissions.ready(app) && PhoneControls.captureAllowed(app)
+
+        val startedDirectly = if (canStartDirectly) {
             runCatching {
                 val startIntent = Intent(app, CaptureService::class.java)
                     .setAction(CaptureService.START)
@@ -141,12 +148,21 @@ class QuickRecordWidgetProvider : AppWidgetProvider() {
             }
             views.setInt(R.id.widget_mic_icon, "setColorFilter", iconTint)
 
-            val togglePending = PendingIntent.getBroadcast(
-                context,
-                101,
-                Intent(context, QuickRecordWidgetProvider::class.java).setAction(ACTION_TOGGLE_RECORDING),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
+            val togglePending = if (!presentation.active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                PendingIntent.getActivity(
+                    context,
+                    101,
+                    CaptureQuickActions.buildMainActivityIntent(context, CaptureQuickActions.ACTION_START_RECORD),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            } else {
+                PendingIntent.getBroadcast(
+                    context,
+                    101,
+                    Intent(context, QuickRecordWidgetProvider::class.java).setAction(ACTION_TOGGLE_RECORDING),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            }
             views.setOnClickPendingIntent(R.id.widget_btn_toggle, togglePending)
 
             val voiceMemoPending = PendingIntent.getActivity(

@@ -133,7 +133,7 @@ impl DesktopRoot {
         })
     }
 
-    pub(super) fn load_saved_chat_sessions(&self) -> Result<Vec<SavedChatSession>, UiError> {
+    pub(super) fn load_saved_chat_sessions_unlocked(&self) -> Result<Vec<SavedChatSession>, UiError> {
         let doc = self
             .profile
             .protected_document("chat-sessions.aead", "desktop-chat-sessions-v1")
@@ -145,7 +145,10 @@ impl DesktopRoot {
         }
     }
 
-    fn persist_saved_chat_sessions(&self, sessions: &[SavedChatSession]) -> Result<(), UiError> {
+    pub(super) fn persist_saved_chat_sessions_unlocked(
+        &self,
+        sessions: &[SavedChatSession],
+    ) -> Result<(), UiError> {
         let doc = self
             .profile
             .protected_document("chat-sessions.aead", "desktop-chat-sessions-v1")
@@ -154,17 +157,13 @@ impl DesktopRoot {
         doc.write(&bytes).map_err(|_| unavailable())
     }
 
-    pub(super) fn list_chat_sessions(&self) -> Result<DesktopView, UiError> {
-        let mut sessions = self.load_saved_chat_sessions()?;
-        sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-        Ok(DesktopView::ChatSessions { sessions })
-    }
-
-    pub(super) fn save_chat_session(&self, session: &SavedChatSession) -> Result<DesktopView, UiError> {
+    pub(super) fn upsert_chat_session_in_list(
+        sessions: &mut Vec<SavedChatSession>,
+        session: &SavedChatSession,
+    ) -> Result<(), UiError> {
         if session.id.trim().is_empty() || session.id.len() > 128 {
             return Err(error("invalid_session", "会话标识无效。"));
         }
-        let mut sessions = self.load_saved_chat_sessions()?;
         let mut sanitized = session.clone();
         sanitized.title = sanitized.title.chars().take(80).collect();
         if sanitized.updated_at_ms == 0 {
@@ -181,19 +180,38 @@ impl DesktopRoot {
         }
         sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         sessions.truncate(64);
-        self.persist_saved_chat_sessions(&sessions)?;
+        Ok(())
+    }
+
+    pub(super) fn load_saved_chat_sessions(&self) -> Result<Vec<SavedChatSession>, UiError> {
+        let _guard = self.chat_sessions_lock().lock().map_err(|_| unavailable())?;
+        self.load_saved_chat_sessions_unlocked()
+    }
+
+    pub(super) fn list_chat_sessions(&self) -> Result<DesktopView, UiError> {
+        let mut sessions = self.load_saved_chat_sessions()?;
+        sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        Ok(DesktopView::ChatSessions { sessions })
+    }
+
+    pub(super) fn save_chat_session(&self, session: &SavedChatSession) -> Result<DesktopView, UiError> {
+        let _guard = self.chat_sessions_lock().lock().map_err(|_| unavailable())?;
+        let mut sessions = self.load_saved_chat_sessions_unlocked()?;
+        Self::upsert_chat_session_in_list(&mut sessions, session)?;
+        self.persist_saved_chat_sessions_unlocked(&sessions)?;
         Ok(DesktopView::ChatSessions { sessions })
     }
 
     pub(super) fn delete_chat_session(&self, session_id: &str) -> Result<DesktopView, UiError> {
-        let mut sessions = self.load_saved_chat_sessions()?;
+        let _guard = self.chat_sessions_lock().lock().map_err(|_| unavailable())?;
+        let mut sessions = self.load_saved_chat_sessions_unlocked()?;
         sessions.retain(|s| s.id != session_id);
         sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-        self.persist_saved_chat_sessions(&sessions)?;
+        self.persist_saved_chat_sessions_unlocked(&sessions)?;
         Ok(DesktopView::ChatSessions { sessions })
     }
 
-    pub(super) fn load_confirmed_people_meta(
+    fn load_confirmed_people_meta_unlocked(
         &self,
     ) -> std::collections::BTreeMap<String, (Option<String>, Option<String>)> {
         let Ok(doc) = self
@@ -208,6 +226,15 @@ impl DesktopRoot {
         }
     }
 
+    pub(super) fn load_confirmed_people_meta(
+        &self,
+    ) -> std::collections::BTreeMap<String, (Option<String>, Option<String>)> {
+        let Ok(_guard) = self.people_meta_lock().lock() else {
+            return Default::default();
+        };
+        self.load_confirmed_people_meta_unlocked()
+    }
+
     pub(super) fn save_confirmed_person_meta(
         &self,
         id: EntityId,
@@ -219,7 +246,10 @@ impl DesktopRoot {
         if clean_id.is_none() && clean_role.is_none() {
             return;
         }
-        let mut map = self.load_confirmed_people_meta();
+        let Ok(_guard) = self.people_meta_lock().lock() else {
+            return;
+        };
+        let mut map = self.load_confirmed_people_meta_unlocked();
         let entry = map.entry(id.to_string()).or_insert((None, None));
         if clean_id.is_some() {
             entry.0 = clean_id;
@@ -509,5 +539,57 @@ mod media_chunk_tests {
         }
         assert_eq!(chunks, 11, "5.5 MiB at 512 KiB/chunk = 11 chunks");
         assert_eq!(assembled, wav, "reassembled bytes must match original WAV byte-for-byte");
+    }
+
+    #[test]
+    fn concurrent_chat_session_and_people_meta_writes_preserve_all_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(dir.path(), None).unwrap();
+        let threads = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::new();
+        let mut person_ids = Vec::new();
+        for i in 0..threads {
+            let pid = EntityId::new();
+            person_ids.push((i, pid));
+            let root = root.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let session = SavedChatSession {
+                    id: format!("concurrent-session-{i}"),
+                    title: format!("并发会话 {i}"),
+                    backend: "builtin".into(),
+                    model: Some("test-model".into()),
+                    updated_at_ms: 1_700_000_000_000 + i as u64,
+                    pinned: false,
+                    custom_title: false,
+                    source: None,
+                    turns: vec![],
+                };
+                root.save_chat_session(&session).unwrap();
+                root.save_confirmed_person_meta(
+                    pid,
+                    Some(&format!("身份-{i}")),
+                    Some(&format!("角色-{i}")),
+                );
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let sessions = root.load_saved_chat_sessions().unwrap();
+        assert_eq!(sessions.len(), threads);
+        for i in 0..threads {
+            assert!(sessions.iter().any(|s| s.id == format!("concurrent-session-{i}")));
+        }
+        let people = root.load_confirmed_people_meta();
+        assert_eq!(people.len(), threads);
+        for (i, pid) in person_ids {
+            assert_eq!(
+                people.get(&pid.to_string()),
+                Some(&(Some(format!("身份-{i}")), Some(format!("角色-{i}"))))
+            );
+        }
     }
 }

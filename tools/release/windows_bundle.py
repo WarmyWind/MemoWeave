@@ -10,7 +10,12 @@ import subprocess
 import sys
 import tempfile
 
-from build_component_manifest import DEFAULT_PI, DEFAULT_WORKERS, build_manifest
+from build_component_manifest import (
+    DEFAULT_PI,
+    DEFAULT_WORKERS,
+    build_manifest,
+    validate_slim_manifest_archives,
+)
 from windows_pi_runtime import stage, verify
 from windows_worker_runtime import verify as verify_workers
 
@@ -28,6 +33,95 @@ def resolve_installer_hooks(has_worker_runtime: bool) -> Path:
     if has_worker_runtime:
         return ROOT / 'packaging/windows-worker-runtime.nsh'
     return ROOT / 'packaging/windows-uninstall-cleanup.nsh'
+
+
+def resolve_slim_component_manifest(
+    *,
+    component_manifest: Path | None,
+    local_zip: Path | None,
+    pi_zip: Path | None,
+    manifest_workers: Path,
+    manifest_pi: Path,
+    ci: bool,
+    lab: bool,
+) -> dict:
+    """Resolve and validate runtime-components.json for --slim bundles.
+
+    Non-CI production Slim builds MUST carry verified .zip archive SHA-256s
+    (either via --component-manifest or via --local-zip + --pi-zip) so on-demand
+    component hydration never encounters missing or mismatched hashes.
+    """
+    if component_manifest is not None:
+        if not component_manifest.is_file():
+            raise FileNotFoundError(f'Missing --component-manifest file: {component_manifest}')
+        manifest = json.loads(component_manifest.read_text(encoding='utf-8-sig'))
+        issues = validate_slim_manifest_archives(manifest)
+        if issues:
+            detail = '; '.join(issues)
+            if ci:
+                print(f'[slim] WARNING: --component-manifest archive check (CI mode): {detail}', file=sys.stderr)
+            else:
+                raise ValueError(
+                    f'--component-manifest lacks verified archive SHA-256s ({detail}). '
+                    'Run tools/release/package_runtime_components.py first or pass --local-zip and --pi-zip.'
+                )
+        return manifest
+
+    if local_zip is not None or pi_zip is not None:
+        manifest = build_manifest(
+            worker_runtime=manifest_workers,
+            pi_runtime=manifest_pi,
+            distribution_mode='slim',
+            local_zip=local_zip,
+            pi_zip=pi_zip,
+        )
+        issues = validate_slim_manifest_archives(manifest)
+        if issues:
+            detail = '; '.join(issues)
+            if ci:
+                print(f'[slim] WARNING: partial archive manifest in CI mode: {detail}', file=sys.stderr)
+            else:
+                raise ValueError(
+                    f'Incomplete Slim archive manifest ({detail}). Pass both --local-zip and --pi-zip.'
+                )
+        return manifest
+
+    if ci:
+        if (
+            not (manifest_workers / 'files.json').is_file()
+            or not (manifest_pi / 'files.json').is_file()
+        ):
+            ver = json.loads(
+                (ROOT / 'apps/windows/src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig')
+            )['version']
+            return {
+                'schema_version': 1,
+                'app_version': ver,
+                'distribution_mode': 'slim',
+                'components': [],
+            }
+        return build_manifest(
+            worker_runtime=manifest_workers,
+            pi_runtime=manifest_pi,
+            distribution_mode='slim',
+        )
+
+    if lab:
+        print(
+            '[slim] WARNING: Building --lab slim installer without archive zips; '
+            'runtime-components.json will have archive_ready=false.',
+            file=sys.stderr,
+        )
+        return build_manifest(
+            worker_runtime=manifest_workers,
+            pi_runtime=manifest_pi,
+            distribution_mode='slim',
+        )
+
+    raise ValueError(
+        'Building --slim without --ci requires --component-manifest (from package_runtime_components.py) '
+        'or both --local-zip and --pi-zip so runtime-components.json contains real .zip archive SHA-256s.'
+    )
 
 
 def main() -> int:
@@ -49,6 +143,10 @@ def main() -> int:
                         help='Staged Pi runtime used to compute --slim runtime-components.json')
     parser.add_argument('--component-manifest', type=Path, default=None,
                         help='Pre-built packaged runtime-components.json with real archive zip SHA-256 and GitHub URLs')
+    parser.add_argument('--local-zip', type=Path, default=None,
+                        help='Packaged local-runtime .zip archive for computing --slim archive SHA-256')
+    parser.add_argument('--pi-zip', type=Path, default=None,
+                        help='Packaged pi-runtime .zip archive for computing --slim archive SHA-256')
     parser.add_argument('--allow-bundled-models', action='store_true',
                         help='Allow bundling verified local model components into the standard installer')
     parser.add_argument('--ci', action='store_true',
@@ -98,26 +196,18 @@ def main() -> int:
                 encoding='utf-8',
             )
             inventory[descriptor.as_posix()] = 'local-workers.json'
-            if args.component_manifest and args.component_manifest.is_file():
-                manifest = json.loads(args.component_manifest.read_text(encoding='utf-8-sig'))
-            elif args.ci and (
-                not (args.manifest_workers / 'files.json').is_file()
-                or not (args.manifest_pi / 'files.json').is_file()
-            ):
-                ver = json.loads(
-                    (ROOT / 'apps/windows/src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig')
-                )['version']
-                manifest = {
-                    'schema_version': 1,
-                    'app_version': ver,
-                    'distribution_mode': 'slim',
-                    'components': [],
-                }
-            else:
-                manifest = build_manifest(
-                    worker_runtime=args.manifest_workers,
-                    pi_runtime=args.manifest_pi,
+            try:
+                manifest = resolve_slim_component_manifest(
+                    component_manifest=args.component_manifest,
+                    local_zip=args.local_zip,
+                    pi_zip=args.pi_zip,
+                    manifest_workers=args.manifest_workers,
+                    manifest_pi=args.manifest_pi,
+                    ci=args.ci,
+                    lab=args.lab,
                 )
+            except (FileNotFoundError, ValueError) as exc:
+                parser.error(str(exc))
             comp_file = assembly / 'runtime-components.json'
             comp_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             inventory[comp_file.as_posix()] = 'runtime-components.json'

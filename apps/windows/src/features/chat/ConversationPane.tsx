@@ -120,9 +120,33 @@ export function ConversationPane(props: Props) {
   useEffect(() => {
     let alive = true;
     let inFlight = false;
+    let rerunPending = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      if (!alive || inFlight || (!props.active && !fastPoll.current)) return;
+      clearTimeout(timer);
+      const delay = fastPoll.current ? 500 : 15000;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!alive) return;
+        if (!document.hidden) void read();
+        else {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = undefined;
+            if (alive) void read();
+          }, 15000);
+        }
+      }, delay);
+    };
     async function read() {
-      if (inFlight) return;
+      if (!alive) return;
+      if (inFlight) {
+        rerunPending = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = undefined;
       inFlight = true;
       try {
         const choice = await request({ kind: 'get_agent_selection' });
@@ -162,23 +186,26 @@ export function ConversationPane(props: Props) {
         if (alive) setError((failure as Error).message);
       } finally {
         inFlight = false;
-        if (alive && (props.active || fastPoll.current)) {
-          const delay = fastPoll.current ? 500 : 15000;
-          timer = setTimeout(() => {
-            if (!document.hidden) void read();
-            else timer = setTimeout(() => void read(), 15000);
-          }, delay);
+        if (alive) {
+          if (rerunPending) {
+            rerunPending = false;
+            void read();
+          } else {
+            scheduleNext();
+          }
         }
       }
     }
     const unsub = subscribeStateChange(['agent', 'data'], () => {
       clearTimeout(timer);
+      timer = undefined;
       void read();
     });
     if (props.active || !initialized.current) void read();
     return () => {
       alive = false;
       clearTimeout(timer);
+      timer = undefined;
       unsub();
     };
   }, [props.active, refreshNonce]);

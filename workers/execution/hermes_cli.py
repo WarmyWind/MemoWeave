@@ -208,6 +208,8 @@ def _hermes_env(*, minimal=False):
     env['PYTHONUTF8'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
     env['NO_COLOR'] = '1'
+    env.pop('MEMOWEAVE_RETRIEVAL_URL', None)
+    env.pop('MEMOWEAVE_RETRIEVAL_TOKEN', None)
     return env
 
 
@@ -631,8 +633,9 @@ class HermesServer:
         return [{
             'name': 'memoweave_kb',
             'command': sys.executable,
-            'args': ['-X', 'utf8', '-u', str(mcp_script)],
+            'args': ['-B', '-X', 'utf8', '-u', str(mcp_script)],
             'env': [
+                {'name': 'PYTHONDONTWRITEBYTECODE', 'value': '1'},
                 {'name': 'MEMOWEAVE_RETRIEVAL_URL', 'value': str(self.retrieval_bridge['url'])},
                 {'name': 'MEMOWEAVE_RETRIEVAL_TOKEN', 'value': str(self.retrieval_bridge['token'])},
             ],
@@ -839,17 +842,20 @@ class HermesServer:
             except ProtocolFailure:
                 pass
         if self.execution_mode == 'full_access':
-            mode_candidates = ('dont_ask',)
-        elif self.execution_mode == 'read_only':
-            mode_candidates = ('plan', 'default')
+            target_mode = 'dont_ask'
+        elif self.execution_mode == 'read_only' or not self.allow_tools:
+            target_mode = 'plan'
         else:
-            mode_candidates = ('default',)
-        for target_mode in mode_candidates:
-            try:
-                self._acp_request('session/set_mode', {'sessionId': str(sid), 'modeId': target_mode}, timeout=10.0)
-                break
-            except ProtocolFailure:
-                continue
+            target_mode = 'default'
+        try:
+            self._acp_request('session/set_mode', {'sessionId': str(sid), 'modeId': target_mode}, timeout=10.0)
+        except ProtocolFailure as exc:
+            if self.execution_mode == 'read_only' or not self.allow_tools:
+                raise ProtocolFailure(
+                    'read_only_mode_unavailable',
+                    f'Hermes ACP refused read-only plan mode ({exc.detail or exc.code})',
+                ) from None
+            raise
         if self.reasoning:
             try:
                 self._acp_request('session/set_config_option', {
@@ -879,12 +885,6 @@ class HermesServer:
         self.turn_sent = True
         self.messages = queue.Queue(maxsize=4096)
         env = _hermes_env(minimal=False)
-        if self.allow_tools and self.retrieval_bridge:
-            env['MEMOWEAVE_RETRIEVAL_URL'] = str(self.retrieval_bridge['url'])
-            env['MEMOWEAVE_RETRIEVAL_TOKEN'] = str(self.retrieval_bridge['token'])
-            cli_path = Path(__file__).resolve().parent / 'memoweave_kb_cli.py'
-            if cli_path.is_file():
-                env['MEMOWEAVE_KB_CLI'] = str(cli_path)
         self.process = JobProcess(
             args, self.cwd, env,
             max_processes=24 if self.allow_tools else 12,

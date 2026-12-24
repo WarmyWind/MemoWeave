@@ -26,6 +26,15 @@ pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/WarmyWind/MemoWeave/releases/latest";
 pub const DEFAULT_GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/WarmyWind/MemoWeave/releases/latest";
+pub(crate) const NSIS_SILENT_UPDATE_ARGS: &[&str] = &["/S", "/UPDATE", "/R"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedUpdateCandidate {
+    pub version: String,
+    pub download_url: String,
+    pub expected_sha256: String,
+    pub signature_verified: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UpdaterConfig {
@@ -228,13 +237,7 @@ pub(crate) fn canonical_manifest_payload(version: &str, sha256: &str, url: &str)
     format!("{}\n{}\n{}", version.trim(), sha256.trim(), url.trim())
 }
 
-pub(crate) fn verify_manifest_ed25519(
-    pubkey: &[u8; 32],
-    version: &str,
-    sha256: &str,
-    url: &str,
-    sig_str: &str,
-) -> bool {
+pub(crate) fn verify_ed25519_bytes(pubkey: &[u8; 32], message: &[u8], sig_str: &str) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
         return false;
     };
@@ -242,8 +245,54 @@ pub(crate) fn verify_manifest_ed25519(
         return false;
     };
     let sig = Signature::from_bytes(&sig_bytes);
+    vk.verify_strict(message, &sig).is_ok()
+}
+
+pub(crate) fn verify_manifest_ed25519(
+    pubkey: &[u8; 32],
+    version: &str,
+    sha256: &str,
+    url: &str,
+    sig_str: &str,
+) -> bool {
     let msg = canonical_manifest_payload(version, sha256, url);
-    vk.verify_strict(msg.as_bytes(), &sig).is_ok()
+    verify_ed25519_bytes(pubkey, msg.as_bytes(), sig_str)
+}
+
+pub(crate) fn validate_production_update_install(
+    pinned: Option<&VerifiedUpdateCandidate>,
+    download_url: &str,
+    expected_sha256: &str,
+    _launch_installer: bool,
+) -> Result<(), UiError> {
+    let clean_url = download_url.trim();
+    let clean_sha = expected_sha256.trim().to_ascii_lowercase();
+    if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(error("invalid_request", "安装包 SHA-256 校验值格式无效。"));
+    }
+    let ep = winhttp_client::parse_and_validate_remote_url(clean_url)
+        .map_err(|msg| error("invalid_update_url", &msg))?;
+    if !ep.https {
+        return Err(error(
+            "invalid_update_url",
+            "更新安装包仅支持 HTTPS 加密链接，已拒绝非加密 HTTP 地址。",
+        ));
+    }
+    let Some(candidate) = pinned.filter(|c| c.signature_verified) else {
+        return Err(error(
+            "update_signature_unverified",
+            "更新包未通过官方签名校验，已拒绝自动安装，请前往 GitHub Releases 手动下载。",
+        ));
+    };
+    if candidate.download_url.trim() != clean_url
+        || !candidate.expected_sha256.eq_ignore_ascii_case(&clean_sha)
+    {
+        return Err(error(
+            "update_signature_unverified",
+            "更新包未通过官方签名校验，已拒绝自动安装，请前往 GitHub Releases 手动下载。",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn load_updater_config(install_dir: &Path, explicit: Option<&Path>) -> UpdaterConfig {
@@ -587,7 +636,7 @@ pub(crate) fn download_and_install_update_into(
         .map_err(|_| error("update_io_error", "无法原子提交已校验的更新安装包。"))?;
     let launched = if launch_installer {
         Command::new(&final_path)
-            .arg("/S")
+            .args(NSIS_SILENT_UPDATE_ARGS)
             .spawn()
             .map_err(|_| error("update_launch_failed", "无法启动静默更新安装程序。"))?;
         true
@@ -635,6 +684,28 @@ fn read_manifest_app_version(install_dir: &Path) -> Option<String> {
 }
 
 impl DesktopRoot {
+    pub(crate) fn sync_verified_update_from_check(&self, result: &AppUpdateCheckResult) {
+        if result.update_available
+            && result.signature_verified
+            && let (Some(ver), Some(url), Some(sha)) = (
+                result.latest_version.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                result.download_url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                result.sha256.as_deref().map(str::trim).filter(|s| {
+                    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+            )
+        {
+            self.record_verified_update(Some(VerifiedUpdateCandidate {
+                version: ver.to_owned(),
+                download_url: url.to_owned(),
+                expected_sha256: sha.to_ascii_lowercase(),
+                signature_verified: true,
+            }));
+        } else {
+            self.record_verified_update(None);
+        }
+    }
+
     pub(crate) fn check_app_update_impl(
         &self,
         feed_url: Option<&str>,

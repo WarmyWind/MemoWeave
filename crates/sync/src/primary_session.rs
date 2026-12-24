@@ -478,15 +478,46 @@ impl PrimarySession {
                     manifest,
                     known_storage_receipt,
                 } => {
+                    let is_prior_gen_trusted = |ch: &AuthenticatedChannel,
+                                                m: &SourceManifest|
+                     -> bool {
+                        ch.trust_generation() > 1
+                            && m.source.device_id == device
+                            && m.use_scope == memoweave_policy::UseScope::LongTerm
+                            && m.control.version <= controls.control.version
+                            && ch.check_current().is_ok()
+                    };
                     if let Some(known) = known_storage_receipt {
-                        let receipt = self.transfers.known_receipt_checked(
+                        match self.transfers.known_receipt_checked(
                             device,
                             &manifest,
                             known,
                             session_live.as_ref(),
-                        )?;
-                        self.send(&mut channel, session, SyncBody::Receipt { receipt })?;
-                        continue;
+                        ) {
+                            Ok(receipt) => {
+                                self.send(&mut channel, session, SyncBody::Receipt { receipt })?;
+                                continue;
+                            }
+                            Err(TransferError::Denied)
+                                if is_prior_gen_trusted(&channel, &manifest) =>
+                            {
+                                // Same trusted device re-paired (gen N-1 -> gen N): skip
+                                // prior-generation receipt check cleanly without tearing down TLS.
+                                self.send(
+                                    &mut channel,
+                                    session,
+                                    SyncBody::MissingChunks {
+                                        source: manifest.source.clone(),
+                                        manifest_sha256: manifest
+                                            .canonical_sha256()
+                                            .map_err(|_| PrimarySessionError::Protocol)?,
+                                        indices: vec![],
+                                    },
+                                )?;
+                                continue;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
                     }
                     let position = match self.transfers.begin_checked(
                         device,
@@ -508,6 +539,25 @@ impl PrimarySession {
                             )?;
                             continue;
                         }
+                        Err(TransferError::Denied)
+                            if is_prior_gen_trusted(&channel, &manifest) =>
+                        {
+                            // Same trusted device re-paired (gen N-1 -> gen N): return a
+                            // schema-valid empty MissingChunks skip response so Android
+                            // advances cleanly past stale gen-(N-1) manifests without EOF deadlock.
+                            self.send(
+                                &mut channel,
+                                session,
+                                SyncBody::MissingChunks {
+                                    source: manifest.source.clone(),
+                                    manifest_sha256: manifest
+                                        .canonical_sha256()
+                                        .map_err(|_| PrimarySessionError::Protocol)?,
+                                    indices: vec![],
+                                },
+                            )?;
+                            continue;
+                        }
                         result => result?,
                     };
                     let receipt = if let Some(processed) = position.processed {
@@ -515,14 +565,47 @@ impl PrimarySession {
                     } else if let Some(stored) = position.stored {
                         stored
                     } else if position.missing.is_empty() {
-                        self.transfers.finalize_checked(
+                        match self.transfers.finalize_checked(
                             device,
                             &manifest.source,
                             &manifest
                                 .canonical_sha256()
                                 .map_err(|_| PrimarySessionError::Protocol)?,
                             session_live.clone(),
-                        )?
+                        ) {
+                            Ok(receipt) => receipt,
+                            Err(TransferError::RemovedRecording) => {
+                                self.send(
+                                    &mut channel,
+                                    session,
+                                    SyncBody::MissingChunks {
+                                        source: manifest.source.clone(),
+                                        manifest_sha256: manifest
+                                            .canonical_sha256()
+                                            .map_err(|_| PrimarySessionError::Protocol)?,
+                                        indices: vec![],
+                                    },
+                                )?;
+                                continue;
+                            }
+                            Err(TransferError::Denied)
+                                if is_prior_gen_trusted(&channel, &manifest) =>
+                            {
+                                self.send(
+                                    &mut channel,
+                                    session,
+                                    SyncBody::MissingChunks {
+                                        source: manifest.source.clone(),
+                                        manifest_sha256: manifest
+                                            .canonical_sha256()
+                                            .map_err(|_| PrimarySessionError::Protocol)?,
+                                        indices: vec![],
+                                    },
+                                )?;
+                                continue;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
                     } else {
                         self.send(
                             &mut channel,
@@ -834,5 +917,458 @@ impl PrimarySession {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        control_ledger::{ControlAuthority, ControlLedger},
+        device_trust::DeviceTrust,
+        pairing::PairingWindow,
+        transport::{EnabledEndpoint, HostIdentity, PhoneChannel, PhoneIdentity, fingerprint},
+    };
+    use memoweave_ingestion::SourceStore;
+    use memoweave_policy::UseScope;
+    use memoweave_storage::{BlobStore, MigrationRegistry, ProfileKey, Storage};
+    use std::thread;
+
+    fn send_msg(client: &mut PhoneChannel, device: DeviceId, session: RunId, body: SyncBody) {
+        client
+            .send(
+                &SyncMessage {
+                    schema_version: 1,
+                    message_id: RunId::new(),
+                    session_id: session,
+                    device_id: device,
+                    required_features: FEATURES.iter().map(|s| (*s).into()).collect(),
+                    body,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn recv_body(client: &mut PhoneChannel) -> SyncBody {
+        SyncMessage::decode(&client.receive().unwrap())
+            .unwrap()
+            .body
+    }
+
+    fn make_manifest(
+        device: DeviceId,
+        stream: StreamId,
+        seq: u64,
+        control: ControlVersion,
+        raw: &[u8],
+    ) -> SourceManifest {
+        let at = now();
+        SourceManifest {
+            source: SourceRef {
+                device_id: device,
+                stream_id: stream,
+                sequence: seq,
+            },
+            kind: SourceKind::Microphone,
+            time: TemporalContext {
+                occurred: OccurrenceTime::Known { at: at.clone() },
+                captured_at: at.clone(),
+                received_at: at.clone(),
+                recorded_at: at,
+                valid: None,
+                monotonic: None,
+            },
+            use_scope: UseScope::LongTerm,
+            control,
+            mime_type: "audio/ogg".into(),
+            total_bytes: raw.len() as u64,
+            content_sha256: fingerprint(raw),
+            chunks: vec![ChunkDigest {
+                index: 0,
+                bytes: raw.len() as u32,
+                sha256: fingerprint(raw),
+            }],
+            audio_layout: Some(AudioLayout {
+                sample_rate: 16_000,
+                input_start: 0,
+                input_end: 16_000,
+                core_start: 320,
+                core_end: 15_680,
+                quality: AudioQuality::Normal,
+            }),
+        }
+    }
+
+    #[test]
+    fn p0_06_repair_gen1_to_gen2_pending_gen1_manifest_does_not_teardown_tls_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ProfileKey::from_bytes(uuid::Uuid::new_v4(), [91; 32]);
+        let mut reg = MigrationRegistry::default();
+        for m in [
+            crate::device_trust::migration(),
+            crate::transfers::migration(),
+            crate::control_ledger::migration(),
+            crate::control_ledger::capture_authority_migration(),
+            crate::purge_ledger::migration(),
+            crate::transfers::recording_lookup_migration(),
+            crate::cache_receipts::migration(),
+            memoweave_ingestion::migration(),
+        ] {
+            reg.register(m).unwrap();
+        }
+        let db = Storage::open(
+            dir.path().join("repair.db"),
+            key.database_key().unwrap(),
+            &reg,
+        )
+        .unwrap();
+        let writer = db.module_writer("SYN").unwrap();
+        let host = Arc::new(HostIdentity::load_or_create(&writer, &db.read_view()).unwrap());
+        let trust = Arc::new(DeviceTrust::open(writer.clone(), db.read_view()).unwrap());
+        let ledger = Arc::new(ControlLedger::open(writer.clone(), &db.read_view()).unwrap());
+        let sources = Arc::new(SourceStore::new(
+            db.module_writer("ING").unwrap(),
+            db.read_view(),
+            Arc::new(BlobStore::new(dir.path().join("blobs"), &key).unwrap()),
+            Arc::new(|_, _| true),
+        ));
+
+        let gate_trust = trust.clone();
+        let gate_ledger = ledger.clone();
+        let transfers = Arc::new(TransferStore::new(
+            writer,
+            db.read_view(),
+            sources,
+            Arc::new(move |m| {
+                gate_trust
+                    .current(m.source.device_id)
+                    .is_ok_and(|t| gate_ledger.authorizes_capture(t.device_id, t.generation, &m.control))
+            }),
+        ));
+
+        let window = Arc::new(PairingWindow::new(Arc::new(|| true)));
+        let endpoint = Arc::new(
+            EnabledEndpoint::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                host.clone(),
+                trust.clone(),
+                window.clone(),
+                Arc::new(|| true),
+                Arc::new(|_, _| true),
+            )
+            .unwrap(),
+        );
+
+        let phone = PhoneIdentity::generate(DeviceId::new());
+        let device = phone.device_id;
+        let boot = BootId::new();
+        let epochs = Epochs {
+            policy: 2,
+            deletion: 1,
+        };
+        let active_source = || {
+            vec![SourceControl {
+                source_id: format!("phone-microphone:{device}"),
+                desired: DesiredState::Active,
+                active_until: Some(TimeMark {
+                    utc: chrono::Utc::now() + chrono::Duration::hours(1),
+                    original_timezone: "UTC".into(),
+                    uncertainty_ms: 0,
+                }),
+            }]
+        };
+
+        // 1. Pair device at generation 1 and issue + confirm gen-1 capture control.
+        {
+            let qr1 = window
+                .issue(endpoint.local_addr().unwrap().to_string(), host.certificate())
+                .unwrap();
+            let ep = endpoint.clone();
+            let srv = thread::spawn(move || ep.accept().unwrap());
+            let cli = PhoneChannel::connect(
+                endpoint.local_addr().unwrap(),
+                host.certificate(),
+                &host.fingerprint(),
+                &phone,
+                Some(&qr1.token),
+            )
+            .unwrap();
+            assert_eq!(cli.generation, 1);
+            drop((cli, srv.join().unwrap()));
+        }
+        let gen1_ctrl = ledger
+            .resolve(
+                device,
+                ControlAuthority {
+                    epochs: epochs.clone(),
+                    stop_operation: None,
+                    retention_revision: 1,
+                },
+                active_source(),
+                vec![],
+                Some(1),
+                || true,
+            )
+            .unwrap()
+            .control;
+        ledger
+            .confirm_capture(device, 1, &gen1_ctrl, || true)
+            .unwrap();
+
+        // 2. Cleanly re-pair the SAME device to the SAME host -> trust.generation becomes 2.
+        {
+            let qr2 = window
+                .issue(endpoint.local_addr().unwrap().to_string(), host.certificate())
+                .unwrap();
+            let ep = endpoint.clone();
+            let srv = thread::spawn(move || ep.accept().unwrap());
+            let cli = PhoneChannel::connect(
+                endpoint.local_addr().unwrap(),
+                host.certificate(),
+                &host.fingerprint(),
+                &phone,
+                Some(&qr2.token),
+            )
+            .unwrap();
+            assert_eq!(cli.generation, 2);
+            drop((cli, srv.join().unwrap()));
+        }
+        let gen2_controls = ledger
+            .resolve(
+                device,
+                ControlAuthority {
+                    epochs: epochs.clone(),
+                    stop_operation: None,
+                    retention_revision: 1,
+                },
+                active_source(),
+                vec![],
+                Some(2),
+                || true,
+            )
+            .unwrap();
+        let gen2_ctrl = gen2_controls.control.clone();
+        assert!(gen2_ctrl.version > gen1_ctrl.version);
+        ledger
+            .confirm_capture(device, 2, &gen2_ctrl, || true)
+            .unwrap();
+
+        let controls_snapshot = gen2_controls.clone();
+        let session_handler = PrimarySession {
+            device_id: DeviceId::new(),
+            boot_id: BootId::new(),
+            certificate_sha256: host.fingerprint(),
+            controls: Arc::new(move |_| Ok(controls_snapshot.clone())),
+            transfers: transfers.clone(),
+            work_view: None,
+            timeline: None,
+            mobile_companion: None,
+        };
+
+        // 3. Connect on gen 2, offer pending gen-1 manifest (both upload & known receipt),
+        //    then IMMEDIATELY upload a gen-2 clip on the EXACT SAME TLS connection!
+        let ep = endpoint.clone();
+        let srv = thread::spawn(move || {
+            let ch = ep.accept().unwrap();
+            session_handler.serve(ch, 20)
+        });
+        let mut client = PhoneChannel::connect(
+            endpoint.local_addr().unwrap(),
+            host.certificate(),
+            &host.fingerprint(),
+            &phone,
+            None,
+        )
+        .unwrap();
+        assert_eq!(client.generation, 2);
+
+        let sid = RunId::new();
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::Hello {
+                identity: DeviceIdentity {
+                    device_id: device,
+                    role: DeviceRole::Phone,
+                    certificate_sha256: "a".repeat(64),
+                },
+                boot_id: boot,
+                control: gen2_ctrl.clone(),
+            },
+        );
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::ClockProbe {
+                probe_id: RunId::new(),
+                sender_time: now(),
+                sender_boot: boot,
+            },
+        );
+        assert!(matches!(recv_body(&mut client), SyncBody::ClockReply { .. }));
+        let SyncBody::ClockProbe {
+            probe_id,
+            sender_time,
+            ..
+        } = recv_body(&mut client)
+        else {
+            panic!("expected primary clock probe");
+        };
+        let rcv = now();
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::ClockReply {
+                probe_id,
+                sender_time,
+                receiver_received: rcv,
+                receiver_sent: now(),
+                receiver_boot: boot,
+                receiver_monotonic: Some(MonotonicStamp {
+                    device_id: device,
+                    boot_id: boot,
+                    elapsed_ms: 500,
+                }),
+            },
+        );
+        let SyncBody::ControlSnapshot {
+            control, sources, ..
+        } = recv_body(&mut client)
+        else {
+            panic!("expected ControlSnapshot");
+        };
+        assert_eq!(control, gen2_ctrl);
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::ControlApplied {
+                control,
+                boot_id: boot,
+                positions: sources
+                    .into_iter()
+                    .map(|s| StopPosition {
+                        source_id: s.source_id,
+                        observed: ObservedState::Active,
+                        stopped_at: None,
+                        last_source: None,
+                    })
+                    .collect(),
+                purge_receipts: vec![],
+            },
+        );
+
+        let stream = StreamId::new();
+        let gen1_raw = b"OggS-stale-gen1-clip-payload";
+        let gen1_manifest = make_manifest(device, stream, 1, gen1_ctrl, gen1_raw);
+        let gen1_hash = gen1_manifest.canonical_sha256().unwrap();
+
+        // 3a. Stale gen-1 manifest (upload) -> clean empty MissingChunks, NO TLS teardown!
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::Manifest {
+                manifest: Box::new(gen1_manifest.clone()),
+                known_storage_receipt: None,
+            },
+        );
+        match recv_body(&mut client) {
+            SyncBody::MissingChunks {
+                source,
+                manifest_sha256,
+                indices,
+            } => {
+                assert_eq!(source, gen1_manifest.source);
+                assert_eq!(manifest_sha256, gen1_hash);
+                assert!(indices.is_empty(), "stale gen-1 manifest must return empty skip indices");
+            }
+            other => panic!("expected empty MissingChunks skip, got {other:?}"),
+        }
+
+        // 3b. Stale gen-1 manifest (known receipt poll) -> clean empty MissingChunks, NO TLS teardown!
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::Manifest {
+                manifest: Box::new(gen1_manifest.clone()),
+                known_storage_receipt: Some(RunId::new()),
+            },
+        );
+        match recv_body(&mut client) {
+            SyncBody::MissingChunks {
+                source,
+                manifest_sha256,
+                indices,
+            } => {
+                assert_eq!(source, gen1_manifest.source);
+                assert_eq!(manifest_sha256, gen1_hash);
+                assert!(indices.is_empty());
+            }
+            other => panic!("expected empty MissingChunks skip for known receipt, got {other:?}"),
+        }
+
+        // 3c. Immediately upload a valid gen-2 clip on the EXACT SAME live TLS connection!
+        let gen2_raw = b"OggS-fresh-gen2-clip-payload";
+        let gen2_manifest = make_manifest(device, stream, 2, gen2_ctrl, gen2_raw);
+        let gen2_hash = gen2_manifest.canonical_sha256().unwrap();
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::Manifest {
+                manifest: Box::new(gen2_manifest.clone()),
+                known_storage_receipt: None,
+            },
+        );
+        match recv_body(&mut client) {
+            SyncBody::MissingChunks {
+                source,
+                manifest_sha256,
+                indices,
+            } => {
+                assert_eq!(source, gen2_manifest.source);
+                assert_eq!(manifest_sha256, gen2_hash);
+                assert_eq!(indices, vec![0]);
+            }
+            other => panic!("expected MissingChunks [0] for gen-2 clip, got {other:?}"),
+        }
+        send_msg(
+            &mut client,
+            device,
+            sid,
+            SyncBody::Chunk {
+                source: gen2_manifest.source.clone(),
+                manifest_sha256: gen2_hash.clone(),
+                index: 0,
+                bytes: gen2_raw.len() as u32,
+                sha256: fingerprint(gen2_raw),
+            },
+        );
+        client.send(gen2_raw).unwrap();
+        match recv_body(&mut client) {
+            SyncBody::Receipt { receipt } => {
+                assert_eq!(receipt.source, gen2_manifest.source);
+                assert_eq!(receipt.manifest_sha256, gen2_hash);
+                assert!(matches!(
+                    receipt.receipt,
+                    ReceiptKind::StoredOnPrimary { .. }
+                ));
+            }
+            other => panic!("expected StoredOnPrimary receipt for gen-2 clip, got {other:?}"),
+        }
+
+        drop(client);
+        let server_res = srv.join().unwrap();
+        assert!(matches!(
+            server_res,
+            Ok(()) | Err(PrimarySessionError::Channel)
+        ));
     }
 }

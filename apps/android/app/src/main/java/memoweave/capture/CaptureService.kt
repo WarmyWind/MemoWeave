@@ -11,6 +11,8 @@ import memoweave.MainActivity
 import memoweave.R
 import memoweave.sync.SyncCoordinator
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 
 /** AudioRecord is opened only by a one-use visible-activity start grant. START_NOT_STICKY on every path. */
@@ -19,6 +21,7 @@ class CaptureService: Service() {
     @Volatile private var proactiveMode=false
     @Volatile private var vadSpeechActive=false
     @Volatile private var recorder:AudioRecord?=null
+    @Volatile private var activePipeline:AudioPipeline?=null
     private var worker:Thread?=null
     @Volatile private var sessionTag:String?=null
     @Volatile private var lastManualMicroClipDiscarded=false
@@ -68,17 +71,73 @@ class CaptureService: Service() {
     }
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
         when(intent?.action) {
-            START -> {val grant=intent.getLongExtra("visible-grant",-1);if(!StartGrant.consume(grant)){stopSelf();return START_NOT_STICKY};startCapture(proactive = false)}
-            START_PROACTIVE -> {val grant=intent.getLongExtra("visible-grant",-1);if(!StartGrant.consume(grant)){stopSelf();return START_NOT_STICKY};startCapture(proactive = true)}
+            START -> {
+                val grant = intent.getLongExtra("visible-grant", -1L)
+                if (!StartGrant.consume(grant)) {
+                    if (!running.get()) {
+                        satisfyForegroundContractAndStop(startId, "请回到织记重新开始收音")
+                    }
+                    return START_NOT_STICKY
+                }
+                startCapture(proactive = false, startId = startId)
+            }
+            START_PROACTIVE -> {
+                val grant = intent.getLongExtra("visible-grant", -1L)
+                if (!StartGrant.consume(grant)) {
+                    if (!running.get()) {
+                        satisfyForegroundContractAndStop(startId, "请回到织记重新开始主动感知")
+                    }
+                    return START_NOT_STICKY
+                }
+                startCapture(proactive = true, startId = startId)
+            }
             PAUSE -> stopCapture(CapturePhase.Paused, if (proactiveMode) "已暂停主动感知" else "已暂停收音")
             RESUME_SNOOZE -> if (running.get() && proactiveMode) {
                 PerceptionScheduleRepository.get(this).clearSnooze()
                 evaluateAndApplySchedule()
             }
-            STOP -> {CaptureState.setProactiveEnabled(this, false);stopCapture(CapturePhase.Stopped,"已停止收音");stopSelf()}
-            else -> {stopCapture(CapturePhase.Interrupted,"未恢复收音，请手动开始");stopSelf()}
+            STOP -> {CaptureState.setProactiveEnabled(this, false);stopCapture(CapturePhase.Stopped,"已停止收音");stopSelf(startId)}
+            else -> {
+                if (running.get()) {
+                    stopCapture(CapturePhase.Interrupted,"未恢复收音，请手动开始")
+                } else {
+                    satisfyForegroundContractAndStop(startId, "未恢复收音，请手动开始")
+                }
+                stopSelf(startId)
+            }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * When an FGS-started `onStartCommand` must abort early (expired grant or denied permission/control),
+     * briefly satisfy Android's foreground-service notification contract when eligible before stopping
+     * so the OS does not terminate the app with `ForegroundServiceDidNotStartInTimeException`.
+     */
+    private fun satisfyForegroundContractAndStop(startId: Int, text: String) {
+        if (running.get()) return
+        val notif = runCatching { notification(text, speakingOverride = false) }.getOrNull()
+        if (notif != null) {
+            val hasMicPermission =
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val started = if (hasMicPermission) {
+                runCatching {
+                    startForeground(NOTIFICATION, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    true
+                }.getOrDefault(false)
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching {
+                    startForeground(NOTIFICATION, notif)
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (started) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            }
+        }
+        stopSelf(startId)
     }
     private fun createChannel() {
         val channel=NotificationChannel(CHANNEL,"织记收音状态",NotificationManager.IMPORTANCE_LOW).apply {setShowBadge(false);lockscreenVisibility=Notification.VISIBILITY_PRIVATE}
@@ -149,7 +208,7 @@ class CaptureService: Service() {
         }
         throw lastError ?: IllegalStateException("AudioRecord initialization failed")
     }
-    private fun startCapture(proactive: Boolean) {
+    private fun startCapture(proactive: Boolean, startId: Int = -1) {
         if (running.get()) {
             if (proactiveMode == proactive) return
             stopCapture(CapturePhase.Stopped, "正在切换收音模式", notifyDesktop = false)
@@ -157,7 +216,7 @@ class CaptureService: Service() {
         val denied = denialReason(onStart = true)
         if (denied != null) {
             CaptureState.update { it.copy(phase = CapturePhase.Unavailable, reason = denied) }
-            stopSelf()
+            if (startId >= 0) satisfyForegroundContractAndStop(startId, denied) else stopSelf()
             return
         }
         var pendingPipeline:AudioPipeline?=null
@@ -217,8 +276,22 @@ class CaptureService: Service() {
                     }
                 },
             ) { error ->
-                CaptureState.update {it.copy(cacheError=if(error is memoweave.cache.CacheFull)"手机缓存不足，部分片段未保存" else "部分片段未保存，请检查控制状态与缓存")}
-                if(running.get() && sessionTag==tag){stopCapture(CapturePhase.Unavailable,if(error is memoweave.cache.CacheFull)"手机缓存不足，请先同步电脑" else "本机音频整理未完成，请检查缓存后重试");stopSelf()}
+                val isCacheFull = error is memoweave.cache.CacheFull
+                CaptureState.update {
+                    it.copy(
+                        cacheError = if (isCacheFull) "手机缓存不足，部分片段未保存" else "部分片段未保存，请检查控制状态与缓存",
+                    )
+                }
+                if (running.get() && sessionTag == tag) {
+                    val stopReason = if (isCacheFull) "手机缓存不足，请先同步电脑" else "本机音频整理未完成，请检查缓存后重试"
+                    // Dispatch off memoweave-opus (prevents awaitDrain self-deadlock) and off main Looper (prevents ANR).
+                    dispatchAsyncFailureStop {
+                        if (running.get() && sessionTag == tag) {
+                            stopCapture(CapturePhase.Unavailable, stopReason)
+                            stopSelf()
+                        }
+                    }
+                }
             }
             pendingPipeline=pipeline
             ioGate.lock()
@@ -241,8 +314,14 @@ class CaptureService: Service() {
             getSharedPreferences("capture-control",MODE_PRIVATE).edit().putBoolean("was-running",true).commit()
             val prior = CaptureState.state.value
             val baseFrames = if (prior.phase == CapturePhase.Paused) prior.sampleFrames else 0L
-            val start=SystemClock.elapsedRealtime()
-            if (!startsSleeping) pipeline.beginAt(System.currentTimeMillis(),start,256)
+            val start = SystemClock.elapsedRealtime()
+            val startUtcMs = System.currentTimeMillis()
+            if (!startsSleeping) {
+                pipeline.beginAt(startUtcMs, start, 256)
+                beginCurrentSegment(startedElapsedMs = start, startedUtcMs = startUtcMs, trackSampleFrames = !proactive)
+            } else {
+                clearCurrentSegment()
+            }
             val initialRoute = audio.routedDevice?.let { routeName(it) } ?: routeSnapshot.shortRouteLabel
             CaptureState.update {
                 it.copy(
@@ -263,7 +342,10 @@ class CaptureService: Service() {
                     noticeIssuedAtMs = null,
                 )
             }
-            worker=Thread({readLoop(audio,pipeline,baseFrames,proactive,!startsSleeping)},"memoweave-audio").also {it.start()}
+            activePipeline = pipeline
+            val audioThread = Thread({readLoop(audio,pipeline,baseFrames,proactive,!startsSleeping)},"memoweave-audio")
+            audioThread.start()
+            worker = audioThread
             controlHandler.removeCallbacks(controlCheck)
             controlHandler.postDelayed(controlCheck, SyncCoordinator.CAPTURE_CONTROL_INTERVAL_MS)
             controlHandler.removeCallbacks(scheduleCheck)
@@ -272,7 +354,15 @@ class CaptureService: Service() {
             }finally{ioGate.unlock()}
             SyncCoordinator.pushCaptureStatusNow(applicationContext)
             notifyExternalSurfaces()
-        }catch(_:Exception){try{pendingPipeline?.close()}catch(_:Exception){};stopCapture(CapturePhase.Unavailable,"本机收音未就绪，请检查麦克风、模型与缓存");stopSelf()}
+        }catch(sec:SecurityException){
+            try{pendingPipeline?.close()}catch(_:Exception){}
+            stopCapture(CapturePhase.Unavailable,"无法在后台启动收音，请回到织记应用后重试")
+            if (startId >= 0) stopSelf(startId) else stopSelf()
+        }catch(_:Exception){
+            try{pendingPipeline?.close()}catch(_:Exception){}
+            stopCapture(CapturePhase.Unavailable,"本机收音未就绪，请检查麦克风、模型与缓存")
+            if (startId >= 0) stopSelf(startId) else stopSelf()
+        }
     }
     private fun readLoop(audio:AudioRecord,pipeline:AudioPipeline,baseFrames:Long,proactive:Boolean,initiallyStarted:Boolean) {
         val samples=ShortArray(512);var sessionFrames=0L;var proactiveRecordedFrames=0L;var currentSpeechFrames=0L;var lastNotify=0L;var lastNotifiedPhase:CapturePhase?=null;var lastNotifiedText:String?=null;var lastUiUpdate=0L;var lastPublishedPhase:CapturePhase?=null;var quietSinceMs=0L;var smoothAmp=0f;var micStarted=initiallyStarted
@@ -284,7 +374,12 @@ class CaptureService: Service() {
                 if (proactive && sched != null && !sched.active) {
                     if (micStarted) {
                         pipeline.discardAndResetForSleep()
-                        runCatching { audio.stop() }
+                        ioGate.withLock {
+                            if (recorder === audio) {
+                                runCatching { audio.stop() }
+                            }
+                        }
+                        clearCurrentSegment()
                         micStarted = false
                     }
                     vadSpeechActive = false;currentSpeechFrames = 0L;smoothAmp = 0f
@@ -319,11 +414,22 @@ class CaptureService: Service() {
                     continue
                 }
                 if (!micStarted) {
-                    audio.startRecording()
-                    require(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-                    if (proactive) {
-                        pipeline.resetForNewStreamWindow(System.currentTimeMillis(), SystemClock.elapsedRealtime(), 256L)
+                    val started = ioGate.withLock {
+                        if (!running.get() || recorder !== audio) {
+                            false
+                        } else {
+                            audio.startRecording()
+                            require(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                            true
+                        }
                     }
+                    if (!started) break
+                    val wakeElapsed = SystemClock.elapsedRealtime()
+                    val wakeUtc = System.currentTimeMillis()
+                    if (proactive) {
+                        pipeline.resetForNewStreamWindow(wakeUtc, wakeElapsed, 256L)
+                    }
+                    beginCurrentSegment(startedElapsedMs = wakeElapsed, startedUtcMs = wakeUtc, trackSampleFrames = !proactive)
                     micStarted = true;lastNotifiedText = null;lastNotifiedPhase = null
                 }
                 val read=audio.read(samples,0,samples.size,AudioRecord.READ_BLOCKING)
@@ -333,6 +439,9 @@ class CaptureService: Service() {
                 if(postReadDenied != null){samples.fill(0);stopCapture(CapturePhase.Unavailable,postReadDenied);stopSelf();break}
                 if(proactive && !scheduleDecision.active){samples.fill(0);continue}
                 sessionFrames+=read;val now=SystemClock.elapsedRealtime()
+                if (!proactive) {
+                    updateCurrentSegmentSampleFrames(sessionFrames)
+                }
                 var peak=0;for(i in 0 until read)peak=maxOf(peak,abs(samples[i].toInt()))
                 val norm=(peak / 12000f).coerceIn(0f, 1f)
                 smoothAmp = smoothAmp * 0.65f + norm * 0.35f
@@ -421,11 +530,27 @@ class CaptureService: Service() {
             } catch (_: Exception) {
                 CaptureState.update { it.copy(reason = "本次末尾音频未保存，请检查缓存") }
             }
+            try {
+                if (audio.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    audio.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                audio.release()
+            } catch (_: Exception) {
+            }
         }
     }
-    private fun stopCapture(phase:CapturePhase,reason:String,notifyDesktop:Boolean = true) {
+    private fun stopCapture(
+        phase:CapturePhase,
+        reason:String,
+        notifyDesktop:Boolean = true,
+        abortPipeline:Boolean = false,
+    ) {
         running.set(false)
         vadSpeechActive = false
+        clearCurrentSegment()
         synchronized(scheduleWaitLock) {
             scheduleDecision = ScheduleDecision(active = true, reason = ScheduleReason.DISABLED)
             scheduleWaitLock.notifyAll()
@@ -433,13 +558,35 @@ class CaptureService: Service() {
         controlHandler.removeCallbacks(controlCheck)
         controlHandler.removeCallbacks(scheduleCheck)
         ioGate.lock()
-        val (audio,thread)=try {
-            val pair=Pair(recorder,worker);recorder=null;worker=null
-            try{pair.first?.stop()}catch(_:Exception){}
-            CaptureState.captureOpen.set(false);pair
+        val (audio,thread,pipe)=try {
+            val triple=Triple(recorder,worker,activePipeline)
+            recorder=null
+            worker=null
+            activePipeline=null
+            if (abortPipeline) {
+                triple.third?.abort()
+            }
+            try{triple.first?.stop()}catch(_:Exception){}
+            CaptureState.captureOpen.set(false)
+            triple
         }finally{ioGate.unlock()}
-        if(thread!=Thread.currentThread())thread?.join(1500)
-        try{audio?.release()}catch(_:Exception){}
+        if (thread != null) {
+            if (thread != Thread.currentThread()) {
+                runCatching { thread.join(1500) }
+            }
+            // readLoop owns audio.release() in its finally block to eliminate native use-after-release
+            // if thread.join(1500) times out while audio.read() is still unwinding in HAL.
+        } else {
+            // No readLoop thread was ever started; release the initialized AudioRecord safely here.
+            try { audio?.release() } catch (_: Exception) {}
+        }
+        // Bound-wait for in-flight memoweave-opus encode/save work before returning (critical for remote
+        // emergency stop so PhoneControls does not ACK STOPPED while opus encoding/uploading is active).
+        if (pipe != null) {
+            pipe.awaitDrain(STOP_DRAIN_TIMEOUT_MS)
+        } else {
+            AudioPipeline.awaitDrain(STOP_DRAIN_TIMEOUT_MS)
+        }
         runCatching { AudioInputRouterRepository.get(this).deactivateAfterCapture() }
         LiveAudioMeter.resetToIdle()
         getSharedPreferences("capture-control",MODE_PRIVATE).edit().putBoolean("was-running",false).commit()
@@ -462,7 +609,7 @@ class CaptureService: Service() {
                 noticeIssuedAtMs=noticeAt,
             )
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         notifyExternalSurfaces()
         if (notifyDesktop) {
             SyncCoordinator.pushCaptureStatusNow(applicationContext)
@@ -477,15 +624,96 @@ class CaptureService: Service() {
         super.onDestroy()
     }
     companion object {
+        private const val STOP_DRAIN_TIMEOUT_MS = 2_500L
+        internal const val FAILURE_STOP_THREAD_NAME = "memoweave-capture-stop"
+        private val failureStopExecutor = java.util.concurrent.ThreadPoolExecutor(
+            1,
+            1,
+            30L,
+            java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue(),
+            { r -> Thread(r, FAILURE_STOP_THREAD_NAME).apply { isDaemon = true } },
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        internal fun dispatchAsyncFailureStop(action: () -> Unit) {
+            failureStopExecutor.execute(action)
+        }
+
         @Volatile private var instance:java.lang.ref.WeakReference<CaptureService>?=null
+        private val segmentLock = Any()
+        private var currentSegmentStartedElapsedMs: Long = -1L
+        private var currentSegmentStartedUtcMs: Long = -1L
+        private var currentSegmentTracksFrames: Boolean = false
+        private val currentSegmentSampleFrames = AtomicLong(0L)
+
+        internal fun beginCurrentSegment(
+            startedElapsedMs: Long,
+            startedUtcMs: Long,
+            trackSampleFrames: Boolean,
+        ) {
+            synchronized(segmentLock) {
+                currentSegmentStartedElapsedMs = startedElapsedMs
+                currentSegmentStartedUtcMs = startedUtcMs
+                currentSegmentTracksFrames = trackSampleFrames
+                currentSegmentSampleFrames.set(0L)
+            }
+        }
+
+        internal fun updateCurrentSegmentSampleFrames(frames: Long) {
+            currentSegmentSampleFrames.set(frames.coerceAtLeast(0L))
+        }
+
+        internal fun clearCurrentSegment() {
+            synchronized(segmentLock) {
+                currentSegmentStartedElapsedMs = -1L
+                currentSegmentStartedUtcMs = -1L
+                currentSegmentTracksFrames = false
+                currentSegmentSampleFrames.set(0L)
+            }
+        }
+
+        /**
+         * Returns the sample-frame count of the CURRENT post-resume manual audio segment when
+         * [startedElapsedMs] matches the active segment, or null if no matching active segment exists.
+         * Resets to 0 on every resume after Paused so voice bookmarks never drift backwards by
+         * pre-pause duration.
+         */
+        fun currentSegmentSampleFramesFor(startedElapsedMs: Long?): Long? {
+            if (startedElapsedMs == null || startedElapsedMs < 0L) return null
+            return synchronized(segmentLock) {
+                if (currentSegmentTracksFrames && currentSegmentStartedElapsedMs == startedElapsedMs) {
+                    currentSegmentSampleFrames.get()
+                } else {
+                    null
+                }
+            }
+        }
+
+        fun currentSegmentStartedUtcMsOrNull(): Long? = synchronized(segmentLock) {
+            currentSegmentStartedUtcMs.takeIf { it > 0L }
+        }
+
         fun stopFromRemote(context:android.content.Context, revoked:Boolean = false):memoweave.contracts.MonotonicStamp {
-            instance?.get()?.let { service ->
+            val service = instance?.get()
+            if (service != null) {
                 if (revoked) {
-                    service.stopCapture(CapturePhase.Unavailable, "电脑尚未授权手机采集，请在电脑「设置 → 采集与设备」授权后重试", notifyDesktop = false)
+                    service.stopCapture(
+                        CapturePhase.Unavailable,
+                        "电脑尚未授权手机采集，请在电脑「设置 → 采集与设备」授权后重试",
+                        notifyDesktop = false,
+                        abortPipeline = true,
+                    )
                     service.stopSelf()
                 } else {
-                    service.stopCapture(CapturePhase.Paused, "已按电脑控制暂停，请在手机确认后继续", notifyDesktop = false)
+                    service.stopCapture(
+                        CapturePhase.Paused,
+                        "已按电脑控制暂停，请在手机确认后继续",
+                        notifyDesktop = false,
+                        abortPipeline = true,
+                    )
                 }
+            } else {
+                AudioPipeline.awaitDrain(STOP_DRAIN_TIMEOUT_MS)
             }
             check(!CaptureState.captureOpen.get())
             return memoweave.contracts.MonotonicStamp(memoweave.sync.PhoneIds.boot(context),memoweave.sync.PhoneIds.device(context),SystemClock.elapsedRealtime())
@@ -502,8 +730,9 @@ class CaptureService: Service() {
             router.reapplyIfActive()
             val service = instance?.get()
             if (service != null && service.running.get()) {
-                val updatedRoute = service.recorder?.routedDevice?.let { service.routeName(it) }
-                    ?: router.state.value.shortRouteLabel
+                val updatedRoute = runCatching {
+                    service.recorder?.routedDevice?.let { service.routeName(it) }
+                }.getOrNull() ?: router.state.value.shortRouteLabel
                 CaptureState.update { it.copy(route = updatedRoute) }
                 service.notifyExternalSurfaces()
             }
@@ -513,7 +742,52 @@ class CaptureService: Service() {
     }
 }
 object StartGrant {
-    private var issued:Long?=null
-    @Synchronized fun issue():Long {val token=java.security.SecureRandom().nextLong();issued=token;return token}
-    @Synchronized fun consume(token:Long):Boolean {val valid=issued==token;issued=null;return valid}
+    internal const val MAX_TOKENS = 16
+    internal const val DEFAULT_TTL_MS = 30_000L
+    private val random = java.security.SecureRandom()
+    private val issuedTokens = LinkedHashMap<Long, Long>()
+
+    @Synchronized
+    fun issue(nowMs: Long = System.currentTimeMillis()): Long {
+        evictExpiredLocked(nowMs)
+        while (issuedTokens.size >= MAX_TOKENS) {
+            val oldestKey = issuedTokens.entries.iterator().next().key
+            issuedTokens.remove(oldestKey)
+        }
+        var token: Long
+        do {
+            token = random.nextLong()
+        } while (token == -1L || issuedTokens.containsKey(token))
+        issuedTokens[token] = nowMs
+        return token
+    }
+
+    @Synchronized
+    fun consume(token: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (token == -1L) return false
+        evictExpiredLocked(nowMs)
+        val issuedAt = issuedTokens.remove(token) ?: return false
+        return abs(nowMs - issuedAt) <= DEFAULT_TTL_MS
+    }
+
+    @Synchronized
+    internal fun activeTokenCount(nowMs: Long = System.currentTimeMillis()): Int {
+        evictExpiredLocked(nowMs)
+        return issuedTokens.size
+    }
+
+    @Synchronized
+    internal fun resetForTest() {
+        issuedTokens.clear()
+    }
+
+    private fun evictExpiredLocked(nowMs: Long) {
+        val it = issuedTokens.entries.iterator()
+        while (it.hasNext()) {
+            val issuedAt = it.next().value
+            if (abs(nowMs - issuedAt) > DEFAULT_TTL_MS) {
+                it.remove()
+            }
+        }
+    }
 }

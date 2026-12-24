@@ -62,6 +62,42 @@ struct MigrationLaunch {
     embedding: Option<(PathBuf, PathBuf)>,
 }
 
+pub(crate) fn resolve_installed_native_workers(
+    installation: Option<&Path>,
+    mut screen_worker: Option<PathBuf>,
+    mut window_control_worker: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Some(installation) = installation {
+        let native_workers = installation.join("native-workers");
+        let installed_screen = native_workers.join("screen-worker.exe");
+        let installed_controls = native_workers.join("window-control-worker.exe");
+        screen_worker =
+            screen_worker.or_else(|| installed_screen.is_file().then_some(installed_screen));
+        window_control_worker = window_control_worker
+            .or_else(|| installed_controls.is_file().then_some(installed_controls));
+    }
+    (screen_worker, window_control_worker)
+}
+
+pub(crate) fn resolve_installed_pi_runtime(
+    installation: Option<&Path>,
+    runtimes_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(bundled) = installation
+        .map(|dir| dir.join("pi-runtime"))
+        .filter(|dir| dir.join("node.exe").is_file())
+    {
+        return Some(bundled);
+    }
+    let hydrated = runtimes_dir.join("pi-runtime");
+    if hydrated.join("node.exe").is_file()
+        && crate::runtime_distribution::has_valid_hydrated_marker(&hydrated, "pi-runtime")
+    {
+        return Some(hydrated);
+    }
+    None
+}
+
 fn start_desktop(
     args: Vec<String>,
     local_data: Option<PathBuf>,
@@ -186,12 +222,12 @@ fn start_desktop(
                 installed_discovery_root = Some(workers.workspace.clone());
                 embedding_root = Some(workers.workspace);
             }
-            let native_workers = installation.join("native-workers");
-            let installed_screen = native_workers.join("screen-worker.exe");
-            let installed_controls = native_workers.join("window-control-worker.exe");
-            screen_worker = screen_worker.or_else(|| installed_screen.is_file().then_some(installed_screen));
-            window_control_worker = window_control_worker.or_else(|| installed_controls.is_file().then_some(installed_controls));
         }
+        (screen_worker, window_control_worker) = resolve_installed_native_workers(
+            installation.as_deref(),
+            screen_worker,
+            window_control_worker,
+        );
         migration = Some(MigrationLaunch {
             directory: directory.clone(),
             embedding: migration_workspace.zip(base_python.clone()),
@@ -240,6 +276,7 @@ fn start_desktop(
             }
         };
         let root = DesktopRoot::open_with_import_runtime(&directory, initial_event, client)?;
+        let _ = root.ergonomics_store().reconcile_launch_at_login();
         if let Some(discovery_root) = discovery_root {
             root.configure_agent_discovery(
                 &discovery_root,
@@ -252,9 +289,10 @@ fn start_desktop(
         }
         if let Some((runtime, node)) = explicit_pi {
             root.configure_pi_connection_runtime(&runtime, &node)?;
-        } else if let Some(runtime) = installation.map(|directory| directory.join("pi-runtime"))
-            .filter(|directory| directory.is_dir())
-        {
+        } else if let Some(runtime) = resolve_installed_pi_runtime(
+            installation.as_deref(),
+            &crate::runtime_distribution::default_runtimes_dir(),
+        ) {
             // A missing or damaged install resource leaves the local workspace accessible.
             let _ = root.configure_pi_connection_runtime(&runtime, &runtime.join("node.exe"));
         }
@@ -304,4 +342,115 @@ fn start_desktop(
         Err(failure) => Arc::new(StartupFailure { failure }),
     };
     (desktop, migration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn desktop_root_startup_resolves_bundled_and_slim_hydrated_pi_runtime() {
+        let install = tempfile::tempdir().unwrap();
+        let runtimes = tempfile::tempdir().unwrap();
+
+        // 1. Neither bundled nor hydrated exists -> None
+        assert!(resolve_installed_pi_runtime(Some(install.path()), runtimes.path()).is_none());
+
+        // 2. Slim hydrated pi-runtime WITHOUT .verified.json marker MUST NOT be loaded
+        let hydrated_pi = runtimes.path().join("pi-runtime");
+        fs::create_dir_all(&hydrated_pi).unwrap();
+        fs::write(hydrated_pi.join("node.exe"), b"MZ-node").unwrap();
+        assert!(resolve_installed_pi_runtime(Some(install.path()), runtimes.path()).is_none());
+
+        // 3. Slim hydrated pi-runtime WITH valid .verified.json marker loads automatically!
+        let marker = serde_json::json!({
+            "component_id": "pi-runtime",
+            "sha256": "a".repeat(64),
+            "extracted_files": 2,
+            "extracted_bytes": 1024,
+            "hydrated_at_ms": 1700000000000i64
+        });
+        fs::write(
+            hydrated_pi.join(".verified.json"),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_installed_pi_runtime(Some(install.path()), runtimes.path()),
+            Some(hydrated_pi.clone())
+        );
+
+        // 4. Bundled pi-runtime in install_dir takes precedence when present with node.exe
+        let bundled_pi = install.path().join("pi-runtime");
+        fs::create_dir_all(&bundled_pi).unwrap();
+        // Empty bundled dir without node.exe still falls back to verified hydrated pi-runtime
+        assert_eq!(
+            resolve_installed_pi_runtime(Some(install.path()), runtimes.path()),
+            Some(hydrated_pi)
+        );
+        fs::write(bundled_pi.join("node.exe"), b"MZ-bundled-node").unwrap();
+        assert_eq!(
+            resolve_installed_pi_runtime(Some(install.path()), runtimes.path()),
+            Some(bundled_pi)
+        );
+    }
+
+    #[test]
+    fn desktop_root_startup_wires_native_workers_on_fresh_slim_install_without_local_runtime() {
+        let install = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+
+        // Simulate fresh Slim installation: schema_version=3 slim descriptor, NO local-runtime hydrated,
+        // ONLY bundled native-workers/screen-worker.exe & window-control-worker.exe.
+        fs::write(
+            install.path().join("local-workers.json"),
+            r#"{"schema_version":3,"distribution_mode":"slim"}"#,
+        )
+        .unwrap();
+        let nw = install.path().join("native-workers");
+        fs::create_dir_all(&nw).unwrap();
+        let screen_exe = nw.join("screen-worker.exe");
+        let ctrl_exe = nw.join("window-control-worker.exe");
+        fs::write(&screen_exe, b"MZ-screen-worker-stub").unwrap();
+        fs::write(&ctrl_exe, b"MZ-window-control-worker-stub").unwrap();
+
+        // Confirm InstalledWorkers::load returns None on unhydrated Slim install (when local-runtime absent)
+        // and resolve_installed_native_workers STILL resolves both native workers!
+        let (resolved_screen, resolved_ctrl) =
+            resolve_installed_native_workers(Some(install.path()), None, None);
+        assert_eq!(resolved_screen, Some(screen_exe.clone()));
+        assert_eq!(resolved_ctrl, Some(ctrl_exe.clone()));
+
+        // Explicit CLI paths always win over install-dir defaults
+        let custom_screen = profile.path().join("custom-screen.exe");
+        let (override_screen, override_ctrl) = resolve_installed_native_workers(
+            Some(install.path()),
+            Some(custom_screen.clone()),
+            None,
+        );
+        assert_eq!(override_screen, Some(custom_screen));
+        assert_eq!(override_ctrl, Some(ctrl_exe));
+
+        // End-to-end startup_arguments on fresh Slim install starts cleanly with screen_worker wired!
+        let desktop = startup_arguments(
+            vec!["--profile".into(), profile.path().to_string_lossy().into_owned()],
+            None,
+            Some(install.path().to_path_buf()),
+        );
+        let status = desktop
+            .handle(&IpcRequest {
+                schema_version: 1,
+                request_id: RunId::new(),
+                action: DesktopAction::GetScreenCaptureStatus {},
+            })
+            .expect("screen capture status must succeed on fresh slim install");
+        let DesktopView::ScreenCaptureStatus { worker_ready, .. } = status else {
+            panic!("expected ScreenCaptureStatus");
+        };
+        assert!(
+            worker_ready,
+            "bundled screen-worker.exe must be wired on fresh Slim install even before local-runtime hydration"
+        );
+    }
 }

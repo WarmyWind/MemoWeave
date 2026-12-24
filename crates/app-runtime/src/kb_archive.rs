@@ -47,6 +47,47 @@ fn has_explicit_completed_status_line(text: &str) -> bool {
     false
 }
 
+fn find_prior_year_in_title(title: &str, current_year: i32) -> Option<i32> {
+    let chars: Vec<char> = title.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        if !chars[i].is_ascii_digit() || (i > 0 && chars[i - 1].is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let mut run_end = i;
+        while run_end < len && chars[run_end].is_ascii_digit() {
+            run_end += 1;
+        }
+        if run_end - i == 4 {
+            let mut val = 0i32;
+            for &ch in &chars[i..run_end] {
+                val = val * 10 + (ch as i32 - '0' as i32);
+            }
+            if (2020..current_year).contains(&val) {
+                let mut pre = i;
+                while pre > 0 && chars[pre - 1].is_whitespace() {
+                    pre -= 1;
+                }
+                let mut suf = run_end;
+                while suf < len && chars[suf].is_whitespace() {
+                    suf += 1;
+                }
+                let preceded_by_id_or_money = pre > 0
+                    && matches!(chars[pre - 1], '#' | '№' | '¥' | '￥' | '$');
+                let followed_by_currency =
+                    suf < len && matches!(chars[suf], '元' | '块' | '万');
+                if !preceded_by_id_or_money && !followed_by_currency {
+                    return Some(val);
+                }
+            }
+        }
+        i = run_end;
+    }
+    None
+}
+
 /// Precision Smart Archive detector (`GTFUNC-R17-06`):
 /// NEVER triggers false positives on active recent documents merely discussing words like
 /// `"已完成"` or `"建议归档"` in prose! Only suggests genuinely historical, explicitly legacy,
@@ -71,14 +112,8 @@ fn detect_archive_signal(
         .map(|d| d.year())
         .filter(|&y| (2000..current_year).contains(&y));
 
-    if prior_year.is_none() {
-        for y in 2020..current_year {
-            let ys = y.to_string();
-            if title.contains(&ys) {
-                prior_year = Some(y);
-                break;
-            }
-        }
+    if prior_year.is_none() && !parsed_date.is_some_and(|d| d.year() >= current_year) {
+        prior_year = find_prior_year_in_title(title, current_year);
     }
 
     let has_legacy_title_marker = [
@@ -553,5 +588,33 @@ mod r44_02_utf8_date_tests {
             today,
         );
         assert!(active_sig.is_none());
+    }
+
+    #[test]
+    fn p1_22_detect_archive_signal_guards_current_year_dates_and_non_year_digit_runs() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        // Current-year dated doc referencing prior year in title must NOT be flagged as 2024 history.
+        assert_eq!(
+            detect_archive_signal(
+                "2024与2026年度对比分析",
+                "本季度推进中",
+                Some("2026-12-18"),
+                false,
+                today,
+            ),
+            None
+        );
+        // Longer digit runs containing 2024/2025 must NOT be falsely flagged!
+        assert_eq!(
+            detect_archive_signal("订单 #202488 异常排查", "跟进中", None, false, today),
+            None
+        );
+        assert_eq!(
+            detect_archive_signal("金额 20250 元报销单", "审批中", None, false, today),
+            None
+        );
+        // Genuine prior-year undated doc IS still detected cleanly.
+        let sig = detect_archive_signal("2024年预算复盘", "历史总结", None, false, today);
+        assert_eq!(sig.map(|(b, _)| b), Some("2024 历史记录".into()));
     }
 }

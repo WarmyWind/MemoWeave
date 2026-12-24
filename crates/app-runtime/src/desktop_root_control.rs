@@ -43,6 +43,12 @@ impl DesktopRoot {
             // Repeat only cancellation signals which may have encountered a
             // briefly busy owner lock; no native join or model lock is awaited.
             self.controls.while_stopped(|| {
+                if self.audio.has_active_stop_targets() {
+                    self.audio.restrict();
+                }
+                if self.screen.has_active_stop_targets() {
+                    self.screen.restrict();
+                }
                 self.pi.request_global_stop();
                 self.llm.request_global_stop();
                 self.imports.request_global_stop();

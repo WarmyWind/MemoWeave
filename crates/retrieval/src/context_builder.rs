@@ -110,6 +110,37 @@ fn extract_coreference_terms(transcript: &str) -> Vec<String> {
     terms
 }
 
+fn compute_group_priors(evidence: &[RankedEvidence]) -> BTreeMap<&str, f64> {
+    const DUAL_RANK1_PRIOR: f64 = 2.0 / 61.0;
+    const MULTI_CHUNK_NON_DUAL_CAP: f64 = DUAL_RANK1_PRIOR - 0.001;
+    let mut group_ranks: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for e in evidence {
+        group_ranks
+            .entry(e.canonical_group.as_str())
+            .or_default()
+            .push(e.reciprocal_rank);
+    }
+    group_ranks
+        .into_iter()
+        .map(|(group, mut ranks)| {
+            ranks.sort_by(|a, b| b.total_cmp(a));
+            let max_rr = ranks[0];
+            let extra_bonus: f64 = ranks[1..]
+                .iter()
+                .enumerate()
+                .map(|(idx, &rr)| rr * 0.05 / (1.0 + idx as f64))
+                .sum::<f64>()
+                .min(0.0015);
+            let prior = if max_rr >= DUAL_RANK1_PRIOR - 1e-9 {
+                max_rr.min(DUAL_RANK1_PRIOR)
+            } else {
+                (max_rr + extra_bonus).min(MULTI_CHUNK_NON_DUAL_CAP)
+            };
+            (group, prior)
+        })
+        .collect()
+}
+
 pub struct ContextBuilder {
     owner: RunId,
     sources: Arc<SourceStore>,
@@ -767,11 +798,7 @@ impl ContextBuilder {
             units.push(self.unit(vec![ContextFact{revision:rule.fact.claim.revision.clone(),text:string(&json!({"type":"scoped_rule","value":rule.command.value,"scope":rule.command.scope,"valid":rule.command.valid,"intent":rule.command.intent,"applicability_rank":rank,"runtime_constraint":rule.command.intent==LearningIntent::ThisRun}))?,sources:rule.fact.claim.body.evidence.iter().map(|e|e.source.clone()).collect(),confirmed_by_user:true,verification_scopes:vec![]}],vec![],rule.fact.claim.body.evidence.clone(),&scope,true)?);
         }
         if result.evidence.len() > 1 {
-            let mut group_prior: BTreeMap<&str, f64> = BTreeMap::new();
-            for e in &result.evidence {
-                let entry = group_prior.entry(e.canonical_group.as_str()).or_insert(0.0);
-                *entry = (*entry + e.reciprocal_rank).min(2.0 / 61.0);
-            }
+            let group_prior = compute_group_priors(&result.evidence);
             let passages: Vec<crate::recall_rank::Passage<'_>> = result
                 .evidence
                 .iter()
@@ -785,7 +812,38 @@ impl ContextBuilder {
                     explicit: false,
                 })
                 .collect();
-            let order = crate::recall_rank::rank_passages(&r.query.lexical.query.text, &passages);
+            let question_day = memoweave_domain::calendar::occurrence_day(
+                &OccurrenceTime::Known {
+                    at: r.query.valid_at.clone(),
+                },
+            );
+            let source_days: Vec<Option<chrono::NaiveDate>> = result
+                .evidence
+                .iter()
+                .map(|e| {
+                    self.sources
+                        .current(&e.reference.source, retrieval_scope)
+                        .ok()
+                        .and_then(|rec| {
+                            memoweave_domain::calendar::occurrence_day(&rec.time.occurred)
+                                .or_else(|| {
+                                    self.sources
+                                        .imported_modified_at(&e.reference.source)
+                                        .and_then(|at| {
+                                            memoweave_domain::calendar::occurrence_day(
+                                                &OccurrenceTime::Known { at },
+                                            )
+                                        })
+                                })
+                        })
+                })
+                .collect();
+            let order = crate::recall_rank::rank_temporal_passages(
+                &r.query.lexical.query.text,
+                &passages,
+                question_day,
+                &source_days,
+            );
             let mut slots: Vec<Option<_>> = result.evidence.into_iter().map(Some).collect();
             result.evidence = order.into_iter().filter_map(|i| slots[i].take()).collect();
         }
@@ -1400,5 +1458,94 @@ mod vague_ref_tests {
         let history = "以下是当前对话中此前的问答记录：\n用户：灯塔项目Q4预算方案是什么？\n助手：灯塔项目Q4预算已核定为180万。\n";
         let terms = extract_coreference_terms(history);
         assert!(terms.iter().any(|t| t == "灯塔" || t == "预算" || t == "q4"));
+    }
+
+    #[test]
+    fn p2_09_group_prior_uses_max_with_bounded_bonus_never_exceeding_rank1_dual_channel() {
+        let mk = |group: &str, rr: f64| RankedEvidence {
+            project: None,
+            reference: EvidenceRef {
+                source: SourceRef {
+                    device_id: DeviceId::new(),
+                    stream_id: StreamId::new(),
+                    sequence: 1,
+                },
+                source_revision: RevisionRef {
+                    entity_id: EntityId::new(),
+                    revision_id: RevisionId::new(),
+                    number: 1,
+                },
+                locator: EvidenceLocator::Audio {
+                    start_sample: 0,
+                    end_sample: 1600,
+                    sample_rate: 16000,
+                    channel: 0,
+                },
+            },
+            exact_text: "text".into(),
+            canonical_group: group.into(),
+            reciprocal_rank: rr,
+            retrievers: BTreeSet::new(),
+            semantic_score: None,
+        };
+        let dual_rank1 = 2.0 / 61.0;
+        let mut evidence = vec![mk("sharp_dual", dual_rank1)];
+        // 10 mediocre rank-10 single-channel chunks from a verbose document
+        for _ in 0..10 {
+            evidence.push(mk("verbose_doc", 1.0 / 70.0));
+        }
+        // Single rank-1 single-channel hit
+        evidence.push(mk("sharp_single", 1.0 / 61.0));
+        let priors = compute_group_priors(&evidence);
+        assert!(
+            priors["verbose_doc"] < priors["sharp_dual"],
+            "10 mediocre chunks ({}) must stay strictly below rank-1 dual-channel ({})",
+            priors["verbose_doc"],
+            priors["sharp_dual"]
+        );
+        assert!(
+            priors["verbose_doc"] < priors["sharp_single"],
+            "10 rank-10 chunks ({}) must stay below a sharp rank-1 single-channel hit ({})",
+            priors["verbose_doc"],
+            priors["sharp_single"]
+        );
+    }
+
+    #[test]
+    fn p2_09_temporal_passage_ranking_respects_question_day_and_source_days() {
+        let passages = vec![
+            crate::recall_rank::Passage {
+                text: "2025年3月 星桥项目初期预算讨论记录。",
+                group: "g_old",
+                prior: 1.0 / 61.0,
+                explicit: false,
+            },
+            crate::recall_rank::Passage {
+                text: "2026年12月 星桥项目终审预算确认记录。",
+                group: "g_new",
+                prior: 1.0 / 61.0,
+                explicit: false,
+            },
+        ];
+        let q_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 20);
+        let source_days = vec![
+            chrono::NaiveDate::from_ymd_opt(2025, 3, 15),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
+        ];
+        let order_march = crate::recall_rank::rank_temporal_passages(
+            "2025年3月 星桥项目预算讨论",
+            &passages,
+            q_day,
+            &source_days,
+        );
+        assert_eq!(order_march[0], 0, "explicit 2025-03 query must rank March passage first");
+
+        let order_dec = crate::recall_rank::rank_temporal_passages(
+            "2026年12月 星桥项目预算",
+            &passages,
+            q_day,
+            &source_days,
+        );
+        assert_eq!(order_dec[0], 1, "explicit 2026-12 query must rank December passage first");
     }
 }

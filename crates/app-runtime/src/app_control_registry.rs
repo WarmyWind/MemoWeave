@@ -9,7 +9,7 @@
 //! `app_control_coverage_tests.rs`.
 use crate::{
     app_control_tools_kb::kb_domain_tools,
-    app_control_tools_ops::ops_domain_tools,
+    app_control_tools_ops::{ops_domain_tools, risk_capture_and_perception_with_root},
     app_control_tools_ui::{risk_export_knowledge_with_root, ui_domain_tools},
     desktop_root::DesktopRoot,
 };
@@ -127,6 +127,9 @@ impl AppControlRegistry {
         if tool_name == "memoweave_export_knowledge" {
             return Some(risk_export_knowledge_with_root(root, args));
         }
+        if tool_name == "memoweave_capture_and_perception" {
+            return Some(risk_capture_and_perception_with_root(root, args));
+        }
         Self::tool_spec(tool_name).map(|spec| (spec.risk_classifier)(args))
     }
 
@@ -165,11 +168,38 @@ impl AppControlRegistry {
             ("memoweave_capture_and_perception", "start_screen") => {
                 "开启窗口屏幕采集涉及屏幕内容权限，需由用户显式确认。".into()
             }
+            ("memoweave_capture_and_perception", "resume_all") => {
+                "恢复已暂停的音频与窗口采集涉及隐私权限，需由用户显式确认。".into()
+            }
+            ("memoweave_capture_and_perception", "snooze_today") => {
+                "取消今日免打扰将立即恢复自动感知采集，需由用户显式确认。".into()
+            }
+            ("memoweave_capture_and_perception", "update_policy") => {
+                "放宽屏蔽名单、扩大窗口采集范围或开启画面视觉分析涉及隐私边界，需由用户显式确认。".into()
+            }
             ("memoweave_app_settings", "update_retention") => {
                 "修改数据保留周期可能影响历史记录自动过期清理，需由用户显式确认。".into()
             }
+            ("memoweave_app_settings", "analyze_folder_for_import") => {
+                "扫描本机文件夹内容并生成导入方案涉及读取本地目录，需由用户显式确认。".into()
+            }
+            ("memoweave_app_settings", "add_watched_folder") => {
+                "添加常驻监控工作目录将持续读取该本地文件夹变化，需由用户显式确认。".into()
+            }
+            ("memoweave_app_settings", "scan_watched_folder") => {
+                "执行监控工作目录增量扫描涉及读取本地文件夹内容，需由用户显式确认。".into()
+            }
+            ("memoweave_app_settings", "set_ergonomics") => {
+                "启用开机自动启动会修改系统登录启动项，需由用户显式确认。".into()
+            }
             ("memoweave_agent_and_models", "set_local_mcp_enabled") => {
                 "开启或关闭持久本机 MCP 桥接服务会暴露/撤销本机控制端点，需由用户显式确认。".into()
+            }
+            ("memoweave_phone_sync", "start_listener") => {
+                "启动手机同步监听会在本机开放局域网同步端口，需由用户显式确认。".into()
+            }
+            ("memoweave_phone_sync", "create_pair_code") => {
+                "生成手机同步配对码将允许新设备与本机建立同步连接，需由用户显式确认。".into()
             }
             ("memoweave_phone_sync", "grant_capture") => {
                 "授予手机端采集租约涉及设备感知权限，需由用户显式确认。".into()

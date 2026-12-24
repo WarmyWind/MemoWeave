@@ -24,6 +24,23 @@ object CaptureQuickActions {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(EXTRA_QUICK_ACTION, quickAction)
         }
+
+    /**
+     * On Android 14+ (API 34 / UPSIDE_DOWN_CAKE), starting a `microphone` foreground service from a
+     * background BroadcastReceiver or Quick Settings TileService throws `SecurityException` or
+     * `ForegroundServiceDidNotStartInTimeException`. Route quick-start through `MainActivity` instead.
+     */
+    fun shouldRouteQuickStartViaActivity(
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        alreadyCapturing: Boolean = false,
+        appInForeground: Boolean = false,
+    ): Boolean = !alreadyCapturing && sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !appInForeground
+
+    fun isProcessInForeground(): Boolean = runCatching {
+        val info = android.app.ActivityManager.RunningAppProcessInfo()
+        android.app.ActivityManager.getMyMemoryState(info)
+        info.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }.getOrDefault(false)
 }
 
 data class RecordingTilePresentation(
@@ -109,7 +126,13 @@ class RecordingTileService : TileService() {
             return
         }
 
-        val startedDirectly = if (CapturePermissions.ready(this) && PhoneControls.captureAllowed(this)) {
+        val canStartDirectly = !CaptureQuickActions.shouldRouteQuickStartViaActivity(
+            sdkInt = Build.VERSION.SDK_INT,
+            alreadyCapturing = false,
+            appInForeground = false,
+        ) && CapturePermissions.ready(this) && PhoneControls.captureAllowed(this)
+
+        val startedDirectly = if (canStartDirectly) {
             runCatching {
                 val startIntent = Intent(this, CaptureService::class.java)
                     .setAction(CaptureService.START)

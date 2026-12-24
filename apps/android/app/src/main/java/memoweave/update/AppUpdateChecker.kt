@@ -33,7 +33,47 @@ data class AppUpdateInfo(
     val signature: String? = null,
     val signatureVerified: Boolean = false,
     val mirrorNodeLabel: String? = null,
-)
+) {
+    val canAutoInstallInApp: Boolean
+        get() = evaluateInAppInstallPreflight(this) is InAppInstallPreflight.Allowed
+}
+
+sealed class InAppInstallPreflight {
+    data class Allowed(
+        val apkDownloadUrl: String,
+        val expectedSha256: String,
+    ) : InAppInstallPreflight()
+
+    data class RefusedOpenBrowser(
+        val reasonMessage: String,
+        val releasePageUrl: String,
+    ) : InAppInstallPreflight()
+}
+
+fun evaluateInAppInstallPreflight(info: AppUpdateInfo): InAppInstallPreflight {
+    val releaseUrl = info.releasePageUrl.trim().takeIf(::isSafeHttpsUrl)
+        ?: OfficialUpdateChannel.DEFAULT_RELEASES_PAGE_URL
+    val apkUrl = info.apkDownloadUrl?.trim()?.takeIf(::isSafeHttpsUrl)
+        ?: return InAppInstallPreflight.RefusedOpenBrowser(
+            reasonMessage = "当前版本暂不支持应用内自动安装，请前往 GitHub 官方发布页在浏览器中下载安装。",
+            releasePageUrl = releaseUrl,
+        )
+    val expectedSha = extractSha256Digest(info.expectedSha256)
+        ?: return InAppInstallPreflight.RefusedOpenBrowser(
+            reasonMessage = "更新清单缺少有效的 SHA-256 完整性校验值，已暂停应用内自动安装。请前往 GitHub 官方发布页在浏览器中下载安装。",
+            releasePageUrl = releaseUrl,
+        )
+    if (!info.signatureVerified) {
+        return InAppInstallPreflight.RefusedOpenBrowser(
+            reasonMessage = "更新清单未通过官方数字签名校验，已暂停应用内自动安装。请前往 GitHub 官方发布页在浏览器中下载安装。",
+            releasePageUrl = releaseUrl,
+        )
+    }
+    return InAppInstallPreflight.Allowed(
+        apkDownloadUrl = apkUrl,
+        expectedSha256 = expectedSha,
+    )
+}
 
 private val jsonParser = Json { ignoreUnknownKeys = true }
 private val apkVersionRegex = Regex("""(\d+\.\d+\.\d+)""")
@@ -90,6 +130,8 @@ fun buildUpToDateInfo(
     currentVersion: String,
     currentVersionCode: Int,
     message: String = "当前已是最新版本（v$currentVersion），GitHub 官方仓库暂无更高版本发布。",
+    signature: String? = null,
+    signatureVerified: Boolean = false,
 ): AppUpdateInfo = AppUpdateInfo(
     currentVersion = currentVersion,
     currentVersionCode = currentVersionCode,
@@ -103,6 +145,8 @@ fun buildUpToDateInfo(
     expectedSha256 = null,
     apkSizeBytes = null,
     message = message,
+    signature = signature,
+    signatureVerified = signatureVerified,
 )
 
 /**
@@ -113,20 +157,39 @@ fun parseAndroidUpdatePayload(
     rawJson: String,
     currentVersion: String,
     currentVersionCode: Int,
+    pubKeyB64: String = OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
 ): AppUpdateInfo {
     val root = jsonParser.parseToJsonElement(rawJson).jsonObject
 
     // 1. Unified MemoWeave latest.json format
     val platforms = root["platforms"] as? JsonObject
     if (platforms != null || root["version"] != null) {
+        val topVer = normalizeVersionTag(root["version"]?.jsonPrimitive?.contentOrNull)
+        val topUrl = root["url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(::isSafeHttpsUrl)
+        val topSha = extractSha256Digest(root["sha256"]?.jsonPrimitive?.contentOrNull)
+        val topSig = root["signature"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
         val androidEntry = (platforms?.get("android-arm64-v8a") as? JsonObject)
             ?: (platforms?.get("android") as? JsonObject)
             ?: (root["android"] as? JsonObject)
         if (androidEntry == null) {
+            val topSigVerified = if (topVer.isNotEmpty() && topUrl != null && topSha != null && topSig != null) {
+                Ed25519ManifestVerifier.verifyBase64(
+                    pubKeyB64,
+                    topVer,
+                    topSha,
+                    topUrl,
+                    topSig,
+                )
+            } else {
+                false
+            }
             return buildUpToDateInfo(
                 currentVersion = currentVersion,
                 currentVersionCode = currentVersionCode,
                 message = "当前已是最新手机端版本（v$currentVersion），最新桌面发布未包含手机端更新包。",
+                signature = topSig,
+                signatureVerified = topSigVerified,
             )
         }
         val latestVer = normalizeVersionTag(
@@ -135,19 +198,28 @@ fun parseAndroidUpdatePayload(
                 ?: root["version"]?.jsonPrimitive?.contentOrNull,
         ).ifEmpty { currentVersion }
         val latestCode = androidEntry["version_code"]?.jsonPrimitive?.intOrNull
-        val apkUrl = androidEntry["url"]?.jsonPrimitive?.contentOrNull?.takeIf(::isSafeHttpsUrl)
+        val apkUrl = androidEntry["url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(::isSafeHttpsUrl)
         val sha = extractSha256Digest(androidEntry["sha256"]?.jsonPrimitive?.contentOrNull)
-        val sig = androidEntry["signature"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-        val sigVerified = if (sig != null && apkUrl != null && sha != null) {
-            Ed25519ManifestVerifier.verifyBase64(
-                OfficialUpdateChannel.OFFICIAL_ED25519_PUBKEY_B64,
+        val androidSig = androidEntry["signature"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val (effectiveSig, sigVerified) = when {
+            androidSig != null -> {
+                val ok = apkUrl != null && sha != null && Ed25519ManifestVerifier.verifyBase64(
+                    pubKeyB64,
+                    latestVer,
+                    sha,
+                    apkUrl,
+                    androidSig,
+                )
+                androidSig to ok
+            }
+            topSig != null && apkUrl != null && sha != null && Ed25519ManifestVerifier.verifyBase64(
+                pubKeyB64,
                 latestVer,
                 sha,
                 apkUrl,
-                sig,
-            )
-        } else {
-            false
+                topSig,
+            ) -> topSig to true
+            else -> null to false
         }
         val sizeBytes = androidEntry["size_bytes"]?.jsonPrimitive?.longOrNull
         val notes = androidEntry["notes"]?.jsonPrimitive?.contentOrNull
@@ -168,7 +240,7 @@ fun parseAndroidUpdatePayload(
             apkSizeBytes = sizeBytes,
             message = if (newer) "发现手机端新版本 v$latestVer（当前 v$currentVersion）"
             else "当前已是最新版本（v$currentVersion）",
-            signature = sig,
+            signature = effectiveSig,
             signatureVerified = sigVerified,
         )
     }

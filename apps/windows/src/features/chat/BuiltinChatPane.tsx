@@ -901,12 +901,65 @@ export function BuiltinChatPane({
     }
   }
 
-  function toggleSources(turnId: string, list: ChatCitation[], activeId: string | null = null) {
+  const sendPromptRef = useRef(sendPrompt);
+  sendPromptRef.current = sendPrompt;
+  const acceptRef = useRef(accept);
+  acceptRef.current = accept;
+  const viewedArchiveRef = useRef(viewedArchive);
+  viewedArchiveRef.current = viewedArchive;
+  const adoptedArchiveMetaRef = useRef(adoptedArchiveMeta);
+  adoptedArchiveMetaRef.current = adoptedArchiveMeta;
+  const adoptedPrefixTurnsRef = useRef(adoptedPrefixTurns);
+  adoptedPrefixTurnsRef.current = adoptedPrefixTurns;
+  const onModelSettingsRef = useRef(onModelSettings);
+  onModelSettingsRef.current = onModelSettings;
+
+  const toggleSources = useCallback((turnId: string, list: ChatCitation[], activeId: string | null = null) => {
     setDrawer(cur => {
       if (cur && cur.turnId === turnId && activeId === null) return null;
       return { turnId, citations: list, activeId };
     });
-  }
+  }, []);
+
+  const handleLiveSendPrompt = useCallback((q: string) => {
+    void sendPromptRef.current(q);
+  }, []);
+
+  const handleLiveRetryTurn = useCallback((tid: string, q: string) => {
+    void sendPromptRef.current(q, undefined, tid);
+  }, []);
+
+  const handleLiveSessionUpdated = useCallback((s: BuiltinSession) => {
+    acceptRef.current(s, generation.current);
+  }, []);
+
+  const handleLiveError = useCallback((s: string) => {
+    if (alive.current) setError(s);
+  }, []);
+
+  const handleRetryArchivePrompt = useCallback((q: string, turnId?: string) => {
+    const archive = viewedArchiveRef.current;
+    if (!archive) return;
+    void sendPromptRef.current(q, { archive, mode: 'retry', turnId });
+  }, []);
+
+  const handleRetryPrefixPrompt = useCallback((q: string, turnId?: string) => {
+    const meta = adoptedArchiveMetaRef.current;
+    if (!meta) return;
+    void sendPromptRef.current(q, {
+      archive: { ...meta, turns: adoptedPrefixTurnsRef.current },
+      mode: 'retry',
+      turnId,
+    });
+  }, []);
+
+  const handleCloseArchive = useCallback(() => {
+    setViewedArchive(null);
+  }, []);
+
+  const handleModelSettings = useCallback(() => {
+    onModelSettingsRef.current();
+  }, []);
 
   const orderedLiveItems = useMemo(() => {
     type LiveRow =
@@ -1162,8 +1215,8 @@ export function BuiltinChatPane({
                       workspace={workspace}
                       onPreparationTask={onPreparationTask}
                       onToggleSources={toggleSources}
-                      onRetryPrompt={(q, turnId) => void sendPrompt(q, { archive: viewedArchive, mode: 'retry', turnId })}
-                      onCloseArchive={() => setViewedArchive(null)}
+                      onRetryPrompt={handleRetryArchivePrompt}
+                      onCloseArchive={handleCloseArchive}
                     />
                   )}
 
@@ -1180,16 +1233,7 @@ export function BuiltinChatPane({
                         workspace={workspace}
                         onPreparationTask={onPreparationTask}
                         onToggleSources={toggleSources}
-                        onRetryPrompt={
-                          adoptedArchiveMeta
-                            ? (q, turnId) =>
-                                void sendPrompt(q, {
-                                  archive: { ...adoptedArchiveMeta, turns: adoptedPrefixTurns },
-                                  mode: 'retry',
-                                  turnId,
-                                })
-                            : undefined
-                        }
+                        onRetryPrompt={adoptedArchiveMeta ? handleRetryPrefixPrompt : undefined}
                       />
                     ))}
 
@@ -1206,7 +1250,7 @@ export function BuiltinChatPane({
                             appControlHost={appControlHost}
                             workspace={workspace}
                             onPreparationTask={onPreparationTask}
-                            onEditResend={nextText => void sendPrompt(nextText)}
+                            onEditResend={handleLiveSendPrompt}
                             onDelete={() => setLocalTurns(prev => prev.filter(x => x.id !== lt.id))}
                             onUpdateCard={nextCard => setLocalTurns(prev => prev.map(x => (x.id === lt.id && x.kind === 'app_control' ? { ...x, card: nextCard } : x)))}
                             onUpdateView={nextView => setLocalTurns(prev => prev.map(x => (x.id === lt.id && x.kind === 'workspace' ? { ...x, view: nextView } : x)))}
@@ -1223,12 +1267,12 @@ export function BuiltinChatPane({
                           model={model}
                           sending={sending}
                           drawerTurnId={drawer?.turnId ?? null}
-                          onSendPrompt={q => void sendPrompt(q)}
-                          onRetryTurn={(tid, q) => void sendPrompt(q, undefined, tid)}
-                          onSessionUpdated={s => accept(s, renderGeneration)}
-                          onError={s => { if (valid(renderGeneration)) setError(s); }}
+                          onSendPrompt={handleLiveSendPrompt}
+                          onRetryTurn={handleLiveRetryTurn}
+                          onSessionUpdated={handleLiveSessionUpdated}
+                          onError={handleLiveError}
                           onToggleSources={toggleSources}
-                          onModelSettings={onModelSettings}
+                          onModelSettings={handleModelSettings}
                         />
                       );
                     })}

@@ -1,6 +1,22 @@
-import { Children, isValidElement, cloneElement, memo, useMemo, useState, type ReactNode, type ReactElement } from 'react';
-import Markdown from 'react-markdown';
+import { Children, isValidElement, cloneElement, memo, useCallback, useMemo, useRef, useState, type ReactNode, type ReactElement } from 'react';
+import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+
+const REMARK_PLUGINS = [remarkGfm];
+
+const MarkdownBody = memo(function MarkdownBody({
+  markdown,
+  components,
+}: {
+  markdown: string;
+  components: Components;
+}) {
+  return (
+    <Markdown remarkPlugins={REMARK_PLUGINS} skipHtml components={components}>
+      {markdown}
+    </Markdown>
+  );
+});
 import type { ChatCitation } from '../../bridge';
 import { splitSourcePath } from '../../lib/formatPath';
 import { CodeBlock, STREAM_CARET_SENTINEL } from './CodeBlock';
@@ -147,15 +163,31 @@ export const BuiltinAnswer = memo(function BuiltinAnswer({
   streaming?: boolean;
   animateReveal?: boolean;
 }) {
+  const onOpenCitationRef = useRef(onOpenCitation);
+  onOpenCitationRef.current = onOpenCitation;
+  const stableOpenCitation = useCallback((id: string) => {
+    onOpenCitationRef.current?.(id);
+  }, []);
+
+  const citationsRef = useRef(citations);
+  citationsRef.current = citations;
+  const citationSignature = useMemo(() => {
+    if (!citations?.length) return '';
+    return citations
+      .filter(c => c.label !== '本轮对话上下文')
+      .map(c => `${c.id}\x1f${c.label}\x1f${c.source_kind ?? ''}\x1f${c.text ?? ''}`)
+      .join('\x1e');
+  }, [citations]);
+
   const citationMap = useMemo(() => {
     const map = new Map<string, ChatCitation>();
-    for (const c of citations || []) {
+    for (const c of citationsRef.current || []) {
       if (c.label === '本轮对话上下文') continue;
       const upper = c.id.toUpperCase();
       if (upper.startsWith('S') || upper.startsWith('C')) map.set(upper, c);
     }
     return map;
-  }, [citations]);
+  }, [citationSignature]);
 
   const { displayText, isRevealing } = useSmoothStreamText(text, streaming, animateReveal);
   const showCaret = streaming || isRevealing;
@@ -165,19 +197,19 @@ export const BuiltinAnswer = memo(function BuiltinAnswer({
     [displayText, showCaret],
   );
 
-  const components = useMemo(
+  const components = useMemo<Components>(
     () => ({
-      h1: ({ children }: { children?: ReactNode }) => <h1>{readable(children, citationMap, onOpenCitation)}</h1>,
-      h2: ({ children }: { children?: ReactNode }) => <h2>{readable(children, citationMap, onOpenCitation)}</h2>,
-      h3: ({ children }: { children?: ReactNode }) => <h3>{readable(children, citationMap, onOpenCitation)}</h3>,
-      h4: ({ children }: { children?: ReactNode }) => <h4>{readable(children, citationMap, onOpenCitation)}</h4>,
-      h5: ({ children }: { children?: ReactNode }) => <h5>{readable(children, citationMap, onOpenCitation)}</h5>,
-      h6: ({ children }: { children?: ReactNode }) => <h6>{readable(children, citationMap, onOpenCitation)}</h6>,
-      p: ({ children }: { children?: ReactNode }) => <p>{readable(children, citationMap, onOpenCitation)}</p>,
-      li: ({ children }: { children?: ReactNode }) => <li>{readable(children, citationMap, onOpenCitation)}</li>,
-      blockquote: ({ children }: { children?: ReactNode }) => <blockquote>{readable(children, citationMap, onOpenCitation)}</blockquote>,
-      td: ({ children }: { children?: ReactNode }) => <td>{readable(children, citationMap, onOpenCitation)}</td>,
-      th: ({ children }: { children?: ReactNode }) => <th>{readable(children, citationMap, onOpenCitation)}</th>,
+      h1: ({ children }: { children?: ReactNode }) => <h1>{readable(children, citationMap, stableOpenCitation)}</h1>,
+      h2: ({ children }: { children?: ReactNode }) => <h2>{readable(children, citationMap, stableOpenCitation)}</h2>,
+      h3: ({ children }: { children?: ReactNode }) => <h3>{readable(children, citationMap, stableOpenCitation)}</h3>,
+      h4: ({ children }: { children?: ReactNode }) => <h4>{readable(children, citationMap, stableOpenCitation)}</h4>,
+      h5: ({ children }: { children?: ReactNode }) => <h5>{readable(children, citationMap, stableOpenCitation)}</h5>,
+      h6: ({ children }: { children?: ReactNode }) => <h6>{readable(children, citationMap, stableOpenCitation)}</h6>,
+      p: ({ children }: { children?: ReactNode }) => <p>{readable(children, citationMap, stableOpenCitation)}</p>,
+      li: ({ children }: { children?: ReactNode }) => <li>{readable(children, citationMap, stableOpenCitation)}</li>,
+      blockquote: ({ children }: { children?: ReactNode }) => <blockquote>{readable(children, citationMap, stableOpenCitation)}</blockquote>,
+      td: ({ children }: { children?: ReactNode }) => <td>{readable(children, citationMap, stableOpenCitation)}</td>,
+      th: ({ children }: { children?: ReactNode }) => <th>{readable(children, citationMap, stableOpenCitation)}</th>,
       table: ({ children }: { children?: ReactNode }) => (
         <div className="md-table-wrap">
           <table>{children}</table>
@@ -193,21 +225,19 @@ export const BuiltinAnswer = memo(function BuiltinAnswer({
       },
       a: ({ children, href }: { children?: ReactNode; href?: string }) => (
         <span>
-          {readable(children, citationMap, onOpenCitation)}
+          {readable(children, citationMap, stableOpenCitation)}
           {href && <span className="muted">（{href}）</span>}
         </span>
       ),
       img: ({ alt }: { alt?: string }) => <span className="muted">[图片：{alt || '未命名'}；此处未加载]</span>,
     }),
-    [citationMap, onOpenCitation],
+    [citationMap, stableOpenCitation],
   );
 
   return (
     <div className="chat-answer builtin-answer" data-streaming={streaming} data-revealing={showCaret}>
       <div className="answer-markdown">
-        <Markdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
-          {renderedMarkdown}
-        </Markdown>
+        <MarkdownBody markdown={renderedMarkdown} components={components} />
       </div>
     </div>
   );

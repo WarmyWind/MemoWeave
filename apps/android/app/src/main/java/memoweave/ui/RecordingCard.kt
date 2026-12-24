@@ -60,13 +60,18 @@ import java.time.format.DateTimeFormatter
 fun computeLiveBookmarkOffsetMs(
     status: CaptureStatus,
     nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+    currentSegmentSampleFrames: Long? = memoweave.capture.CaptureService.currentSegmentSampleFramesFor(status.startedElapsedMs),
 ): Long = when {
     status.phase == CapturePhase.AutoRecording && status.speechFrames > 0L ->
         status.speechFrames * 1000L / 16_000L
-    status.sampleFrames > 0L ->
-        status.sampleFrames * 1000L / 16_000L
+    status.phase == CapturePhase.Standby ->
+        0L
+    currentSegmentSampleFrames != null && currentSegmentSampleFrames >= 0L ->
+        currentSegmentSampleFrames * 1000L / 16_000L
     status.startedElapsedMs != null ->
         (nowElapsedMs - status.startedElapsedMs).coerceAtLeast(0L)
+    status.sampleFrames > 0L ->
+        status.sampleFrames * 1000L / 16_000L
     else -> 0L
 }
 

@@ -91,7 +91,7 @@ fun AppUpdatePushBanner(
                         )
                     }
                     FilledTonalButton(
-                        onClick = if (info.apkDownloadUrl != null) onDownloadAndInstall else onOpenUpdateSettings,
+                        onClick = if (info.canAutoInstallInApp) onDownloadAndInstall else onOpenUpdateSettings,
                         enabled = !state.downloading,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.height(34.dp),
@@ -102,7 +102,11 @@ fun AppUpdatePushBanner(
                         ),
                     ) {
                         Text(
-                            if (state.downloading) "${state.downloadProgress}%" else "升级",
+                            when {
+                                state.downloading -> "${state.downloadProgress}%"
+                                info.canAutoInstallInApp -> "升级"
+                                else -> "查看"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                         )
@@ -338,13 +342,30 @@ fun AppUpdateSettingsCard(
                                 color = colors.textSecondary,
                             )
                         }
+                        val preflight = if (info.updateAvailable) evaluateInAppInstallPreflight(info) else null
+                        if (preflight is InAppInstallPreflight.RefusedOpenBrowser) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.amberSurface,
+                                border = BorderStroke(1.dp, colors.amberBorder),
+                            ) {
+                                Text(
+                                    preflight.reasonMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.amberText,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        }
                         if (info.updateAvailable) {
+                            val canAutoInstall = preflight is InAppInstallPreflight.Allowed
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Button(
-                                    onClick = if (info.apkDownloadUrl != null) onDownloadAndInstall else onOpenReleasePage,
+                                    onClick = if (canAutoInstall) onDownloadAndInstall else onOpenReleasePage,
                                     enabled = !state.downloading,
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(10.dp),
@@ -353,7 +374,7 @@ fun AppUpdateSettingsCard(
                                         contentColor = colors.onBrand,
                                     ),
                                 ) {
-                                    Text(if (info.apkDownloadUrl != null) "下载并安装" else "前往 GitHub 下载")
+                                    Text(if (canAutoInstall) "下载并安装" else "前往 GitHub 下载")
                                 }
                                 if (state.bannerVisible) {
                                     OutlinedButton(
@@ -373,7 +394,11 @@ fun AppUpdateSettingsCard(
             state.statusNotice?.takeIf { state.info == null || it != state.info.message }?.let { msg ->
                 Text(msg, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
             }
-            state.error?.let { err ->
+            val inlinePreflightMsg = state.info
+                ?.takeIf { it.updateAvailable }
+                ?.let { evaluateInAppInstallPreflight(it) as? InAppInstallPreflight.RefusedOpenBrowser }
+                ?.reasonMessage
+            state.error?.takeIf { it != inlinePreflightMsg }?.let { err ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = colors.amberSurface,

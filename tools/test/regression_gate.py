@@ -150,6 +150,13 @@ def _check_security_and_compliance() -> dict:
     contract_doc = ROOT / 'docs/AI_APP_CONTROL_CONTRACT.md'
     if not contract_doc.is_file() or contract_doc.stat().st_size < 512:
         issues.append('Missing or empty docs/AI_APP_CONTROL_CONTRACT.md')
+    # 3b. Release workflow must keep Cargo dependency resolution locked
+    release_yml = ROOT / '.github/workflows/release.yml'
+    if release_yml.is_file():
+        rel_txt = release_yml.read_text(encoding='utf-8', errors='replace')
+        for idx, ln in enumerate(rel_txt.splitlines(), 1):
+            if 'cargo build --release' in ln and '--locked' not in ln:
+                issues.append(f'.github/workflows/release.yml:{idx} runs cargo build --release without --locked')
     # 4. Release signing CLI syntax & deterministic component manifest check
     for rel_script in (
         'tools/release/sign_update_manifest.py',
@@ -190,6 +197,24 @@ def _cargo_cmd(*cargo_args: str) -> list[str]:
     return [_python_exe(), str(RUN_PY), 'cargo', *cargo_args]
 
 
+def _workspace_packages() -> list[str]:
+    proc = subprocess.run(
+        _cargo_cmd('metadata', '--locked', '--no-deps', '--format-version', '1'),
+        cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f'cargo metadata failed: {proc.stderr[:400]}')
+    data = json.loads(proc.stdout)
+    return sorted(pkg['name'] for pkg in data.get('packages', []))
+
+
 def build_plan(full: bool) -> list[tuple[str, object]]:
     py = _python_exe()
     node = _node_exe()
@@ -221,43 +246,26 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
     ]
 
     if full:
-        for crate in (
-            'memoweave-storage',
-            'memoweave-retrieval',
-            'memoweave-sync',
-            'memoweave-execution',
-            'memoweave-model-gateway',
-            'memoweave-agent-host',
-            'memoweave-desktop-api',
-            'memoweave-identity',
-            'memoweave-memory',
-        ):
+        for crate in _workspace_packages():
+            if crate == 'memoweave-app-runtime':
+                continue
             steps.append((f'rust_{crate}', lambda c=crate: _run_cmd(
                 f'rust_{c}',
                 _cargo_cmd('test', '--locked', '-p', c),
                 require_rust_tests=True,
             )))
-        steps.append(('rust_app_runtime_artifact_handoff', lambda: _run_cmd(
-            'rust_app_runtime_artifact_handoff',
-            _cargo_cmd('test', '--locked', '-p', 'memoweave-app-runtime', '--test', 'artifact_handoff'),
-            require_rust_tests=True,
-        )))
-        steps.append(('rust_app_runtime_phone_sync', lambda: _run_cmd(
-            'rust_app_runtime_phone_sync',
-            _cargo_cmd('test', '--locked', '-p', 'memoweave-app-runtime', '--test', 'phone_sync'),
-            require_rust_tests=True,
-        )))
-        steps.append(('rust_app_runtime_core_lib_suites', lambda: _run_cmd(
-            'rust_app_runtime_core_lib_suites',
+        for integ in ('artifact_handoff', 'phone_sync', 'work_registry', 'global_control'):
+            steps.append((f'rust_app_runtime_{integ}', lambda t=integ: _run_cmd(
+                f'rust_app_runtime_{t}',
+                _cargo_cmd('test', '--locked', '-p', 'memoweave-app-runtime', '--test', t),
+                require_rust_tests=True,
+            )))
+        steps.append(('rust_app_runtime_all_lib_tests', lambda: _run_cmd(
+            'rust_app_runtime_all_lib_tests',
             _cargo_cmd(
                 'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
-                'kb_context', 'hotword_corrector', 'kb_grooming', 'kb_retrieval_bridge',
-                'meeting_dual_track', 'speaker_voice', 'perception_tests',
-                'backup_recovery', 's3_sigv4', 'runtime_distribution', 'app_updater', 'installed_worker_runtime', 'r40_',
-                'audio_project_filing', 'folder_organizer', 'kb_batch_ops',
-                'kb_backlinks', 'kb_health', 'watched_folders', 'audio_bookmarks', 'audio_telemetry_tests',
-                'r44_02', 'ui_preferences', 'app_control_coverage_tests',
                 '--skip', 'r33_realistic_50_query_multiturn_longdoc_neural_eval',
+                '--skip', 'r69_eval_hard_adversarial_retrieval_suite',
             ),
             require_rust_tests=True,
         )))
@@ -266,6 +274,14 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
             _cargo_cmd(
                 'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
                 'r33_realistic_50_query_multiturn_longdoc_neural_eval', '--nocapture',
+            ),
+            require_rust_tests=True,
+        )))
+        steps.append(('rust_kb_eval_hard_adversarial', lambda: _run_cmd(
+            'rust_kb_eval_hard_adversarial',
+            _cargo_cmd(
+                'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
+                'r69_eval_hard_adversarial_retrieval_suite', '--nocapture',
             ),
             require_rust_tests=True,
         )))

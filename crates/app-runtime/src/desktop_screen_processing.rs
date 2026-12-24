@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -294,6 +294,9 @@ impl ScreenSink {
             });
             return;
         }
+        if !self.admission.processing_allowed() || self.vlm_cancel.load(Ordering::Acquire) {
+            return;
+        }
         let _ = perception.upsert_event_visual(&crate::perception_policy::EventVisualRecord {
             event_id: event_id.to_string(),
             keyframe_rel: Some(rel.clone()),
@@ -304,6 +307,9 @@ impl ScreenSink {
             updated_ms: now_ms,
         });
         if let Some(llm) = self.llm.clone() {
+            let works = self.works.clone();
+            let admission = self.admission.clone();
+            let profile = self.profile.clone();
             let perception = perception.clone();
             let coalescer = coalescer.clone();
             let cancel = self.vlm_cancel.clone();
@@ -311,41 +317,170 @@ impl ScreenSink {
             let _ = std::thread::Builder::new()
                 .name("perception-vlm-analyze".into())
                 .spawn(move || {
-                    let Ok((abs, _, _)) =
-                        crate::perception_policy::validate_and_resolve_keyframe_path(
-                            &perception.keyframes_dir(),
-                            &rel,
-                        )
-                    else {
-                        return;
-                    };
-                    let (status, summary, model) = match llm.analyze_image(
-                        &abs,
-                        crate::perception_policy::VISION_ANALYSIS_PROMPT,
-                        Some(crate::perception_policy::VISION_ANALYSIS_MAX_TOKENS),
+                    let gate_cancel = cancel.clone();
+                    let gate_admission = admission.clone();
+                    let gate_profile = profile.clone();
+                    let gate: WorkGate = Arc::new(move || {
+                        !gate_cancel.load(Ordering::Acquire)
+                            && gate_admission.processing_allowed()
+                            && gate_profile.memory_allowed(Stage::Persist)
+                            && gate_profile.memory_allowed(Stage::QueryDisplay)
+                    });
+                    execute_vlm_analysis_in_registry(
+                        &works,
+                        gate,
+                        &admission,
                         &cancel,
-                    ) {
-                        Ok(res) => {
-                            coalescer.append_visual_summary(event_id, &res.text);
-                            ("done", Some(res.text), Some(res.model_id))
-                        }
-                        Err(memoweave_agent_host::pi_process::AnalyzeImageError::Unsupported) => {
-                            ("skipped_no_vision", None, None)
-                        }
-                        Err(_) => ("failed", None, None),
-                    };
-                    let _ = perception.upsert_event_visual(
-                        &crate::perception_policy::EventVisualRecord {
-                            event_id: event_id.to_string(),
-                            keyframe_rel: Some(rel),
-                            visual_summary: summary,
-                            visual_model: model,
-                            visual_status: status.into(),
-                            window_label: Some(label),
-                            updated_ms: chrono::Utc::now().timestamp_millis(),
+                        |is_cancelled| {
+                            let Ok((abs, _, _)) =
+                                crate::perception_policy::validate_and_resolve_keyframe_path(
+                                    &perception.keyframes_dir(),
+                                    &rel,
+                                )
+                            else {
+                                return None;
+                            };
+                            Some(match llm.analyze_image_with_cancel(
+                                &abs,
+                                crate::perception_policy::VISION_ANALYSIS_PROMPT,
+                                Some(crate::perception_policy::VISION_ANALYSIS_MAX_TOKENS),
+                                is_cancelled,
+                            ) {
+                                Ok(res) => ("done", Some(res.text), Some(res.model_id)),
+                                Err(memoweave_agent_host::pi_process::AnalyzeImageError::Unsupported) => {
+                                    ("skipped_no_vision", None, None)
+                                }
+                                Err(_) => ("failed", None, None),
+                            })
+                        },
+                        |status, summary, model, still_live| {
+                            if !still_live() {
+                                return;
+                            }
+                            if let Some(ref text) = summary {
+                                coalescer.append_visual_summary(event_id, text);
+                            }
+                            if !still_live() {
+                                return;
+                            }
+                            let _ = perception.upsert_event_visual(
+                                &crate::perception_policy::EventVisualRecord {
+                                    event_id: event_id.to_string(),
+                                    keyframe_rel: Some(rel.clone()),
+                                    visual_summary: summary,
+                                    visual_model: model,
+                                    visual_status: status.into(),
+                                    window_label: Some(label),
+                                    updated_ms: chrono::Utc::now().timestamp_millis(),
+                                },
+                            );
                         },
                     );
                 });
         }
+    }
+}
+
+/// Runs VLM analysis inside `RootWorkRegistry` so Emergency Stop, `global_control_status()`,
+/// `DeletionCoordinator`, and `native_stop_before_exit()` track and cancel it cleanly.
+pub(crate) fn execute_vlm_analysis_in_registry(
+    works: &Arc<RootWorkRegistry>,
+    gate: WorkGate,
+    admission: &CaptureAdmission,
+    vlm_cancel: &AtomicBool,
+    analyze: impl FnOnce(&dyn Fn() -> bool) -> Option<(&'static str, Option<String>, Option<String>)>,
+    commit: impl FnOnce(&'static str, Option<String>, Option<String>, &dyn Fn() -> bool),
+) {
+    let _ = works.execute(UseScope::LongTerm, gate, |permit| {
+        let still_live = || {
+            permit.is_live()
+                && admission.processing_allowed()
+                && !vlm_cancel.load(Ordering::Acquire)
+        };
+        if !still_live() {
+            return;
+        }
+        let is_cancelled = || {
+            vlm_cancel.load(Ordering::Acquire)
+                || permit.cancellation().load(Ordering::Acquire)
+                || !admission.processing_allowed()
+                || !permit.is_live()
+        };
+        let Some((status, summary, model)) = analyze(&is_cancelled) else {
+            return;
+        };
+        // Re-check live authority and Emergency Stop immediately before persisting any side effects.
+        if !still_live() {
+            return;
+        }
+        commit(status, summary, model, &still_live);
+    });
+}
+
+#[cfg(test)]
+mod vlm_registry_tests {
+    use super::*;
+    use crate::work_registry::WorkKind;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn vlm_work_registers_in_work_registry_and_blocks_commit_on_emergency_stop() {
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        let works = RootWorkRegistry::with_stop_signal(8, stop_signal.clone()).unwrap();
+        let admission = CaptureAdmission::with_stop_signal(stop_signal.clone());
+        let vlm_cancel = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let w = works.clone();
+        let adm = admission.clone();
+        let vc = vlm_cancel.clone();
+        let com = committed.clone();
+        let sc = saw_cancelled.clone();
+        let handle = std::thread::spawn(move || {
+            let gate_vc = vc.clone();
+            let gate_adm = adm.clone();
+            let gate: WorkGate = Arc::new(move || {
+                !gate_vc.load(Ordering::Acquire) && gate_adm.processing_allowed()
+            });
+            execute_vlm_analysis_in_registry(
+                &w,
+                gate,
+                &adm,
+                &vc,
+                |is_cancelled| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    sc.store(is_cancelled(), Ordering::Release);
+                    Some(("done", Some("summary".into()), Some("vision-model".into())))
+                },
+                |_, _, _, _| {
+                    com.store(true, Ordering::Release);
+                },
+            );
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(works.active_kind_count(WorkKind::Processing).unwrap(), 1);
+
+        // Trigger Emergency Stop: both stop_signal and works.suspend() engage.
+        stop_signal.store(true, Ordering::Release);
+        works.suspend().unwrap();
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(works.active_kind_count(WorkKind::Processing).unwrap(), 0);
+        assert!(
+            saw_cancelled.load(Ordering::Acquire),
+            "combined cancellation closure must reflect Emergency Stop immediately"
+        );
+        assert!(
+            !committed.load(Ordering::Acquire),
+            "VLM summary/visual upsert must NOT execute after Emergency Stop"
+        );
     }
 }

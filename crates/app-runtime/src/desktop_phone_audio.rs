@@ -38,6 +38,60 @@ pub(crate) struct PhoneAudioServices {
     pub activity: Option<Arc<crate::desktop_audio_processing::AudioActivityTracker>>,
 }
 
+enum PhoneDecoder {
+    Live(Arc<ImportWorkerClient>),
+    #[cfg(test)]
+    UnavailableForTest,
+}
+
+impl PhoneDecoder {
+    fn parse(
+        &self,
+        record: &SourceRecord,
+        raw: &[u8],
+        format: ImportFormat,
+        job: JobId,
+        cancel: &AtomicBool,
+        gate: &ImportCommitGate,
+    ) -> Result<memoweave_ingestion::importers::ImportResult, UiError> {
+        match self {
+            Self::Live(client) => client
+                .parse(record, raw, format, job, cancel, gate)
+                .map_err(|_| error("phone_ogg_decode_pending", "手机原音尚待本地解码。")),
+            #[cfg(test)]
+            Self::UnavailableForTest => Err(error("phone_ogg_decode_pending", "手机原音尚待本地解码。")),
+        }
+    }
+}
+
+struct ProcessorServices {
+    decoder: PhoneDecoder,
+    speech: Arc<ImportSpeech>,
+    index: Option<ImportIndexPort>,
+    observations: Option<Arc<NativeObservations>>,
+    works: Arc<RootWorkRegistry>,
+    speaker_voice: Option<Arc<crate::speaker_voice::SpeakerVoice>>,
+    perception: Option<Arc<crate::perception_policy::PerceptionStore>>,
+    coalescer: Option<Arc<crate::perception_coalescer::PerceptionCoalescer>>,
+    activity: Option<Arc<crate::desktop_audio_processing::AudioActivityTracker>>,
+}
+
+impl From<PhoneAudioServices> for ProcessorServices {
+    fn from(s: PhoneAudioServices) -> Self {
+        Self {
+            decoder: PhoneDecoder::Live(s.decoder),
+            speech: s.speech,
+            index: Some(s.index),
+            observations: Some(s.observations),
+            works: s.works,
+            speaker_voice: s.speaker_voice,
+            perception: s.perception,
+            coalescer: s.coalescer,
+            activity: s.activity,
+        }
+    }
+}
+
 pub(super) struct PhoneAudioWorker {
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -47,8 +101,17 @@ struct Processor {
     state: Arc<PhoneControlState>,
     sources: Arc<SourceStore>,
     transfers: Arc<TransferStore>,
-    services: PhoneAudioServices,
+    services: ProcessorServices,
     stopped: Arc<AtomicBool>,
+}
+
+fn is_terminal_non_speech_quality(manifest: &SourceManifest) -> bool {
+    manifest.audio_layout.as_ref().is_some_and(|layout| {
+        matches!(
+            layout.quality,
+            AudioQuality::SourceUnavailable | AudioQuality::TooShort
+        )
+    })
 }
 
 fn pending() -> UiError {
@@ -64,6 +127,15 @@ impl PhoneAudioWorker {
         sources: Arc<SourceStore>,
         transfers: Arc<TransferStore>,
         services: PhoneAudioServices,
+    ) -> Result<Self, UiError> {
+        Self::start_with_services(state, sources, transfers, services.into())
+    }
+
+    fn start_with_services(
+        state: Arc<PhoneControlState>,
+        sources: Arc<SourceStore>,
+        transfers: Arc<TransferStore>,
+        services: ProcessorServices,
     ) -> Result<Self, UiError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let processor = Arc::new(Processor {
@@ -105,12 +177,11 @@ impl Processor {
         let mut cursor = None;
         let mut retry_after = BTreeMap::<String, Instant>::new();
         while !self.stopped.load(Ordering::Acquire) {
-            if !self.state.admission.processing_allowed()
-                || self.services.speech.identity().is_none()
-            {
+            if !self.state.admission.processing_allowed() {
                 thread::park_timeout(Duration::from_millis(500));
                 continue;
             }
+            let speech_ready = self.services.speech.identity().is_some();
             let page = self
                 .transfers
                 .unprocessed_page(cursor.as_deref(), 16)
@@ -121,11 +192,15 @@ impl Processor {
                 thread::park_timeout(Duration::from_millis(500));
                 continue;
             }
+            let mut attempted_any = false;
             for manifest in page {
                 if self.stopped.load(Ordering::Acquire)
                     || !self.state.admission.processing_allowed()
                 {
                     break;
+                }
+                if !speech_ready && !is_terminal_non_speech_quality(&manifest) {
+                    continue;
                 }
                 let key = manifest.source.idempotency_key();
                 if retry_after.get(&key).is_some_and(|at| *at > Instant::now())
@@ -133,6 +208,7 @@ impl Processor {
                 {
                     continue;
                 }
+                attempted_any = true;
                 if let Err(failure) = self.process(manifest) {
                     if std::env::var("MEMOWEAVE_PHONE_AUDIO_TRACE").as_deref() == Ok("1") {
                         eprintln!("SYN_PHONE_PROCESS waiting={}", failure.code);
@@ -146,7 +222,11 @@ impl Processor {
                 }
             }
             // Give the foreground a scheduling opportunity even across a large recovery catalog.
-            thread::park_timeout(Duration::from_millis(60));
+            if !speech_ready && !attempted_any {
+                thread::park_timeout(Duration::from_millis(500));
+            } else {
+                thread::park_timeout(Duration::from_millis(60));
+            }
         }
     }
 
@@ -264,6 +344,88 @@ impl Processor {
             .as_ref()
             .map(|l| (l.core_end.saturating_sub(l.core_start) * 1000) / 16_000)
             .unwrap_or(0);
+        if let Some(layout) = manifest.audio_layout.as_ref().filter(|layout| {
+            matches!(
+                layout.quality,
+                AudioQuality::SourceUnavailable | AudioQuality::TooShort
+            )
+        }) {
+            let already_complete = matches!(
+                self.sources.view(&record.source, &UseScope::LongTerm),
+                Ok(ref existing) if complete(existing)
+            );
+            let (quality_code, detail) = match layout.quality {
+                AudioQuality::SourceUnavailable => (
+                    "source_unavailable",
+                    "手机麦克风当时被通话或系统静音，已跳过空音片段，未写入知识库",
+                ),
+                AudioQuality::TooShort => (
+                    "too_short",
+                    "手机语音片段过短，已跳过，未写入知识库",
+                ),
+                AudioQuality::Normal => unreachable!(),
+            };
+            if !already_complete {
+                let sample_count = layout.input_end.saturating_sub(layout.input_start);
+                let terminal_view = RepresentationView {
+                    source: record.source.clone(),
+                    revision: record.revision.clone(),
+                    units: vec![],
+                    gaps: vec![],
+                    audio_layout: Some(AudioLayout {
+                        sample_rate: layout.sample_rate,
+                        channels: 1,
+                        samples_per_channel: sample_count,
+                    }),
+                    image_layout: None,
+                    extensions: vec![RepresentationExtension {
+                        namespace: "SYN.capture".into(),
+                        schema_version: 1,
+                        artifact: TextArtifact::Transcript,
+                        payload: serde_json::json!({
+                            "layout": layout,
+                            "metadata": {
+                                "speech": {
+                                    "status": "complete",
+                                    "quality": quality_code,
+                                    "gap": quality_code,
+                                }
+                            }
+                        }),
+                        dependencies: vec![],
+                    }],
+                };
+                record = self
+                    .sources
+                    .publish_representation_checked(
+                        &record.source,
+                        &record.revision,
+                        terminal_view,
+                        false,
+                        |_| live(),
+                    )
+                    .map_err(|_| pending())?;
+            }
+            if let Some(tracker) = &self.services.activity {
+                tracker.record(AudioKnowledgeActivity {
+                    id: activity_id,
+                    recorded_at_ms: anchor_ms,
+                    duration_ms: est_ms,
+                    source_label: label,
+                    stage: "filtered_noise".into(),
+                    transcript_excerpt: String::new(),
+                    project_id: None,
+                    project_title: None,
+                    timeline_entry_id: None,
+                    entities_extracted: 0,
+                    detail: detail.into(),
+                });
+            }
+            self.sources
+                .mark_understood_checked(&record.source, &record.revision, |_| live())
+                .map_err(|_| pending())?;
+            return Ok(());
+        }
         let mut fail_guard = PhoneActivityFailureGuard {
             tracker: self.services.activity.as_ref(),
             id: activity_id.clone(),
@@ -313,18 +475,14 @@ impl Processor {
                         && source.content_sha256 == expected.content_sha256
                         && parser_live()
                 });
-                let parsed = self
-                    .services
-                    .decoder
-                    .parse(
-                        &record,
-                        &raw,
-                        ImportFormat::OggOpus,
-                        job,
-                        work.cancellation(),
-                        &gate,
-                    )
-                    .map_err(|_| error("phone_ogg_decode_pending", "手机原音尚待本地解码。"))?;
+                let parsed = self.services.decoder.parse(
+                    &record,
+                    &raw,
+                    ImportFormat::OggOpus,
+                    job,
+                    work.cancellation(),
+                    &gate,
+                )?;
                 let core_start = (layout.core_start - layout.input_start) as usize;
                 let raw_core_end = (layout.core_end - layout.input_start) as usize;
                 let expected_samples = (layout.input_end - layout.input_start) as usize;
@@ -467,20 +625,13 @@ impl Processor {
             }
         } else {
             let _filing_guard = self.services.activity.as_ref().map(|t| t.begin_filing());
-            self.services
-                .index
+            let index = self.services.index.as_ref().ok_or_else(pending)?;
+            index
                 .authority
-                .index(
-                    &self.services.index.index,
-                    &record,
-                    &view,
-                    epochs.clone(),
-                    live.clone(),
-                )
+                .index(&index.index, &record, &view, epochs.clone(), live.clone())
                 .map_err(|_| pending())?;
-            self.services
-                .observations
-                .observe(&record, &view, epochs.clone(), live.clone())?;
+            let observations = self.services.observations.as_ref().ok_or_else(pending)?;
+            observations.observe(&record, &view, epochs.clone(), live.clone())?;
             if let Some(coalescer) = &self.services.coalescer {
                 if let Some(seg) = coalescer.record_mobile_audio_segment_detailed(
                     &label,
@@ -544,5 +695,305 @@ impl Processor {
             .mark_understood_checked(&record.source, &record.revision, |_| live())
             .map_err(|_| pending())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        desktop_audio_processing::AudioActivityTracker,
+        desktop_capture_admission::CaptureAdmission,
+        desktop_global_control::DesktopGlobalControl,
+        desktop_phone_sync::{ACTIVE_RECEIPT_TTL_MS, PhoneControlState},
+        profile::{LocalProfile, memory_resource},
+        work_registry::RootWorkRegistry,
+    };
+    use memoweave_domain::{
+        BootId, DeviceId, GrantId, OccurrenceTime, SourceKind, SourceRef, StreamId,
+        TemporalContext, TimeMark,
+    };
+    use memoweave_lifecycle::{DeletionCoordinator, ParticipantRegistry};
+    use memoweave_policy::{Grant, Permission};
+    use memoweave_sync::{
+        AudioLayout as SyncAudioLayout, ChunkDigest, ControlVersion,
+        cache_receipts::CacheReceiptLedger,
+        control_ledger::ControlLedger,
+        device_trust::DeviceTrust,
+        primary_host::PrimaryHost,
+        primary_session::PrimarySession,
+        purge_ledger::PurgeLedger,
+        transfers::{TransferError, phone_microphone},
+        transport::{HostIdentity, PhoneChannel, PhoneIdentity},
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::{Mutex, atomic::AtomicU64},
+    };
+
+    #[test]
+    fn desktop_phone_audio_source_unavailable_completes_terminally_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::open(&dir.path().join("profile")).unwrap();
+        let storage = profile.storage();
+        let phone_id = DeviceId::new();
+
+        // Grant long-term memory + phone microphone perception grants so SYN transfer and processing are authorized.
+        let snap = profile.policy().snapshot().unwrap();
+        let mut grants = snap.grants;
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [memory_resource()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Perception,
+            resources: [phone_microphone(phone_id)].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        let policy_epoch = profile
+            .policy()
+            .replace_grants(snap.epochs.policy, grants, "test-source-unavailable")
+            .unwrap()
+            .policy;
+
+        let lifecycle = Arc::new(
+            DeletionCoordinator::new(
+                storage.module_writer("LIF").unwrap(),
+                storage.read_view(),
+                Arc::new(ParticipantRegistry::default()),
+                Arc::new(|_, _| true),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let global = DesktopGlobalControl::open(profile.clone()).unwrap();
+        let sources = Arc::new(SourceStore::new(
+            storage.module_writer("ING").unwrap(),
+            storage.read_view(),
+            Arc::new(profile.blobs().unwrap()),
+            Arc::new(|_, _| true),
+        ));
+        let admission = CaptureAdmission::new();
+        let writer = storage.module_writer("SYN").unwrap();
+        let reader = storage.read_view();
+        let trust = Arc::new(DeviceTrust::open(writer.clone(), storage.read_view()).unwrap());
+        let ledger = ControlLedger::open(writer.clone(), &reader).unwrap();
+        let cache_receipts = CacheReceiptLedger::new(writer.clone(), storage.read_view());
+        let purges = PurgeLedger::open(writer.clone(), &reader).unwrap();
+
+        let state = Arc::new(PhoneControlState {
+            profile: profile.clone(),
+            lifecycle,
+            global,
+            trust: trust.clone(),
+            ledger,
+            cache_receipts,
+            purges,
+            admission,
+            capture_edits: Mutex::new(()),
+            leases: Mutex::new(BTreeMap::new()),
+            paused_devices: Mutex::new(BTreeSet::new()),
+            receipts: Mutex::new(BTreeMap::new()),
+            global_stop: Mutex::new(None),
+            capture_pause: Mutex::new(None),
+            active_receipt_ttl_ms: AtomicU64::new(ACTIVE_RECEIPT_TTL_MS),
+            state_changed: Arc::new(Mutex::new(None)),
+        });
+        let receive = state.clone();
+        let read_receipt = state.clone();
+        let ingest = state.clone();
+        let transfers = Arc::new(
+            TransferStore::new(
+                writer.clone(),
+                reader,
+                sources.clone(),
+                Arc::new(move |manifest| receive.permits_manifest(manifest)),
+            )
+            .with_receipt_gate(Arc::new(move |manifest| {
+                read_receipt.permits_receipt(manifest)
+            }))
+            .with_verified_ingest(Arc::new(move |manifest, record, permit, commit| {
+                ingest.bind_ingest(manifest, record, permit, commit)
+            })),
+        );
+
+        // Pair the phone through the real auto-approve TLS host so DeviceTrust records generation 1.
+        let identity =
+            Arc::new(HostIdentity::load_or_create(&writer, &storage.read_view()).unwrap());
+        let pair_session = Arc::new(PrimarySession {
+            device_id: profile.identity().device,
+            boot_id: BootId::new(),
+            certificate_sha256: identity.fingerprint(),
+            controls: Arc::new(|_| Err(TransferError::Denied)),
+            transfers: transfers.clone(),
+            work_view: None,
+            timeline: None,
+            mobile_companion: None,
+        });
+        let pair_host = PrimaryHost::start_auto_approve(
+            "127.0.0.1:0".parse().unwrap(),
+            identity.clone(),
+            trust.clone(),
+            pair_session,
+            Arc::new(|| true),
+            Arc::new(|_| ()),
+            None,
+        )
+        .unwrap();
+        let qr = pair_host.issue_pairing().unwrap();
+        let phone = PhoneIdentity::generate(phone_id);
+        let ch = PhoneChannel::connect(
+            pair_host.address(),
+            identity.certificate(),
+            &identity.fingerprint(),
+            &phone,
+            Some(&qr.token),
+        )
+        .unwrap();
+        let generation = ch.generation;
+        drop(ch);
+        drop(pair_host);
+
+        state
+            .grant_capture(phone_id, generation, policy_epoch, 60, false)
+            .unwrap();
+        let (epochs, restriction) = state.context().unwrap();
+        let resolved = state.resolve(phone_id, epochs, restriction).unwrap();
+        state
+            .ledger
+            .confirm_capture(phone_id, generation, &resolved.control, || true)
+            .unwrap();
+
+        // Stage a silenced phone clip with AudioQuality::SourceUnavailable (e.g. incoming phone call).
+        let payload = b"OggS-silenced-phone-call-clip";
+        let sha = format!("{:x}", Sha256::digest(payload));
+        let now_mark = TimeMark {
+            utc: chrono::Utc::now(),
+            original_timezone: "UTC".into(),
+            uncertainty_ms: 0,
+        };
+        let source_ref = SourceRef {
+            device_id: phone_id,
+            stream_id: StreamId::new(),
+            sequence: 1,
+        };
+        let manifest = SourceManifest {
+            source: source_ref.clone(),
+            kind: SourceKind::Microphone,
+            mime_type: "audio/ogg".into(),
+            content_sha256: sha.clone(),
+            total_bytes: payload.len() as u64,
+            chunks: vec![ChunkDigest {
+                index: 0,
+                bytes: payload.len() as u32,
+                sha256: sha,
+            }],
+            time: TemporalContext {
+                occurred: OccurrenceTime::Known {
+                    at: now_mark.clone(),
+                },
+                captured_at: now_mark.clone(),
+                received_at: now_mark.clone(),
+                recorded_at: now_mark.clone(),
+                valid: None,
+                monotonic: None,
+            },
+            control: ControlVersion {
+                version: resolved.control.version,
+                epochs: resolved.control.epochs.clone(),
+            },
+            use_scope: UseScope::LongTerm,
+            audio_layout: Some(SyncAudioLayout {
+                sample_rate: 16_000,
+                input_start: 0,
+                input_end: 32_000,
+                core_start: 1_600,
+                core_end: 30_400,
+                quality: AudioQuality::SourceUnavailable,
+            }),
+        };
+        let mhash = manifest.canonical_sha256().unwrap();
+        transfers.begin(phone_id, &manifest, now_mark).unwrap();
+        transfers
+            .put_chunk(phone_id, &source_ref, &mhash, 0, payload)
+            .unwrap();
+        transfers.finalize(phone_id, &source_ref, &mhash).unwrap();
+
+        assert_eq!(transfers.unprocessed_page(None, 16).unwrap().len(), 1);
+        assert_eq!(transfers.device_counts(phone_id).unwrap(), (1, 0));
+
+        let activity = AudioActivityTracker::new();
+        let processor = Arc::new(Processor {
+            state: state.clone(),
+            sources: sources.clone(),
+            transfers: transfers.clone(),
+            services: ProcessorServices {
+                decoder: PhoneDecoder::UnavailableForTest,
+                speech: ImportSpeech::new(),
+                index: None,
+                observations: None,
+                works: RootWorkRegistry::new(8).unwrap(),
+                speaker_voice: None,
+                perception: None,
+                coalescer: None,
+                activity: Some(activity.clone()),
+            },
+            stopped: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Single pass must succeed terminally without invoking decoder/speech or retrying.
+        processor
+            .process(manifest)
+            .expect("SourceUnavailable clip must complete terminally in 1 pass");
+
+        let rec = sources.current(&source_ref, &UseScope::LongTerm).unwrap();
+        assert_eq!(rec.processing, ProcessingState::Understood);
+        let view = sources.view(&source_ref, &UseScope::LongTerm).unwrap();
+        assert!(view.units.is_empty());
+        assert!(view.gaps.is_empty());
+        assert!(view.extensions.iter().any(|ext| {
+            ext.namespace == "SYN.capture"
+                && ext.payload["metadata"]["speech"]["status"] == "complete"
+                && ext.payload["metadata"]["speech"]["quality"] == "source_unavailable"
+        }));
+
+        // Processed receipt committed and unprocessed queue drained so Android gets ProcessedAtMemorySeq!
+        assert!(transfers.unprocessed_page(None, 16).unwrap().is_empty());
+        assert_eq!(transfers.device_counts(phone_id).unwrap(), (1, 1));
+        let pos = transfers.position(phone_id, &source_ref, &mhash).unwrap();
+        let receipt = pos.processed.expect("processed receipt");
+        assert!(
+            matches!(
+                receipt.receipt,
+                memoweave_sync::ReceiptKind::ProcessedAtMemorySeq { memory_seq, .. } if memory_seq > 0
+            ),
+            "Android ReceiptLedger must receive ProcessedAtMemorySeq: {:?}",
+            receipt
+        );
+        let (stored_wm, processed_wm) = transfers
+            .watermarks(phone_id, source_ref.stream_id)
+            .unwrap();
+        assert_eq!(stored_wm.contiguous, 1);
+        assert_eq!(processed_wm.contiguous, 1);
+
+        let (acts, _) = activity.snapshot_with_kb_hydration(None);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].stage, "filtered_noise");
+        assert!(
+            acts.iter().all(|a| a.stage != "failed"),
+            "SourceUnavailable must never emit a bogus failed audio knowledge activity"
+        );
     }
 }

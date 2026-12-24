@@ -46,6 +46,9 @@ export function FeedbackModal({
     } else if (dlg.open) {
       dlg.close();
     }
+    return () => {
+      if (dlg.open) dlg.close();
+    };
   }, [open]);
 
   const diagnosticsText = useMemo(
@@ -124,10 +127,13 @@ export function FeedbackModal({
     }
   }
 
+  if (!open) return null;
+
   return (
     <dialog
       ref={dialogRef}
       className="feedback-dialog"
+      aria-modal="true"
       aria-labelledby="feedback-modal-title"
       data-testid="feedback-modal"
       onCancel={e => {

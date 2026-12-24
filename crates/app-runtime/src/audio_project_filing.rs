@@ -194,7 +194,17 @@ fn collect_active_projects(kb: &KbStore, memory: &MemoryRepository) -> Vec<Activ
         let title = ov
             .and_then(|o| o.title.clone())
             .unwrap_or_else(|| entry.entity.name.clone());
-        let aliases = ov.and_then(|o| o.aliases.clone()).unwrap_or_default();
+        let mut aliases = entry.entity.aliases.clone();
+        if let Some(ov_aliases) = ov.and_then(|o| o.aliases.as_ref()) {
+            for a in ov_aliases {
+                let clean = a.trim();
+                if !clean.is_empty()
+                    && !aliases.iter().any(|x| x.trim().eq_ignore_ascii_case(clean))
+                {
+                    aliases.push(clean.to_owned());
+                }
+            }
+        }
         let tags = ov.and_then(|o| o.tags.clone()).unwrap_or_default();
         let summary = ov.and_then(|o| o.summary.clone()).unwrap_or_default();
         insert_project(nid, title, aliases, tags, summary);
@@ -425,14 +435,9 @@ pub(crate) fn evaluate_and_file_audio(
     let t_syns = kb_index::match_synonym_groups(&transcript_lc);
     let t_vec = kb_index::compute_node_vector(clean, &[], &[], "");
 
-    // Optional FTS5 boost map.
+    // Optional FTS5 boost map using encoded KBG FTS5 tokens (`a_`/`h<hex>`/`s_`).
     let mut fts_scores: BTreeMap<String, f32> = BTreeMap::new();
-    let fts_query = t_terms
-        .iter()
-        .take(12)
-        .map(|tok| format!("\"{}\"", tok.replace('"', "")))
-        .collect::<Vec<_>>()
-        .join(" OR ");
+    let fts_query = kb_index::build_query_fts_expr(clean);
     if !fts_query.is_empty()
         && let Ok(hits) = kb.search_fts_candidates(&fts_query, 16)
     {

@@ -538,7 +538,8 @@ class Round56SyncAndUxTest {
         assertTrue(changedCertRepair.resetReceipts)
         assertEquals("primary-a:fp-old-profile", changedCertRepair.formerOwnerKey)
 
-        // Explicit re-pair to the exact same Desktop cert keeps existing receipts intact
+        // Explicit re-pair to the exact same Desktop cert MUST still reset & quarantine prior-gen clips
+        // so stale-generation manifests from an older trust generation never cause head-of-line sync deadlock (P0-06).
         val sameCertRepair = decideReceiptRebind(
             boundPrimary = "primary-a",
             newPrimary = "primary-a",
@@ -547,8 +548,9 @@ class Round56SyncAndUxTest {
             newHostFingerprint = "fp-same",
             approvedPairing = true,
         )
-        assertFalse(sameCertRepair.shouldRebind)
-        assertFalse(sameCertRepair.resetReceipts)
+        assertTrue(sameCertRepair.shouldRebind)
+        assertTrue(sameCertRepair.resetReceipts)
+        assertEquals("primary-a:prev-gen", sameCertRepair.formerOwnerKey)
 
         // Normal non-pairing reconnect to same primary does not reset receipts
         val normalReconnect = decideReceiptRebind(

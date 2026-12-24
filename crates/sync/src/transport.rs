@@ -2,7 +2,7 @@
 //! Pairing discovery is deliberately outside this authority boundary.
 use crate::{
     device_trust::{DeviceTrust, EnableGate, Result, TrustError},
-    pairing::PairingWindow,
+    pairing::{PairingMode, PairingWindow},
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use memoweave_domain::{DeviceId, Epochs};
@@ -36,6 +36,8 @@ const HTTP_OPEN: &[u8] =
     b"CONNECT /v1/sync HTTP/1.1\r\nHost: memoweave.local\r\nContent-Length: 0\r\n\r\n";
 const HTTP_OK: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 pub type PairApproval = Arc<dyn Fn(DeviceId, [u8; 32]) -> bool + Send + Sync>;
+pub type ContextPairApproval =
+    Arc<dyn Fn(DeviceId, [u8; 32], PairingMode, &str) -> bool + Send + Sync>;
 pub type OnPairedHook = Arc<dyn Fn(DeviceId, u64) + Send + Sync>;
 
 pub struct HostIdentity {
@@ -201,6 +203,7 @@ pub struct EnabledEndpoint {
     gate: EnableGate,
     active: Arc<AtomicBool>,
     approval: PairApproval,
+    context_approval: Option<ContextPairApproval>,
     on_paired: Option<OnPairedHook>,
 }
 impl EnabledEndpoint {
@@ -227,8 +230,13 @@ impl EnabledEndpoint {
             gate,
             active: Arc::new(AtomicBool::new(true)),
             approval,
+            context_approval: None,
             on_paired: None,
         })
+    }
+    pub fn with_context_approval(mut self, approval: ContextPairApproval) -> Self {
+        self.context_approval = Some(approval);
+        self
     }
     pub fn with_on_paired(mut self, hook: OnPairedHook) -> Self {
         self.on_paired = Some(hook);
@@ -329,8 +337,13 @@ impl EnabledEndpoint {
             return Err(TrustError::Rejected);
         }
         let record = if let Some(token) = &request.pairing_token {
-            self.pairing.consume(token)?;
-            if !(self.approval)(request.device_id, request.public_key) {
+            let mode = self.pairing.consume_with_mode(token)?;
+            let approved = if let Some(ctx_approval) = &self.context_approval {
+                ctx_approval(request.device_id, request.public_key, mode, token)
+            } else {
+                (self.approval)(request.device_id, request.public_key)
+            };
+            if !approved {
                 return Err(TrustError::Rejected);
             }
             if !(self.gate)() || !self.active.load(Ordering::Acquire) {

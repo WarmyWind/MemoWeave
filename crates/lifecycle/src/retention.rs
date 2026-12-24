@@ -354,9 +354,23 @@ impl RetentionStore {
         diagnostic_days: Option<u32>,
         epochs: Epochs,
     ) -> Result<RetentionPolicy, LifecycleError> {
-        let current = self.policy()?;
+        let _serial = self.serial.lock().map_err(fail)?;
+        epochs.validate().map_err(|_| LifecycleError::Invalid)?;
+        if !(self.gate)() {
+            return Err(LifecycleError::NotAuthorized);
+        }
+        let current = {
+            let state = self.state.read().map_err(fail)?;
+            if state.pending.is_some() {
+                return Err(LifecycleError::Stale);
+            }
+            state.policy.clone()
+        };
         let next = RetentionPolicy {
-            revision: current.revision.saturating_add(1),
+            revision: current
+                .revision
+                .checked_add(1)
+                .ok_or(LifecycleError::Invalid)?,
             audio_days: audio_days.unwrap_or(current.audio_days),
             work_days: work_days.unwrap_or(current.work_days),
             execution_days: execution_days.unwrap_or(current.execution_days),
@@ -382,15 +396,42 @@ impl RetentionStore {
                     }
                 },
                 |tx| {
-                    tx.execute(
-                        "INSERT INTO lif_retention_policy(singleton,revision,body_json) VALUES(1,?1,?2) \
-                         ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision, body_json=excluded.body_json",
-                        rusqlite::params![next.revision as i64, body],
+                    let stored = tx.query_map(
+                        "SELECT revision, body_json FROM lif_retention_policy WHERE singleton=1",
+                        [],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                     )?;
+                    if let Some((stored_rev, raw)) = stored.first() {
+                        let stored_policy: RetentionPolicy =
+                            serde_json::from_str(raw).map_err(|_| StorageError::Conflict)?;
+                        if *stored_rev != current.revision as i64 || stored_policy != current {
+                            return Err(StorageError::Conflict);
+                        }
+                        let updated = tx.execute(
+                            "UPDATE lif_retention_policy SET revision=?1, body_json=?2 \
+                             WHERE singleton=1 AND revision=?3",
+                            rusqlite::params![next.revision as i64, body, current.revision as i64],
+                        )?;
+                        if updated != 1 {
+                            return Err(StorageError::Conflict);
+                        }
+                    } else {
+                        if current != RetentionPolicy::default() {
+                            return Err(StorageError::Conflict);
+                        }
+                        tx.execute(
+                            "INSERT INTO lif_retention_policy(singleton,revision,body_json) VALUES(1,?1,?2)",
+                            rusqlite::params![next.revision as i64, body],
+                        )?;
+                    }
                     Ok(json!({"revision": next.revision}))
                 },
             )
-            .map_err(fail)?;
+            .map_err(|e| match e {
+                StorageError::Conflict => LifecycleError::Stale,
+                StorageError::Rejected(_) => LifecycleError::NotAuthorized,
+                other => fail(other),
+            })?;
         let mut state = self.state.write().map_err(fail)?;
         state.policy = next.clone();
         Ok(next)
@@ -1073,4 +1114,111 @@ fn copy_impacts(
             },
         })
         .collect()
+}
+
+#[cfg(test)]
+mod set_policy_days_tests {
+    use super::*;
+    use memoweave_storage::{DatabaseKey, MigrationRegistry, Storage};
+    use std::sync::Barrier;
+
+    fn open_store(path: &std::path::Path) -> (Storage, Arc<RetentionStore>) {
+        let mut reg = MigrationRegistry::default();
+        for m in crate::migrations() {
+            reg.register(m).unwrap();
+        }
+        let db = Storage::open(path, DatabaseKey::from_bytes([41; 32]), &reg).unwrap();
+        let store = Arc::new(
+            RetentionStore::new(
+                db.module_writer("LIF").unwrap(),
+                db.read_view(),
+                Arc::new(|| 1_700_000_000_000),
+                Arc::new(|| true),
+            )
+            .unwrap(),
+        );
+        (db, store)
+    }
+
+    #[test]
+    fn concurrent_set_policy_days_serializes_cleanly_and_persists_monotonic_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("main.db");
+        let (db, store) = open_store(&db_path);
+        let epochs = Epochs {
+            policy: 1,
+            deletion: 1,
+        };
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for i in 0..threads {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let ep = epochs.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let days = 30 + (i as u32) * 10;
+                store.set_policy_days(Some(days), None, None, None, ep)
+            }));
+        }
+        let mut revisions = Vec::new();
+        for h in handles {
+            let pol = h.join().unwrap().expect("concurrent set_policy_days must succeed");
+            revisions.push(pol.revision);
+        }
+        revisions.sort();
+        // Starting from default revision 1, 8 serialized updates produce revisions 2..=9.
+        assert_eq!(revisions, (2..=(1 + threads as u64)).collect::<Vec<_>>());
+        let final_mem = store.policy().unwrap();
+        assert_eq!(final_mem.revision, 1 + threads as u64);
+        drop(store);
+        drop(db);
+        // Cold reopen verifies persisted SQL row matches final in-memory state.
+        let (_db2, cold) = open_store(&db_path);
+        assert_eq!(cold.policy().unwrap(), final_mem);
+    }
+
+    #[test]
+    fn set_policy_days_rejects_when_pending_shorten_is_in_flight_and_detects_stale_db_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("main.db");
+        let (_db, store) = open_store(&db_path);
+        let epochs = Epochs {
+            policy: 1,
+            deletion: 1,
+        };
+        // Simulate an in-flight / failed pending restriction.
+        {
+            let mut state = store.state.write().unwrap();
+            state.pending = Some("pending-shorten-hash".into());
+        }
+        assert!(matches!(
+            store.set_policy_days(Some(14), None, None, None, epochs.clone()),
+            Err(LifecycleError::Stale)
+        ));
+        assert_eq!(store.policy().unwrap().revision, 1);
+
+        // Clear pending -> update succeeds.
+        {
+            let mut state = store.state.write().unwrap();
+            state.pending = None;
+        }
+        let updated = store
+            .set_policy_days(Some(14), Some(365), None, None, epochs.clone())
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.audio_days, 14);
+        assert_eq!(updated.work_days, 365);
+
+        // Simulate stale in-memory revision vs DB row -> SQL CAS inside transaction must fail with Stale!
+        {
+            let mut state = store.state.write().unwrap();
+            state.policy.revision = 1;
+        }
+        assert!(matches!(
+            store.set_policy_days(Some(21), None, None, None, epochs),
+            Err(LifecycleError::Stale)
+        ));
+    }
 }

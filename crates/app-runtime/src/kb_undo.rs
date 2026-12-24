@@ -59,6 +59,7 @@ pub(crate) enum KbUndoOp {
     MergeNodes {
         keep_id: String,
         merged_pairs: Vec<(String, String)>,
+        redirected_entities: Vec<(EntityId, EntityId)>,
         chained_merges_before: Vec<(String, String, String)>,
         before_merged_nodes: Vec<StoredKbNode>,
         before_keep_node: Option<StoredKbNode>,
@@ -69,6 +70,12 @@ pub(crate) enum KbUndoOp {
         after_edges: Vec<StoredKbEdge>,
         before_timeline_persons: Vec<(EntityId, Vec<String>)>,
         after_timeline_persons: Vec<(EntityId, Vec<String>)>,
+        before_project_nodes: Vec<(String, Option<String>)>,
+        after_project_nodes: Vec<(String, Option<String>)>,
+        before_project_overrides: Vec<(String, Option<String>)>,
+        after_project_overrides: Vec<(String, Option<String>)>,
+        before_timeline_projects: Vec<(EntityId, Option<String>)>,
+        after_timeline_projects: Vec<(EntityId, Option<String>)>,
         proposal_id: Option<String>,
     },
     UpdateTimelineLink {
@@ -136,6 +143,7 @@ pub(crate) fn upsert_node_tx(
     let tags_json = serde_json::to_string(&node.tags).unwrap_or_else(|_| "[]".into());
     let aliases_json = serde_json::to_string(&node.aliases).unwrap_or_else(|_| "[]".into());
     let ev_json = serde_json::to_string(&node.evidence_ids).unwrap_or_else(|_| "[]".into());
+    let restored_updated_ms = if node.updated_ms > 0 { node.updated_ms } else { ts };
     tx.execute(
         "INSERT INTO kbg_nodes(id,kind,title,summary,tags_json,aliases_json,project_id,role,identity,verified,origin,evidence_json,created_ms,updated_ms,deleted)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
@@ -143,7 +151,7 @@ pub(crate) fn upsert_node_tx(
         rusqlite::params![
             node.id, node.kind, node.title, node.summary, tags_json, aliases_json,
             node.project_id, node.role, node.identity, i32::from(node.verified),
-            node.origin, ev_json, node.created_ms, ts, i32::from(node.deleted),
+            node.origin, ev_json, node.created_ms, restored_updated_ms, i32::from(node.deleted),
         ],
     )?;
     sync_node_index_tx(tx, &node.id, ts)
@@ -324,6 +332,9 @@ fn apply_kb_undo_tx(
             before_keep_override,
             before_edges,
             before_timeline_persons,
+            before_project_nodes,
+            before_project_overrides,
+            before_timeline_projects,
             proposal_id,
             ..
         } => {
@@ -355,6 +366,24 @@ fn apply_kb_undo_tx(
                 tx.execute(
                     "UPDATE kbg_timeline_entries SET person_ids_json=?2, updated_ms=?3 WHERE id=?1",
                     rusqlite::params![eid.to_string(), pj, ts],
+                )?;
+            }
+            for (nid, pid) in before_project_nodes {
+                tx.execute(
+                    "UPDATE kbg_nodes SET project_id=?2 WHERE id=?1",
+                    rusqlite::params![nid, pid],
+                )?;
+            }
+            for (nid, pid) in before_project_overrides {
+                tx.execute(
+                    "UPDATE kbg_node_overrides SET project_id=?2 WHERE node_id=?1",
+                    rusqlite::params![nid, pid],
+                )?;
+            }
+            for (eid, pid) in before_timeline_projects {
+                tx.execute(
+                    "UPDATE kbg_timeline_entries SET project_id=?2 WHERE id=?1",
+                    rusqlite::params![eid.to_string(), pid],
                 )?;
             }
             if let Some(pid) = proposal_id {
@@ -480,6 +509,9 @@ fn apply_kb_redo_tx(
             after_keep_override,
             after_edges,
             after_timeline_persons,
+            after_project_nodes,
+            after_project_overrides,
+            after_timeline_projects,
             proposal_id,
             ..
         } => {
@@ -511,6 +543,24 @@ fn apply_kb_redo_tx(
                 tx.execute(
                     "UPDATE kbg_timeline_entries SET person_ids_json=?2, updated_ms=?3 WHERE id=?1",
                     rusqlite::params![eid.to_string(), pj, ts],
+                )?;
+            }
+            for (nid, pid) in after_project_nodes {
+                tx.execute(
+                    "UPDATE kbg_nodes SET project_id=?2 WHERE id=?1",
+                    rusqlite::params![nid, pid],
+                )?;
+            }
+            for (nid, pid) in after_project_overrides {
+                tx.execute(
+                    "UPDATE kbg_node_overrides SET project_id=?2 WHERE node_id=?1",
+                    rusqlite::params![nid, pid],
+                )?;
+            }
+            for (eid, pid) in after_timeline_projects {
+                tx.execute(
+                    "UPDATE kbg_timeline_entries SET project_id=?2 WHERE id=?1",
+                    rusqlite::params![eid.to_string(), pid],
                 )?;
             }
             if let Some(pid) = proposal_id {
@@ -581,6 +631,44 @@ impl DesktopRoot {
         Ok(stack.state())
     }
 
+    fn apply_memory_undo_side_effects(&self, op: &KbUndoOp) {
+        match op {
+            KbUndoOp::MergeNodes {
+                redirected_entities,
+                ..
+            } => {
+                for &(from_eid, _) in redirected_entities.iter().rev() {
+                    self.split_memory_entity_for_undo(from_eid);
+                }
+            }
+            KbUndoOp::Compound { ops } => {
+                for sub in ops.iter().rev() {
+                    self.apply_memory_undo_side_effects(sub);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_memory_redo_side_effects(&self, op: &KbUndoOp) {
+        match op {
+            KbUndoOp::MergeNodes {
+                redirected_entities,
+                ..
+            } => {
+                for &(from_eid, keep_eid) in redirected_entities {
+                    self.merge_memory_entity_for_redo(from_eid, keep_eid);
+                }
+            }
+            KbUndoOp::Compound { ops } => {
+                for sub in ops {
+                    self.apply_memory_redo_side_effects(sub);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn undo_kb_action_impl(&self) -> Result<DesktopView, UiError> {
         let entry = {
             let mut stack = self
@@ -597,6 +685,7 @@ impl DesktopRoot {
             }
             return Err(err);
         }
+        self.apply_memory_undo_side_effects(&entry.op);
         let label = entry.label.clone();
         let state = {
             let mut stack = self
@@ -628,6 +717,7 @@ impl DesktopRoot {
             }
             return Err(err);
         }
+        self.apply_memory_redo_side_effects(&entry.op);
         let label = entry.label.clone();
         let state = {
             let mut stack = self

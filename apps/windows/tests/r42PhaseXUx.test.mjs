@@ -396,7 +396,12 @@ test('R42-2c: PhoneSyncPane shows 6-digit short code + QR + persistent sync badg
   assert.ok(pairHtml.includes('手机版织记扫码一键连接'), pairHtml);
   assert.ok(pairHtml.includes('482 916'), pairHtml);
   assert.ok(pairHtml.includes('复制 6 位同步码'), pairHtml);
-  assert.ok(pairHtml.includes('在手机版织记输入 6 位同步码或扫码，即可一步完成配对并持久同步，无需二次确认'), pairHtml);
+  assert.ok(pairHtml.includes('需在电脑端确认安全校验码'), pairHtml);
+  assert.ok(
+    pairHtml.includes('手机版织记扫码可一步自动完成配对并持久同步；输入 6 位同步码后需在电脑端确认配对请求并核对安全校验码。'),
+    pairHtml,
+  );
+  assert.ok(!pairHtml.includes('无需二次确认'), pairHtml);
   assert.ok(pairHtml.includes('高级：查看完整配对凭证'), pairHtml);
 
   const persistentDeviceHtml = renderToStaticMarkup(

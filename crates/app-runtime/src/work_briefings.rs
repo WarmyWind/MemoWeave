@@ -391,7 +391,8 @@ impl DesktopRoot {
         let mut progress_items = Vec::new();
         let mut seen_entry_ids: BTreeSet<EntityId> = BTreeSet::new();
         let mut seen_progress: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut open_todos = Vec::new();
+        let mut recent_todos: Vec<(String, String)> = Vec::new();
+        let mut aging_todos: Vec<(String, String)> = Vec::new();
         let mut seen_todos = BTreeSet::new();
         let mut deadline_rows: Vec<(NaiveDate, String)> = Vec::new();
         let mut seen_deadlines = BTreeSet::new();
@@ -401,15 +402,29 @@ impl DesktopRoot {
                 continue;
             }
             seen_entry_ids.insert(e.id);
+            let entry_is_hist_tag = e.tags.iter().any(|t| crate::kb_context::is_historical_tag(t));
+            let entry_age_days = NaiveDate::parse_from_str(e.occurred_date.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|d| (today - d).num_days());
             let is_open_todo = (e.entry_type == "todo" || e.todo_status.as_deref() == Some("open"))
                 && e.todo_status.as_deref() != Some("done");
             if is_open_todo {
-                let item: String = format!("{}（{}）", e.title.trim(), e.occurred_date)
-                    .chars()
-                    .take(160)
-                    .collect();
-                if open_todos.len() < 12 && seen_todos.insert(item.to_lowercase()) {
-                    open_todos.push(item);
+                // Filter out historical-stage todos (>60d stale or explicitly tagged historical)
+                // and prioritize recent active todos (<=45d) ahead of older aging todos.
+                let is_stale_historical =
+                    entry_is_hist_tag || entry_age_days.is_some_and(|days| days > 60);
+                if !is_stale_historical {
+                    let item: String = format!("{}（{}）", e.title.trim(), e.occurred_date)
+                        .chars()
+                        .take(160)
+                        .collect();
+                    if seen_todos.insert(item.to_lowercase()) {
+                        if entry_age_days.is_some_and(|days| days > 45) {
+                            aging_todos.push((e.occurred_date.clone(), item));
+                        } else {
+                            recent_todos.push((e.occurred_date.clone(), item));
+                        }
+                    }
                 }
             } else {
                 let in_window = e.occurred_date.as_str() >= start_str.as_str()
@@ -436,13 +451,23 @@ impl DesktopRoot {
                     }
                 }
             }
-            for d in extract_upcoming_dates(&format!("{} {}", e.title, e.body), today, 30) {
-                let lbl = format!("{} · {}", d.format("%Y-%m-%d"), e.title.trim().chars().take(80).collect::<String>());
-                if seen_deadlines.insert(lbl.to_lowercase()) {
-                    deadline_rows.push((d, lbl));
+            if !entry_is_hist_tag && !entry_age_days.is_some_and(|days| days > 60) {
+                for d in extract_upcoming_dates(&format!("{} {}", e.title, e.body), today, 30) {
+                    let lbl = format!("{} · {}", d.format("%Y-%m-%d"), e.title.trim().chars().take(80).collect::<String>());
+                    if seen_deadlines.insert(lbl.to_lowercase()) {
+                        deadline_rows.push((d, lbl));
+                    }
                 }
             }
         }
+        recent_todos.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        aging_todos.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let open_todos: Vec<String> = recent_todos
+            .into_iter()
+            .chain(aging_todos)
+            .take(12)
+            .map(|(_, s)| s)
+            .collect();
 
         // Also merge active memory/outcome work-timeline events within the briefing date range.
         let mut seen_outcome_actions: BTreeSet<RunId> = BTreeSet::new();
@@ -477,12 +502,24 @@ impl DesktopRoot {
         }
 
         if let Ok(nodes) = kb.list_nodes(false) {
+            let overrides = kb.list_overrides().unwrap_or_default();
+            let now_ms_val = now.timestamp_millis();
             for n in &nodes {
-                if n.deleted || archives.get(&("node".into(), n.id.clone())).is_some_and(|a| a.archived) {
+                let ov = overrides.get(&n.id);
+                if n.deleted
+                    || ov.is_some_and(|o| o.deleted)
+                    || archives.get(&("node".into(), n.id.clone())).is_some_and(|a| a.archived)
+                {
                     continue;
                 }
-                for d in extract_upcoming_dates(&format!("{} {}", n.title, n.summary), today, 30) {
-                    let lbl = format!("{} · {}", d.format("%Y-%m-%d"), n.title.trim().chars().take(80).collect::<String>());
+                let eff_tags = ov.and_then(|o| o.tags.as_deref()).unwrap_or(&n.tags);
+                if crate::kb_context::node_is_historical(eff_tags, n.updated_ms, now_ms_val) {
+                    continue;
+                }
+                let eff_title = ov.and_then(|o| o.title.as_deref()).unwrap_or(&n.title);
+                let eff_summary = ov.and_then(|o| o.summary.as_deref()).unwrap_or(&n.summary);
+                for d in extract_upcoming_dates(&format!("{eff_title} {eff_summary}"), today, 30) {
+                    let lbl = format!("{} · {}", d.format("%Y-%m-%d"), eff_title.trim().chars().take(80).collect::<String>());
                     if seen_deadlines.insert(lbl.to_lowercase()) {
                         deadline_rows.push((d, lbl));
                     }

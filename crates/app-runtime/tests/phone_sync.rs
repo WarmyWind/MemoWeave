@@ -1247,14 +1247,39 @@ fn get_status_phone_source_tracks_live_pairing_authorization_recording_and_contr
     assert_eq!(s.state, Readiness::NotReady);
     assert_eq!(s.detail, "局域网监听中 · 等待配对");
 
-    // 3. One-shot auto-approve pairing with memory enabled immediately pairs AND grants persistent sync.
+    // 3. 6-digit short-code pairing surfaces "待批准配对" + SAS code until explicitly approved,
+    //    and once approved immediately binds AND grants persistent sync.
     let grant = code(&root);
     let device = DeviceId::new();
     let boot = BootId::new();
     let phone = Arc::new(PhoneIdentity::generate(device));
-    {
-        let _paired = connect(&grant, &phone, Some(&grant.short_code)).unwrap();
-    }
+    let expected_sas = memoweave_sync::pairing::compute_sas_code(
+        &grant.certificate_sha256,
+        &phone.public_key(),
+        &grant.short_code,
+    );
+    thread::scope(|scope| {
+        let grant_ref = &grant;
+        let phone_ref = &phone;
+        let pair_client =
+            scope.spawn(move || connect(grant_ref, phone_ref, Some(&grant_ref.short_code)));
+        let pending_view = observe(&root, |v| v.pending_approval.is_some());
+        let pending = pending_view.pending_approval.unwrap();
+        assert_eq!(pending.device, device);
+        assert_eq!(pending.sas_code.as_deref(), Some(expected_sas.as_str()));
+        let s = phone_source();
+        assert_eq!(s.state, Readiness::NotReady);
+        assert_eq!(s.detail, "待批准配对");
+        ask(
+            &root,
+            DesktopAction::DecidePhonePairing {
+                request: pending.request,
+                approved: true,
+            },
+        )
+        .unwrap();
+        let _paired = pair_client.join().unwrap().unwrap();
+    });
     let paired_settings = observe(&root, |v| v.devices.len() == 1);
     let generation = paired_settings.devices[0].generation;
     assert!(paired_settings.devices[0].persistent_sync);
@@ -2229,17 +2254,41 @@ fn one_shot_short_code_persistent_sync_survives_cold_restart_without_60m_expiry(
     .unwrap();
     start(&root);
 
-    // 1. Pair using the 6-digit short code (formatted with hyphen) in one shot.
+    // 1. Pair using the 6-digit short code (formatted with hyphen) with explicit host SAS approval.
     let mut grant = code(&root);
     let formatted_short = format!("{}-{}", &grant.short_code[..3], &grant.short_code[3..]);
     let device = DeviceId::new();
     let boot = BootId::new();
     let phone = PhoneIdentity::generate(device);
-    {
-        let mut ch = connect(&grant, &phone, Some(&formatted_short)).unwrap();
-        // Immediately on the same connection after one-shot pairing, phone receives DesiredState::Active!
-        let _ = control_session(&mut ch, device, boot, DesiredState::Active);
-    }
+    let expected_sas = memoweave_sync::pairing::compute_sas_code(
+        &grant.certificate_sha256,
+        &phone.public_key(),
+        &formatted_short,
+    );
+    thread::scope(|scope| {
+        let grant_ref = &grant;
+        let phone_ref = &phone;
+        let sc = formatted_short.as_str();
+        let pair_client = scope.spawn(move || {
+            let mut ch = connect(grant_ref, phone_ref, Some(sc)).unwrap();
+            // Immediately on the same connection after approval, phone receives DesiredState::Active!
+            let _ = control_session(&mut ch, device, boot, DesiredState::Active);
+        });
+        let pending = observe(&root, |v| v.pending_approval.is_some())
+            .pending_approval
+            .unwrap();
+        assert_eq!(pending.device, device);
+        assert_eq!(pending.sas_code.as_deref(), Some(expected_sas.as_str()));
+        ask(
+            &root,
+            DesktopAction::DecidePhonePairing {
+                request: pending.request,
+                approved: true,
+            },
+        )
+        .unwrap();
+        pair_client.join().unwrap();
+    });
 
     let dev_view = observe(&root, |v| {
         v.devices.iter().any(|d| d.device == device && d.persistent_sync)

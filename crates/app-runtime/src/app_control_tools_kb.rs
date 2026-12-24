@@ -461,10 +461,16 @@ fn exec_kb_manage(root: &DesktopRoot, args: &Value) -> Result<Value, UiError> {
                 .get("proposal_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| error("invalid_arguments", "apply_grooming 需要提供 proposal_id。"))?;
-            let decision = args
+            let raw_decision = args
                 .get("decision")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .unwrap_or("accept");
+            let decision = if raw_decision.eq_ignore_ascii_case("reject") {
+                "dismiss"
+            } else {
+                raw_decision
+            };
             let (proposal, pending_count) =
                 root.resolve_kb_groom_proposal_impl(proposal_id, decision)?;
             Ok(json!({
@@ -708,7 +714,11 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                     "include_resolved": { "type": "boolean" },
                     "run_scan": { "type": "boolean" },
                     "proposal_id": { "type": "string" },
-                    "decision": { "type": "string", "enum": ["accept", "reject"] }
+                    "decision": {
+                        "type": "string",
+                        "enum": ["accept", "dismiss", "merge", "supersede"],
+                        "description": "Resolution decision for apply_grooming."
+                    }
                 },
                 "required": ["action"],
                 "additionalProperties": false

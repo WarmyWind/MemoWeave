@@ -33,8 +33,10 @@ const MAX_SCAN_ENTRIES: usize = 16384;
 const MAX_BYTES: usize = 128 << 20;
 
 pub(crate) fn path_within_root(child: &Path, root: &Path) -> bool {
-    let mut c_iter = child.components();
-    for r in root.components() {
+    let child_clean = strip_verbatim_prefix(child);
+    let root_clean = strip_verbatim_prefix(root);
+    let mut c_iter = child_clean.components();
+    for r in root_clean.components() {
         let Some(c) = c_iter.next() else {
             return false;
         };
@@ -57,6 +59,7 @@ fn invalid() -> UiError {
 pub struct FrozenBatch {
     pub preview: BatchSelection,
     files: BTreeMap<RunId, SelectedImport>,
+    accepted_paths: Vec<PathBuf>,
 }
 struct BatchEntry {
     batch: FrozenBatch,
@@ -332,6 +335,7 @@ impl FrozenBatch {
         let candidate_files = items.len() as u32;
         let mut duplicate_files = 0;
         let mut files = BTreeMap::new();
+        let mut accepted_paths = Vec::new();
         let mut preview = vec![];
         let mut hashes = BTreeMap::<String, usize>::new();
         let mut bytes = 0;
@@ -356,7 +360,8 @@ impl FrozenBatch {
                         .collect::<String>()
                 })
                 .unwrap_or_else(|| label(&path));
-            if std::fs::symlink_metadata(&path)
+            let fs_path = verbatim_fs_path(&path);
+            if std::fs::symlink_metadata(&fs_path)
                 .is_ok_and(|m| m.len() > MAX_BYTES.saturating_sub(bytes) as u64)
             {
                 issues.push(BatchSelectionIssue {
@@ -366,7 +371,7 @@ impl FrozenBatch {
                 truncated = true;
                 continue;
             }
-            let file = match SelectedImport::open_within(&path, root) {
+            let file = match SelectedImport::open_within(&fs_path, root) {
                 Ok(file) => file,
                 Err(e) => {
                     issues.push(BatchSelectionIssue {
@@ -385,6 +390,7 @@ impl FrozenBatch {
                         modified_at: file.modified_at.clone(),
                     });
                 }
+                accepted_paths.push(path);
                 continue;
             }
             if bytes + file.bytes().len() > MAX_BYTES {
@@ -414,6 +420,7 @@ impl FrozenBatch {
             hashes.insert(file.sha256().into(), preview.len());
             preview.push(item);
             files.insert(id, file);
+            accepted_paths.push(path);
         }
         Ok(Self {
             preview: BatchSelection {
@@ -427,6 +434,7 @@ impl FrozenBatch {
                 expires_in_seconds: 600,
             },
             files,
+            accepted_paths,
         })
     }
     pub fn take(&mut self, id: RunId) -> Result<SelectedImport, UiError> {
@@ -434,6 +442,9 @@ impl FrozenBatch {
     }
     pub fn pending(&self) -> usize {
         self.files.len()
+    }
+    pub(crate) fn accepted_paths(&self) -> &[PathBuf] {
+        &self.accepted_paths
     }
 }
 fn label(path: &Path) -> String {
@@ -447,7 +458,8 @@ fn label(path: &Path) -> String {
 }
 fn locked_directory(path: &Path) -> Result<std::fs::File, UiError> {
     use std::os::windows::fs::OpenOptionsExt;
-    let link_meta = std::fs::symlink_metadata(path).map_err(|_| invalid())?;
+    let fs_path = verbatim_fs_path(path);
+    let link_meta = std::fs::symlink_metadata(&fs_path).map_err(|_| invalid())?;
     if !link_meta.is_dir() || link_meta.file_type().is_symlink() {
         return Err(invalid());
     }
@@ -455,7 +467,7 @@ fn locked_directory(path: &Path) -> Result<std::fs::File, UiError> {
         .read(true)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(path)
+        .open(&fs_path)
         .map_err(|_| invalid())?;
     let metadata = file.metadata().map_err(|_| invalid())?;
     if !metadata.is_dir() {
@@ -482,8 +494,9 @@ fn final_path(file: &std::fs::File) -> Result<PathBuf, UiError> {
     }
     Ok(path)
 }
-/// Validate an existing user-selected local directory (no junctions/network shares).
-pub fn validate_local_directory(path: &Path) -> Result<PathBuf, UiError> {
+/// Validate an existing user-selected local directory (no junctions/network shares),
+/// returning the Windows verbatim (`\\?\`) path for long-path-safe filesystem traversal.
+pub(crate) fn validate_local_directory_verbatim(path: &Path) -> Result<PathBuf, UiError> {
     if !path.is_absolute()
         || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
     {
@@ -492,15 +505,65 @@ pub fn validate_local_directory(path: &Path) -> Result<PathBuf, UiError> {
     let guard = locked_directory(path)?;
     let resolved = final_path(&guard)?;
     drop(guard);
-    Ok(strip_verbatim_prefix(&resolved))
+    Ok(resolved)
 }
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+/// Validate an existing user-selected local directory (no junctions/network shares),
+/// returning a clean display path without the Windows `\\?\` verbatim prefix.
+pub fn validate_local_directory(path: &Path) -> Result<PathBuf, UiError> {
+    validate_local_directory_verbatim(path).map(|resolved| strip_verbatim_prefix(&resolved))
+}
+/// Convert an absolute Windows disk path to a normalized `\\?\` verbatim path so
+/// Win32 filesystem calls work reliably even beyond the 260-character MAX_PATH limit.
+pub(crate) fn verbatim_fs_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    match comps.next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::VerbatimDisk(_) => path.to_path_buf(),
+            Prefix::Disk(drive) => {
+                let mut segments: Vec<&std::ffi::OsStr> = Vec::new();
+                for c in comps {
+                    match c {
+                        Component::RootDir | Component::CurDir => {}
+                        Component::ParentDir => {
+                            segments.pop();
+                        }
+                        Component::Normal(seg) => segments.push(seg),
+                        Component::Prefix(_) => {}
+                    }
+                }
+                let drive_char = (drive as char).to_ascii_uppercase();
+                let mut out = std::ffi::OsString::from(format!(r"\\?\{drive_char}:\"));
+                for (idx, seg) in segments.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push(r"\");
+                    }
+                    out.push(seg);
+                }
+                PathBuf::from(out)
+            }
+            _ => path.to_path_buf(),
+        },
+        _ => path.to_path_buf(),
+    }
+}
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.starts_with(&[92, 92, 63, 92]) && wide.get(5) == Some(&58) {
         PathBuf::from(std::ffi::OsString::from_wide(&wide[4..]))
     } else {
         path.to_path_buf()
+    }
+}
+pub(crate) fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{stripped}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw.into_owned()
     }
 }
 /// Open a native folder picker on an STA thread and return a verified local directory.
@@ -656,5 +719,41 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(pool.preview(selected.id).is_err());
+    }
+
+    #[test]
+    fn long_windows_paths_validate_cleanly_without_leaking_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for i in 0..6 {
+            deep.push(format!("segment_{i:02}_{}", "a".repeat(40)));
+        }
+        assert!(
+            deep.to_string_lossy().len() > 260,
+            "test path should exceed 260 chars: {}",
+            deep.to_string_lossy().len()
+        );
+        let deep_verbatim = verbatim_fs_path(&deep);
+        std::fs::create_dir_all(&deep_verbatim).unwrap();
+        let deep_file = deep.join("deep_note.md");
+        std::fs::write(verbatim_fs_path(&deep_file), b"long path note content").unwrap();
+
+        let display = validate_local_directory(&deep).unwrap();
+        assert!(
+            !display.to_string_lossy().starts_with(r"\\?\"),
+            "display path must not leak verbatim prefix: {}",
+            display.display()
+        );
+        let verbatim = validate_local_directory_verbatim(&deep).unwrap();
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "verbatim path must keep prefix for Win32 traversal: {}",
+            verbatim.display()
+        );
+        assert!(path_within_root(&verbatim.join("deep_note.md"), &display));
+
+        let frozen = FrozenBatch::from_files(&[deep_file.clone()]).unwrap();
+        assert_eq!(frozen.preview.files.len(), 1);
+        assert_eq!(frozen.accepted_paths(), &[deep_file]);
     }
 }

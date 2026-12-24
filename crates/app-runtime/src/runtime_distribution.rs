@@ -209,6 +209,114 @@ fn check_updater_configured(install_dir: &Path, explicit: Option<&Path>) -> bool
     false
 }
 
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn has_valid_hydrated_marker(component_dir: &Path, expected_component_id: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(component_dir.join(VERIFIED_MARKER)) else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_str::<HydratedMarker>(&raw) else {
+        return false;
+    };
+    marker.component_id == expected_component_id && is_valid_sha256_hex(&marker.sha256)
+}
+
+fn load_component_manifest(install_dir: &Path) -> Option<ComponentManifest> {
+    fs::read_to_string(install_dir.join("runtime-components.json"))
+        .or_else(|_| fs::read_to_string(install_dir.join("packaging/runtime-components.json")))
+        .ok()
+        .and_then(|s| serde_json::from_str::<ComponentManifest>(&s).ok())
+}
+
+fn pinned_manifest_sha256(install_dir: &Path, component_id: &str) -> Option<String> {
+    let manifest = load_component_manifest(install_dir)?;
+    manifest
+        .components
+        .into_iter()
+        .find(|c| c.id == component_id)
+        .map(|c| c.sha256.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s))
+}
+
+fn is_approved_component_url(url: &str, approved_mirror_prefixes: &[String]) -> Result<(), UiError> {
+    let clean_url = url.trim();
+    let ep = winhttp_client::parse_and_validate_remote_url(clean_url)
+        .map_err(|msg| error("invalid_component_url", &msg))?;
+    if !ep.https || ep.is_loopback {
+        return Err(error(
+            "untrusted_component_url",
+            "组件下载仅支持公网 HTTPS 加密地址，已拒绝不安全链接。",
+        ));
+    }
+    let host_ok = ep.host.eq_ignore_ascii_case("github.com")
+        || ep.host.eq_ignore_ascii_case("objects.githubusercontent.com");
+    let lower_url = clean_url.to_ascii_lowercase();
+    let mirror_ok = approved_mirror_prefixes.iter().any(|prefix| {
+        let norm = prefix.trim().to_ascii_lowercase();
+        if !norm.ends_with('/') || !lower_url.starts_with(&norm) {
+            return false;
+        }
+        let Some(tail) = clean_url.get(norm.len()..) else {
+            return false;
+        };
+        let lower_tail = tail.to_ascii_lowercase();
+        if lower_tail.starts_with("http://") || lower_tail.starts_with("https://") {
+            download_mirrors::is_github_acceleratable_url(tail)
+        } else {
+            true
+        }
+    });
+    if !host_ok && !mirror_ok {
+        return Err(error(
+            "untrusted_component_url",
+            "组件下载地址不在官方 GitHub 或受信任的加速节点范围内，已拒绝下载。",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_production_component_local_hydrate(
+    install_dir: &Path,
+    component_id: &str,
+    expected_sha256: &str,
+) -> Result<String, UiError> {
+    let cid = component_id.trim();
+    if !matches!(cid, "local-runtime" | "pi-runtime") {
+        return Err(error("invalid_component", "不支持的运行时组件标识。"));
+    }
+    let clean_sha = expected_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&clean_sha) {
+        return Err(error("invalid_request", "组件 SHA-256 校验值格式无效。"));
+    }
+    if let Some(pinned_sha) = pinned_manifest_sha256(install_dir, cid) {
+        if !clean_sha.eq_ignore_ascii_case(&pinned_sha) {
+            return Err(error(
+                "manifest_sha256_mismatch",
+                "请求的组件校验值与官方清单不一致，已拒绝安装。",
+            ));
+        }
+        return Ok(pinned_sha);
+    }
+    Ok(clean_sha)
+}
+
+pub(crate) fn validate_production_component_download(
+    install_dir: &Path,
+    component_id: &str,
+    download_url: &str,
+    expected_sha256: &str,
+    approved_mirror_prefixes: &[String],
+) -> Result<(String, String), UiError> {
+    let cid = component_id.trim();
+    let pinned_sha = validate_production_component_local_hydrate(install_dir, cid, expected_sha256)?;
+    let clean_url = download_url.trim();
+    is_approved_component_url(clean_url, approved_mirror_prefixes)?;
+    Ok((clean_url.to_owned(), pinned_sha))
+}
+
 pub(crate) fn inspect_distribution_status(
     install_dir: &Path,
     runtimes_dir: &Path,
@@ -226,10 +334,7 @@ pub(crate) fn inspect_distribution_status(
         }
         _ => "bundled".to_owned(),
     };
-    let manifest = fs::read_to_string(install_dir.join("runtime-components.json"))
-        .or_else(|_| fs::read_to_string(install_dir.join("packaging/runtime-components.json")))
-        .ok()
-        .and_then(|s| serde_json::from_str::<ComponentManifest>(&s).ok());
+    let manifest = load_component_manifest(install_dir);
     let app_version = manifest
         .as_ref()
         .and_then(|m| m.app_version.clone())

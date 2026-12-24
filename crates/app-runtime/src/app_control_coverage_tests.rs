@@ -1190,13 +1190,22 @@ fn all_10_app_control_domain_tools_execute_cleanly_over_bridge_and_persist_ui_pr
         json!({ "name": "memoweave_capture_and_perception", "arguments": { "action": "pause_all" } }),
     );
     assert_eq!(v_pause["ok"], true);
-    let (_, v_resume) = http_post(
+    // resume_all requires explicit approval (P1-02); unapproved HTTP bridge must gate it
+    let (_, v_resume_gated) = http_post(
         bridge.addr(),
         "/v1/tools/call",
         &tok,
         json!({ "name": "memoweave_capture_and_perception", "arguments": { "action": "resume_all" } }),
     );
-    assert_eq!(v_resume["ok"], true);
+    assert_eq!(v_resume_gated["ok"], false);
+    assert_eq!(v_resume_gated["approval_required"], true);
+    let resume_approved = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_capture_and_perception",
+        &json!({ "action": "resume_all" }),
+        true,
+    );
+    assert!(resume_approved.ok, "approved resume_all succeeds: {:?}", resume_approved.error);
 
     // App settings: ergonomics + user profile + retention read
     let (_, v_erg) = http_post(
@@ -1739,22 +1748,31 @@ fn r48a_app_control_fc_and_mcp_new_kb_watched_folders_and_audio_actions() {
     assert_eq!(v_bm_del["ok"], true);
     assert_eq!(v_bm_del["result"]["bookmarks"].as_array().unwrap().len(), 0);
 
-    // 4. HTTP MCP: memoweave_app_settings -> watched folders add/list/scan/remove
-    let (_, v_wf_add) = http_post(
+    // 4. HTTP MCP: memoweave_app_settings -> watched folders add/scan require approval (P1-02), list/remove work directly
+    let add_wf_args = json!({
+        "action": "add_watched_folder",
+        "path": watch_dir.to_string_lossy().into_owned(),
+        "auto_parse_new": false
+    });
+    let (_, v_wf_add_gated) = http_post(
         bridge.addr(),
         "/v1/tools/call",
         &tok,
         json!({
             "name": "memoweave_app_settings",
-            "arguments": {
-                "action": "add_watched_folder",
-                "path": watch_dir.to_string_lossy().into_owned(),
-                "auto_parse_new": false
-            }
+            "arguments": add_wf_args
         }),
     );
-    assert_eq!(v_wf_add["ok"], true);
-    let wf_id = v_wf_add["result"]["folders"][0]["id"]
+    assert_eq!(v_wf_add_gated["ok"], false);
+    assert_eq!(v_wf_add_gated["approval_required"], true);
+    let wf_add_approved = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_app_settings",
+        &add_wf_args,
+        true,
+    );
+    assert!(wf_add_approved.ok, "approved add_watched_folder succeeds: {:?}", wf_add_approved.error);
+    let wf_id = wf_add_approved.result.unwrap()["folders"][0]["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1772,17 +1790,26 @@ fn r48a_app_control_fc_and_mcp_new_kb_watched_folders_and_audio_actions() {
     assert_eq!(v_wf_list["result"]["folders"].as_array().unwrap().len(), 1);
 
     std::fs::write(watch_dir.join("交付专项\\补充.md"), "补充说明").unwrap();
-    let (_, v_wf_scan) = http_post(
+    let scan_wf_args = json!({ "action": "scan_watched_folder", "folder_id": wf_id });
+    let (_, v_wf_scan_gated) = http_post(
         bridge.addr(),
         "/v1/tools/call",
         &tok,
         json!({
             "name": "memoweave_app_settings",
-            "arguments": { "action": "scan_watched_folder", "folder_id": wf_id }
+            "arguments": scan_wf_args
         }),
     );
-    assert_eq!(v_wf_scan["ok"], true);
-    assert_eq!(v_wf_scan["result"]["results"][0]["added"], 1);
+    assert_eq!(v_wf_scan_gated["ok"], false);
+    assert_eq!(v_wf_scan_gated["approval_required"], true);
+    let wf_scan_approved = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_app_settings",
+        &scan_wf_args,
+        true,
+    );
+    assert!(wf_scan_approved.ok, "approved scan_watched_folder succeeds: {:?}", wf_scan_approved.error);
+    assert_eq!(wf_scan_approved.result.unwrap()["results"][0]["added"], 1);
 
     let (_, v_wf_rm) = http_post(
         bridge.addr(),
@@ -2293,6 +2320,396 @@ fn r51_nsis_uninstall_hooks_and_windows_bundle_cover_full_and_slim_cleanly() {
         assert!(
             src.contains("PYTHONDONTWRITEBYTECODE"),
             "{spawner_rel} must set PYTHONDONTWRITEBYTECODE=1 to prevent runtime .pyc accumulation"
+        );
+    }
+}
+
+#[test]
+fn p1_01_export_knowledge_blocks_windows_partial_path_approval_bypass() {
+    let (_dir, root) = open_enabled_root();
+    for bad_dir in [
+        r"\Users\Public",
+        "/Windows/Temp",
+        "D:escape",
+        "C:escape",
+        r"\\server\share",
+        "//server/share",
+    ] {
+        let args = json!({ "scope": "all", "format": "markdown", "output_dir": bad_dir });
+        assert_eq!(
+            AppControlRegistry::effective_risk_tier(Some(&root), "memoweave_export_knowledge", &args),
+            Some(RiskTier::ApprovalRequired),
+            "partial/UNC output_dir {bad_dir:?} MUST NOT bypass ApprovalRequired"
+        );
+        let unapproved =
+            AppControlRegistry::execute_from_bridge(&root, "memoweave_export_knowledge", &args, false);
+        assert!(!unapproved.ok);
+        assert!(unapproved.approval_required);
+        let approved =
+            AppControlRegistry::execute_from_bridge(&root, "memoweave_export_knowledge", &args, true);
+        assert!(!approved.ok, "even with approval, traversal/partial/UNC path {bad_dir:?} MUST fail");
+        assert_eq!(
+            approved.error.as_ref().map(|e| e.code.as_str()),
+            Some("invalid_export_path")
+        );
+    }
+}
+
+#[test]
+fn p1_02_hardened_risk_tiers_and_emergency_stop_guards() {
+    let (_dir, root) = open_enabled_root();
+
+    // Seed initial perception denylist so relaxation vs tightening can be tested accurately.
+    let DesktopView::PerceptionPolicy { mut policy } =
+        ask(&root, DesktopAction::GetPerceptionPolicy {}).unwrap()
+    else {
+        panic!("expected PerceptionPolicy");
+    };
+    policy.denied_process_names = vec!["keepass.exe".into(), "secretapp.exe".into()];
+    policy.denied_title_keywords = vec!["薪资".into(), "机密".into()];
+    policy.watchlist_mode = "watchlist_only".into();
+    ask(
+        &root,
+        DesktopAction::SavePerceptionPolicy {
+            expected_revision: Some(policy.revision),
+            policy,
+        },
+    )
+    .unwrap();
+
+    // 1. Every hardened ApprovalRequired action across phone_sync, capture_and_perception, and app_settings
+    let must_require_approval: &[(&str, Value)] = &[
+        ("memoweave_phone_sync", json!({"action": "start_listener"})),
+        ("memoweave_phone_sync", json!({"action": "create_pair_code"})),
+        (
+            "memoweave_phone_sync",
+            json!({"action": "grant_capture", "device_id": "00000000-0000-0000-0000-000000000001"}),
+        ),
+        ("memoweave_capture_and_perception", json!({"action": "start_audio"})),
+        ("memoweave_capture_and_perception", json!({"action": "start_screen"})),
+        ("memoweave_capture_and_perception", json!({"action": "resume_all"})),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "snooze_today", "clear": true}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "image_vision_enabled": true}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "allow_visual_chat_context": true}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "watchlist_mode": "all_except_denied"}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "denied_process_names": ["keepass.exe"]}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "denied_title_keywords": ["薪资"]}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "update_retention", "work_days": 30}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "analyze_folder_for_import", "path": "C:\\Temp"}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "add_watched_folder", "path": "C:\\Temp"}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "scan_watched_folder"}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "set_ergonomics", "launch_at_login": true}),
+        ),
+    ];
+
+    let (regs, resolvers) = AppControlRegistry::build_tool_registrations(Arc::downgrade(&root));
+    let prof = root.profile().clone();
+    let mut broker = ToolBroker::new(
+        regs,
+        Arc::new(move || prof.policy().cache_stamp().ok().map(|s| s.epochs)),
+    )
+    .unwrap();
+    for (n, r) in resolvers {
+        broker = broker.with_impact_resolver(n, r);
+    }
+    let sid = RunId::new();
+    broker
+        .open_session(
+            sid,
+            BTreeSet::from([app_control_resource()]),
+            BackendToolControl::CoreMediated,
+        )
+        .unwrap();
+    broker
+        .change_mode(sid, 1, SessionMode::RequestApproval, true)
+        .unwrap();
+
+    for (idx, (tool, args)) in must_require_approval.iter().enumerate() {
+        assert_eq!(
+            AppControlRegistry::effective_risk_tier(Some(&root), tool, args),
+            Some(RiskTier::ApprovalRequired),
+            "expected ApprovalRequired for {tool} {args}"
+        );
+        let outcome = AppControlRegistry::execute_from_bridge(&root, tool, args, false);
+        assert!(!outcome.ok, "bridge without approval must refuse {tool} {args}");
+        assert!(
+            outcome.approval_required,
+            "bridge must set approval_required=true for {tool} {args}"
+        );
+        let prep = broker
+            .prepare(sid, RunId::new(), tool, args.clone(), 500 + idx as u64)
+            .expect(&format!("ToolBroker prepare failed for {tool} {args}"));
+        assert!(
+            prep.needs_approval,
+            "FC ToolBroker MUST set needs_approval=true for {tool} {args}"
+        );
+    }
+
+    // 2. Non-relaxing / privacy-tightening / safe actions remain ReversibleLocal
+    let reversible_cases: &[(&str, Value)] = &[
+        ("memoweave_phone_sync", json!({"action": "stop_listener"})),
+        ("memoweave_capture_and_perception", json!({"action": "pause_all"})),
+        ("memoweave_capture_and_perception", json!({"action": "snooze_today"})),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "snooze_today", "clear": false}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "image_vision_enabled": false, "allow_visual_chat_context": false}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "watchlist_mode": "watchlist_only"}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "denied_process_names": ["keepass.exe", "secretapp.exe", "extra.exe"]}),
+        ),
+        (
+            "memoweave_capture_and_perception",
+            json!({"action": "update_policy", "denied_title_keywords": ["薪资", "机密", "私密"]}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "set_ergonomics", "launch_at_login": false}),
+        ),
+        (
+            "memoweave_app_settings",
+            json!({"action": "set_ergonomics", "shortcuts_enabled": true}),
+        ),
+    ];
+    for (tool, args) in reversible_cases {
+        assert_eq!(
+            AppControlRegistry::effective_risk_tier(Some(&root), tool, args),
+            Some(RiskTier::ReversibleLocal),
+            "expected ReversibleLocal for {tool} {args}"
+        );
+    }
+
+    // 3. Static classifier (root=None) conservatively classifies denylist updates as ApprovalRequired
+    assert_eq!(
+        AppControlRegistry::effective_risk_tier(
+            None,
+            "memoweave_capture_and_perception",
+            &json!({"action": "update_policy", "denied_process_names": ["a.exe"]})
+        ),
+        Some(RiskTier::ApprovalRequired)
+    );
+    assert_ne!(
+        AppControlRegistry::effective_risk_tier(
+            None,
+            "memoweave_app_settings",
+            &json!({"action": "analyze_folder_for_import", "path": "C:\\Temp"})
+        ),
+        Some(RiskTier::ReadOnly),
+        "analyze_folder_for_import must NEVER be ReadOnly"
+    );
+
+    // 4. Emergency Stop MUST strictly block analyze_folder_for_import (both unapproved & approved)
+    ask(&root, DesktopAction::EmergencyStop {}).unwrap();
+    let analyze_args = json!({"action": "analyze_folder_for_import", "path": "C:\\Temp"});
+    for allow_high_risk in [false, true] {
+        let stopped = AppControlRegistry::execute_from_bridge(
+            &root,
+            "memoweave_app_settings",
+            &analyze_args,
+            allow_high_risk,
+        );
+        assert!(!stopped.ok);
+        assert_eq!(
+            stopped.error.as_ref().map(|e| e.code.as_str()),
+            Some("global_work_stopped"),
+            "Emergency Stop must block analyze_folder_for_import (allow_high_risk={allow_high_risk})"
+        );
+    }
+}
+
+#[test]
+fn p1_10_fixed_tool_schemas_grooming_phone_sync_and_settings_targets() {
+    let (_dir, root) = open_enabled_root();
+
+    // 1. memoweave_kb_manage: decision enum == ["accept", "dismiss", "merge", "supersede"], legacy "reject" maps to "dismiss"
+    let kb_manage_spec = AppControlRegistry::tool_spec("memoweave_kb_manage").unwrap();
+    let decision_enum: Vec<&str> = kb_manage_spec.input_schema["properties"]["decision"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        decision_enum,
+        vec!["accept", "dismiss", "merge", "supersede"]
+    );
+
+    let kb = root.kb_store_for_test();
+    for (pid, fp) in [("prop-dismiss", "fp-dismiss"), ("prop-reject", "fp-reject")] {
+        kb.commit_kbg("seed_groom_test", &pid, |tx| {
+            tx.execute(
+                "INSERT INTO kbg_groom_proposals(id, kind, status, title, summary, payload_json, fingerprint, created_ms, updated_ms, resolved_ms)
+                 VALUES(?1, 'value_conflict', 'pending', '测试建议', '摘要', '{}', ?2, 100, 100, NULL)",
+                memoweave_storage::rusqlite::params![pid, fp],
+            )?;
+            Ok(json!({ "id": pid }))
+        })
+        .unwrap();
+    }
+    let out_dismiss = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({ "action": "apply_grooming", "proposal_id": "prop-dismiss", "decision": "dismiss" }),
+        false,
+    );
+    assert!(out_dismiss.ok, "apply_grooming dismiss failed: {:?}", out_dismiss.error);
+    assert_eq!(out_dismiss.result.unwrap()["proposal"]["status"], "dismissed");
+
+    let out_legacy_reject = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({ "action": "apply_grooming", "proposal_id": "prop-reject", "decision": "reject" }),
+        false,
+    );
+    assert!(
+        out_legacy_reject.ok,
+        "apply_grooming legacy reject->dismiss mapping failed: {:?}",
+        out_legacy_reject.error
+    );
+    assert_eq!(
+        out_legacy_reject.result.unwrap()["proposal"]["status"],
+        "dismissed"
+    );
+
+    // 2. memoweave_phone_sync: schema drops invalid 0.0.0.0:38443 default & omitted address binds real LAN/loopback
+    let phone_spec = AppControlRegistry::tool_spec("memoweave_phone_sync").unwrap();
+    let addr_desc = phone_spec.input_schema["properties"]["address"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !addr_desc.contains("38443"),
+        "address schema description must not reference broken port 38443: {addr_desc}"
+    );
+    assert!(
+        addr_desc.contains("37277"),
+        "address schema description should document canonical port 37277: {addr_desc}"
+    );
+    let started = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_phone_sync",
+        &json!({ "action": "start_listener" }),
+        true,
+    );
+    // Note: if port 37277 is already bound by another local instance, the error must NOT be an invalid 0.0.0.0 address error.
+    if started.ok {
+        let stop = AppControlRegistry::execute_from_bridge(
+            &root,
+            "memoweave_phone_sync",
+            &json!({ "action": "stop_listener" }),
+            false,
+        );
+        assert!(stop.ok);
+    } else {
+        let err = started.error.as_ref().unwrap();
+        assert!(
+            !err.message.contains("0.0.0.0") && err.code != "invalid_address",
+            "omitted address must NOT fail with invalid 0.0.0.0 address: {err:?}"
+        );
+    }
+
+    // 3. memoweave_workspace_navigate: settings_target enum matches apps/windows/src/features/settings/settingsMeta.tsx 1-for-1
+    let nav_spec = AppControlRegistry::tool_spec("memoweave_workspace_navigate").unwrap();
+    let schema_targets: Vec<String> = nav_spec.input_schema["properties"]["settings_target"]["enum"]
+        .as_array()
+        .expect("settings_target must declare an enum")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let settings_meta_path = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("apps/windows/src/features/settings/settingsMeta.tsx");
+    let settings_meta = std::fs::read_to_string(&settings_meta_path).expect("read settingsMeta.tsx");
+    let start = settings_meta
+        .find("export const settingsTargets = {")
+        .expect("find settingsTargets");
+    let block = &settings_meta[start..];
+    let end = block.find("} as const;").expect("find end of settingsTargets");
+    let ts_keys: Vec<String> = block[..end]
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                return None;
+            }
+            trimmed.split_once(':').map(|(k, _)| k.trim().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        schema_targets, ts_keys,
+        "memoweave_workspace_navigate settings_target enum MUST match settingsMeta.tsx settingsTargets verbatim"
+    );
+    for legacy_invalid in ["llm", "data", "phone_sync"] {
+        assert!(
+            !schema_targets.iter().any(|k| k == legacy_invalid),
+            "non-existent target {legacy_invalid:?} must not appear in settings_target enum"
+        );
+        let bad_nav = AppControlRegistry::execute_from_bridge(
+            &root,
+            "memoweave_workspace_navigate",
+            &json!({ "action": "navigate", "page": "settings", "settings_target": legacy_invalid }),
+            false,
+        );
+        assert!(!bad_nav.ok, "invalid settings_target {legacy_invalid:?} must be rejected");
+        assert_eq!(
+            bad_nav.error.as_ref().map(|e| e.code.as_str()),
+            Some("invalid_arguments")
+        );
+    }
+    for valid_target in ["builtin_llm", "retention", "phone", "watched_folders", "local_mcp"] {
+        let ok_nav = AppControlRegistry::execute_from_bridge(
+            &root,
+            "memoweave_workspace_navigate",
+            &json!({ "action": "navigate", "page": "settings", "settings_target": valid_target }),
+            false,
+        );
+        assert!(
+            ok_nav.ok,
+            "valid settings_target {valid_target:?} must succeed: {:?}",
+            ok_nav.error
         );
     }
 }

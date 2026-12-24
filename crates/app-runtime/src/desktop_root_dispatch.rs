@@ -279,8 +279,15 @@ impl DesktopCore for DesktopRoot {
                 archive_path,
                 expected_sha256,
             } => {
+                let install_dir = crate::runtime_distribution::default_install_dir();
+                let pinned_sha =
+                    crate::runtime_distribution::validate_production_component_local_hydrate(
+                        &install_dir,
+                        component_id,
+                        expected_sha256,
+                    )?;
                 let component =
-                    self.hydrate_runtime_component_impl(component_id, archive_path, expected_sha256)?;
+                    self.hydrate_runtime_component_impl(component_id, archive_path, &pinned_sha)?;
                 return Ok(DesktopView::RuntimeComponentHydrated { component });
             }
             DesktopAction::DownloadAndHydrateRuntimeComponent {
@@ -288,10 +295,21 @@ impl DesktopCore for DesktopRoot {
                 download_url,
                 expected_sha256,
             } => {
+                let install_dir = crate::runtime_distribution::default_install_dir();
+                let approved_prefixes =
+                    crate::download_mirrors::trusted_mirror_prefixes(&install_dir);
+                let (validated_url, pinned_sha) =
+                    crate::runtime_distribution::validate_production_component_download(
+                        &install_dir,
+                        component_id,
+                        download_url,
+                        expected_sha256,
+                        &approved_prefixes,
+                    )?;
                 let component = self.download_and_hydrate_runtime_component_impl(
                     component_id,
-                    download_url,
-                    expected_sha256,
+                    &validated_url,
+                    &pinned_sha,
                 )?;
                 return Ok(DesktopView::RuntimeComponentHydrated { component });
             }
@@ -306,20 +324,38 @@ impl DesktopCore for DesktopRoot {
                 });
             }
             DesktopAction::CheckAppUpdate { feed_url } => {
-                return Ok(DesktopView::AppUpdateChecked {
-                    result: self.check_app_update_impl(feed_url.as_deref())?,
-                });
+                let result = match self.check_app_update_impl(feed_url.as_deref()) {
+                    Ok(res) => {
+                        self.sync_verified_update_from_check(&res);
+                        res
+                    }
+                    Err(err) => {
+                        if err.code == "invalid_update_signature" {
+                            self.record_verified_update(None);
+                        }
+                        return Err(err);
+                    }
+                };
+                return Ok(DesktopView::AppUpdateChecked { result });
             }
             DesktopAction::DownloadAndInstallUpdate {
                 download_url,
                 expected_sha256,
                 launch_installer,
             } => {
+                let launch = launch_installer.unwrap_or(false);
+                let pinned = self.verified_update_candidate();
+                crate::app_updater::validate_production_update_install(
+                    pinned.as_ref(),
+                    download_url,
+                    expected_sha256,
+                    launch,
+                )?;
                 return Ok(DesktopView::AppUpdateInstalled {
                     result: self.download_and_install_update_impl(
                         download_url,
                         expected_sha256,
-                        launch_installer.unwrap_or(false),
+                        launch,
                     )?,
                 });
             }

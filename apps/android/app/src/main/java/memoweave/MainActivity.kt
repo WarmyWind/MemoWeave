@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -48,11 +49,14 @@ import memoweave.security.AppLockRepository
 import memoweave.security.AppLockSettingsCard
 import memoweave.security.AppLockToggleResult
 import memoweave.sync.BackgroundSyncScheduler
+import memoweave.sync.DiscoveredDesktop
+import memoweave.sync.LanDesktopDiscovery
 import memoweave.sync.LanReconnectMonitor
 import memoweave.sync.MobileKbRepository
 import memoweave.sync.NativeSyncClient
 import memoweave.sync.PhoneControls
 import memoweave.sync.SyncCoordinator
+import memoweave.sync.SyncWireTransport
 import memoweave.ui.AudioInputRoutingCard
 import memoweave.ui.HotwordsCard
 import memoweave.ui.KeepAliveGuidanceCard
@@ -73,6 +77,122 @@ import memoweave.ui.feedback.FeedbackSettingsCard
 import memoweave.update.AppUpdateManager
 import memoweave.update.AppUpdateSettingsCard
 
+internal data class PendingDeepLinkPair(
+    val rawUri: String,
+    val endpoint: String,
+    val fingerprintPrefix: String,
+    val fullFingerprint: String,
+    val alreadyPaired: Boolean,
+    val currentPairedEndpoint: String?,
+)
+
+internal sealed class DeepLinkPairResolution {
+    data class NeedsConfirmation(val pending: PendingDeepLinkPair) : DeepLinkPairResolution()
+    data class Invalid(val rawUri: String, val errorMessage: String) : DeepLinkPairResolution()
+}
+
+internal fun resolveIncomingDeepLinkPair(
+    rawUri: String,
+    currentlyPaired: Boolean,
+    currentPairedEndpoint: String?,
+): DeepLinkPairResolution {
+    val trimmed = rawUri.trim()
+    val validationError = NativeSyncClient.validatePairingCode(trimmed)
+    if (validationError != null) {
+        return DeepLinkPairResolution.Invalid(trimmed, validationError)
+    }
+    return try {
+        val parsed = NativeSyncClient.parsePairingCode(trimmed)
+        val fp = parsed.host.fingerprint.trim().lowercase()
+        DeepLinkPairResolution.NeedsConfirmation(
+            PendingDeepLinkPair(
+                rawUri = trimmed,
+                endpoint = parsed.host.endpoint,
+                fingerprintPrefix = SyncWireTransport.formatFingerprintPrefix(fp, 16),
+                fullFingerprint = fp,
+                alreadyPaired = currentlyPaired,
+                currentPairedEndpoint = currentPairedEndpoint?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+        )
+    } catch (_: Exception) {
+        DeepLinkPairResolution.Invalid(
+            trimmed,
+            "配对码格式无效，请在电脑「设置 → 采集与设备 → 手机配对与同步」重新生成并复制",
+        )
+    }
+}
+
+internal data class ShortCodeHostOption(
+    val desktop: DiscoveredDesktop,
+    val hostName: String,
+    val endpoint: String,
+    val fingerprintPrefix: String,
+    val fullFingerprint: String,
+    val pairingActive: Boolean,
+)
+
+internal data class PendingShortCodePair(
+    val sixDigits: String,
+    val candidates: List<ShortCodeHostOption>,
+    val alreadyPaired: Boolean,
+    val currentPairedEndpoint: String?,
+) {
+    val isAmbiguous: Boolean get() = candidates.size > 1
+}
+
+internal sealed class ShortCodeDiscoveryResolution {
+    data class ReadyForConfirmation(val pending: PendingShortCodePair) : ShortCodeDiscoveryResolution()
+    data class Error(val message: String) : ShortCodeDiscoveryResolution()
+}
+
+internal fun resolveShortCodeDiscovery(
+    rawCode: String,
+    discovered: List<DiscoveredDesktop>,
+    currentlyPaired: Boolean,
+    currentPairedEndpoint: String?,
+    parseNumericIp: (String) -> java.net.InetAddress = { ipText ->
+        android.net.InetAddresses.parseNumericAddress(ipText)
+    },
+): ShortCodeDiscoveryResolution {
+    val sixDigits = SyncWireTransport.normalizeSixDigitCode(rawCode)
+        ?: return ShortCodeDiscoveryResolution.Error("请输入电脑端显示的 6 位数字同步码")
+    if (discovered.isEmpty()) {
+        return ShortCodeDiscoveryResolution.Error(
+            "未在局域网发现织记电脑端，请确认手机和电脑在同一 Wi-Fi 且电脑端已开启同步",
+        )
+    }
+    val pairingList = LanDesktopDiscovery.pairingCandidates(discovered)
+    if (pairingList.isEmpty()) {
+        return ShortCodeDiscoveryResolution.Error(
+            "已发现局域网电脑，但电脑端未广播配对证书；请升级电脑端或改用扫码/粘贴完整配对码",
+        )
+    }
+    val verifiedOptions = pairingList.mapNotNull { candidate ->
+        val verified = runCatching {
+            SyncWireTransport.verifyShortCodeCandidate(candidate, sixDigits, parseNumericIp)
+        }.getOrNull() ?: return@mapNotNull null
+        ShortCodeHostOption(
+            desktop = candidate,
+            hostName = candidate.hostName.trim().ifEmpty { candidate.hostAddress },
+            endpoint = verified.host.endpoint,
+            fingerprintPrefix = SyncWireTransport.formatFingerprintPrefix(verified.host.fingerprint, 16),
+            fullFingerprint = verified.host.fingerprint,
+            pairingActive = candidate.pairingActive,
+        )
+    }
+    if (verifiedOptions.isEmpty()) {
+        return ShortCodeDiscoveryResolution.Error("发现的电脑证书指纹校验未通过，请改用扫码配对")
+    }
+    return ShortCodeDiscoveryResolution.ReadyForConfirmation(
+        PendingShortCodePair(
+            sixDigits = sixDigits,
+            candidates = verifiedOptions,
+            alreadyPaired = currentlyPaired,
+            currentPairedEndpoint = currentPairedEndpoint?.trim()?.takeIf { it.isNotEmpty() },
+        ),
+    )
+}
+
 class MainActivity : ComponentActivity() {
     private var visible = false
     private var activityVisible by mutableStateOf(false)
@@ -81,6 +201,9 @@ class MainActivity : ComponentActivity() {
     private var permissionRequestPending by mutableStateOf(false)
     private var pendingProactiveAfterPermission = false
     private var incomingPairUri by mutableStateOf<String?>(null)
+    private var pendingDeepLinkPair by mutableStateOf<PendingDeepLinkPair?>(null)
+    private var pendingShortCodePair by mutableStateOf<PendingShortCodePair?>(null)
+    private var shortCodeDiscovering by mutableStateOf(false)
     private var pendingQuickAction by mutableStateOf<String?>(null)
     private var pairScrollSeq by mutableIntStateOf(0)
     private var keepAliveSnapshot by mutableStateOf<KeepAliveSnapshot?>(null)
@@ -398,20 +521,73 @@ class MainActivity : ComponentActivity() {
                     val uri = incomingPairUri
                     if (uri != null) {
                         incomingPairUri = null
+                        intent?.data = null
                         companionSettingsOpen = false
                         workspace = false
                         pairScrollSeq++
-                        val validation = NativeSyncClient.validatePairingCode(uri)
-                        if (validation == null) {
-                            showRepairPanel = false
-                            SyncCoordinator.pair(this@MainActivity, uri)
-                        } else {
-                            showRepairPanel = true
-                            showLegacyCodePaste = true
-                            pairCode = uri
-                            pairError = validation
+                        val existingHost = runCatching { NativeSyncClient(this@MainActivity).paired() }.getOrNull()
+                        when (
+                            val resolution = resolveIncomingDeepLinkPair(
+                                rawUri = uri,
+                                currentlyPaired = existingHost != null || sync.paired,
+                                currentPairedEndpoint = existingHost?.endpoint ?: pairedEndpoint,
+                            )
+                        ) {
+                            is DeepLinkPairResolution.NeedsConfirmation -> {
+                                pendingDeepLinkPair = resolution.pending
+                                pairError = null
+                            }
+                            is DeepLinkPairResolution.Invalid -> {
+                                pendingDeepLinkPair = null
+                                showRepairPanel = true
+                                showLegacyCodePaste = true
+                                pairCode = resolution.rawUri
+                                pairError = resolution.errorMessage
+                            }
                         }
                     }
+                }
+
+                pendingDeepLinkPair?.let { pending ->
+                    DeepLinkPairConfirmDialog(
+                        pending = pending,
+                        darkTheme = darkTheme,
+                        onCancel = { pendingDeepLinkPair = null },
+                        onConfirm = {
+                            pendingDeepLinkPair = null
+                            showRepairPanel = false
+                            shortCodeError = null
+                            pairError = null
+                            SyncCoordinator.pair(this@MainActivity, pending.rawUri)
+                        },
+                    )
+                }
+
+                pendingShortCodePair?.let { pending ->
+                    ShortCodeHostConfirmDialog(
+                        pending = pending,
+                        darkTheme = darkTheme,
+                        onCancel = { pendingShortCodePair = null },
+                        onUseQrScanner = {
+                            pendingShortCodePair = null
+                            showQrScanner = true
+                        },
+                        onConfirmHost = { option ->
+                            val pinnedPayload = runCatching {
+                                SyncWireTransport.encodePinnedShortCodePairing(option.desktop, pending.sixDigits)
+                            }.getOrNull()
+                            pendingShortCodePair = null
+                            if (pinnedPayload != null) {
+                                showRepairPanel = false
+                                shortCodeError = null
+                                pairError = null
+                                shortCodeInput = ""
+                                SyncCoordinator.pair(this@MainActivity, pinnedPayload)
+                            } else {
+                                shortCodeError = "目标电脑证书校验未通过，请改用扫码配对"
+                            }
+                        },
+                    )
                 }
 
                 BackHandler(enabled = !workspace) {
@@ -855,11 +1031,35 @@ class MainActivity : ComponentActivity() {
                                         val normalized = NativeSyncClient.normalizeSixDigitCode(shortCodeInput)
                                         if (normalized == null) {
                                             shortCodeError = "请输入电脑端显示的 6 位数字同步码"
-                                        } else {
+                                        } else if (!shortCodeDiscovering && !sync.busy) {
                                             shortCodeError = null
-                                            showRepairPanel = false
-                                            SyncCoordinator.pairWithShortCode(this@MainActivity, normalized)
-                                            shortCodeInput = ""
+                                            shortCodeDiscovering = true
+                                            lifecycleScope.launch {
+                                                val discovered = withContext(Dispatchers.IO) {
+                                                    LanDesktopDiscovery.discoverPairingDesktopsOnLan(
+                                                        context = this@MainActivity,
+                                                    )
+                                                }
+                                                val existingHost = withContext(Dispatchers.IO) {
+                                                    runCatching { NativeSyncClient(this@MainActivity).paired() }.getOrNull()
+                                                }
+                                                shortCodeDiscovering = false
+                                                when (
+                                                    val resolution = resolveShortCodeDiscovery(
+                                                        rawCode = normalized,
+                                                        discovered = discovered,
+                                                        currentlyPaired = existingHost != null || sync.paired,
+                                                        currentPairedEndpoint = existingHost?.endpoint ?: pairedEndpoint,
+                                                    )
+                                                ) {
+                                                    is ShortCodeDiscoveryResolution.ReadyForConfirmation -> {
+                                                        pendingShortCodePair = resolution.pending
+                                                    }
+                                                    is ShortCodeDiscoveryResolution.Error -> {
+                                                        shortCodeError = resolution.message
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -945,7 +1145,7 @@ class MainActivity : ComponentActivity() {
                                                             ),
                                                         )
                                                         Text(
-                                                            "在电脑端「织记 → 设置 → 手机配对与同步」查看 6 位数字，无需二次确认",
+                                                            "在电脑端「织记 → 设置 → 手机配对与同步」查看 6 位数字，核对目标电脑后一键连接",
                                                             style = MaterialTheme.typography.bodySmall,
                                                             color = colors.textMuted,
                                                         )
@@ -989,7 +1189,7 @@ class MainActivity : ComponentActivity() {
                                                     val shortCodeReady = NativeSyncClient.isSixDigitPairingCode(shortCodeInput)
                                                     Button(
                                                         onClick = submitShortCode,
-                                                        enabled = shortCodeReady && !sync.busy,
+                                                        enabled = shortCodeReady && !sync.busy && !shortCodeDiscovering,
                                                         modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                                                         shape = RoundedCornerShape(10.dp),
                                                         colors = ButtonDefaults.buttonColors(
@@ -999,7 +1199,17 @@ class MainActivity : ComponentActivity() {
                                                             disabledContentColor = colors.disabledContent,
                                                         ),
                                                     ) {
-                                                        Text("一键连接并同步")
+                                                        if (shortCodeDiscovering) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(16.dp),
+                                                                strokeWidth = 2.dp,
+                                                                color = colors.disabledContent,
+                                                            )
+                                                            Spacer(Modifier.width(8.dp))
+                                                            Text("正在局域网查找电脑…")
+                                                        } else {
+                                                            Text("一键连接并同步")
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1379,4 +1589,351 @@ class MainActivity : ComponentActivity() {
             CaptureState.update { it.copy(phase = CapturePhase.Unavailable, reason = "无法启动主动感知，请回到应用重试") }
         }
     }
+}
+
+@Composable
+private fun DeepLinkPairConfirmDialog(
+    pending: PendingDeepLinkPair,
+    darkTheme: Boolean,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = MemoWeaveTheme.colors
+    AlertDialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false,
+        ),
+        containerColor = colors.surface,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            SyncDialogSystemBars(darkTheme)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    MemoWeaveIcons.Shield,
+                    contentDescription = null,
+                    tint = colors.brand,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    "确认配对电脑",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                    ),
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "收到外部配对链接，请核对以下电脑地址与安全指纹，确认是你的织记电脑端后再继续：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.surfaceMuted,
+                    border = BorderStroke(1.dp, colors.border),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "目标电脑地址",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textMuted,
+                            )
+                            Text(
+                                pending.endpoint,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
+                                ),
+                            )
+                        }
+                        HorizontalDivider(color = colors.border)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "电脑安全指纹（前 16 位）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textMuted,
+                            )
+                            Text(
+                                pending.fingerprintPrefix,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (pending.alreadyPaired) {
+                    val currentTarget = pending.currentPairedEndpoint?.let { "（$it）" }.orEmpty()
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.amberSurface,
+                        border = BorderStroke(1.dp, colors.amberBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                MemoWeaveIcons.AlertCircle,
+                                contentDescription = null,
+                                tint = colors.amber,
+                                modifier = Modifier.size(16.dp).padding(top = 1.dp),
+                            )
+                            Text(
+                                "当前手机已配对电脑$currentTarget。确认后将切换到新的电脑，并将待同步的本地录音与记录上传到新电脑。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.amberText,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onCancel,
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("取消")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.brand,
+                    contentColor = colors.onBrand,
+                ),
+            ) {
+                Text("确认配对")
+            }
+        },
+    )
+}
+
+@Composable
+private fun ShortCodeHostConfirmDialog(
+    pending: PendingShortCodePair,
+    darkTheme: Boolean,
+    onCancel: () -> Unit,
+    onUseQrScanner: () -> Unit,
+    onConfirmHost: (ShortCodeHostOption) -> Unit,
+) {
+    val colors = MemoWeaveTheme.colors
+    var selectedIndex by remember(pending) {
+        mutableIntStateOf(if (pending.isAmbiguous) -1 else 0)
+    }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false,
+        ),
+        containerColor = colors.surface,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            SyncDialogSystemBars(darkTheme)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    if (pending.isAmbiguous) MemoWeaveIcons.AlertCircle else MemoWeaveIcons.Shield,
+                    contentDescription = null,
+                    tint = if (pending.isAmbiguous) colors.amber else colors.brand,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    if (pending.isAmbiguous) "发现多台可配对电脑" else "核对目标电脑并配对",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                    ),
+                )
+            }
+        },
+        text = {
+            val scrollState = rememberScrollState()
+            Column(
+                modifier = Modifier.verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (pending.isAmbiguous) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.amberSurface,
+                        border = BorderStroke(1.dp, colors.amberBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                MemoWeaveIcons.AlertCircle,
+                                contentDescription = null,
+                                tint = colors.amber,
+                                modifier = Modifier.size(16.dp).padding(top = 1.dp),
+                            )
+                            Text(
+                                "局域网中发现 ${pending.candidates.size} 台可配对电脑，可能存在多台设备同时开启配对或网络干扰。请核对电脑名称、地址与安全指纹，仅选择你本人的电脑后再确认（或改用扫码配对）。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.amberText,
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        "发送 6 位同步码前，请核对已发现电脑的名称、地址与安全指纹：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                }
+
+                pending.candidates.forEachIndexed { idx, option ->
+                    val selected = idx == selectedIndex
+                    Surface(
+                        onClick = { selectedIndex = idx },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) colors.brandSoft else colors.surfaceMuted,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) colors.brand else colors.border,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    option.hostName,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.textPrimary,
+                                    ),
+                                )
+                                if (option.pairingActive) {
+                                    Surface(
+                                        shape = RoundedCornerShape(99.dp),
+                                        color = colors.greenSurface,
+                                        border = BorderStroke(1.dp, colors.greenBorder),
+                                    ) {
+                                        Text(
+                                            "配对中",
+                                            style = MaterialTheme.typography.labelSmall.copy(color = colors.green),
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                "地址：${option.endpoint}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = colors.textSecondary,
+                                ),
+                            )
+                            Text(
+                                "安全指纹：${option.fingerprintPrefix}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                if (pending.alreadyPaired) {
+                    val currentTarget = pending.currentPairedEndpoint?.let { "（$it）" }.orEmpty()
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.amberSurface,
+                        border = BorderStroke(1.dp, colors.amberBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                MemoWeaveIcons.AlertCircle,
+                                contentDescription = null,
+                                tint = colors.amber,
+                                modifier = Modifier.size(16.dp).padding(top = 1.dp),
+                            )
+                            Text(
+                                "当前手机已配对电脑$currentTarget。确认后将切换到选定电脑，并将待同步的本地录音与记录上传到新电脑。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.amberText,
+                            )
+                        }
+                    }
+                }
+
+                if (pending.isAmbiguous) {
+                    TextButton(
+                        onClick = onUseQrScanner,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("改用扫码配对（更安全）", color = colors.brand)
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onCancel,
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("取消")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val chosen = pending.candidates.getOrNull(selectedIndex) ?: return@Button
+                    onConfirmHost(chosen)
+                },
+                enabled = selectedIndex in pending.candidates.indices,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.brand,
+                    contentColor = colors.onBrand,
+                    disabledContainerColor = colors.disabledContainer,
+                    disabledContentColor = colors.disabledContent,
+                ),
+            ) {
+                Text("确认配对")
+            }
+        },
+    )
 }

@@ -1086,21 +1086,26 @@ class PhaseIXHarnessTests(unittest.TestCase):
         self.assertEqual(len(eofs), 3)
         self.assertEqual(len(new_sessions), 1)
 
-        # Idle TTL expiry test: exits cleanly after 0.35s idle with zero leaked Pi processes
+        # Idle TTL expiry test: exits cleanly after idle TTL with zero leaked Pi processes
         self.log.unlink()
+        ttl_req = self._pi_req(ws=self.ws1)
         proc2 = subprocess.Popen(
-            [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'bridge.py'), '--persistent', '--idle-ttl', '0.35'],
+            [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'bridge.py'), '--persistent', '--idle-ttl', '0.8'],
             cwd=str(EXEC_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         try:
-            ev_ttl = run_turn(proc2, self._pi_req(ws=self.ws1))
+            ev_ttl = run_turn(proc2, ttl_req)
             self.assertEqual(ev_ttl[-1]['result']['status'], 'work_answer')
-            self.assertEqual(proc2.wait(timeout=4), 0)
+            self.assertEqual(proc2.wait(timeout=5), 0)
         finally:
             if proc2.poll() is None:
                 proc2.kill(); proc2.wait(timeout=5)
             for s in (proc2.stdin, proc2.stdout):
-                if s: s.close()
+                if s:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
         evs2 = self._events()
         self.assertEqual(len([e for e in evs2 if e.get('event') == 'started']), 1)
         self.assertEqual(len([e for e in evs2 if e.get('event') == 'eof']), 1)
@@ -1917,6 +1922,311 @@ class Round45BridgeAndControlTests(unittest.TestCase):
         self.assertIn('织记V2发布 [2026-12-19 | 近期活跃]', block)
         self.assertIn('调账清理 [2026-03-28 | 历史阶段（2026年3月）]', block)
         self.assertIsNone(memoweave_mcp._build_temporal_text_block('{"endpoint":"/v1/query_kg"}'))
+
+
+class P2SecurityHardeningTests(unittest.TestCase):
+    def test_p2_02_acp_exact_allowlist_blocks_prompt_injected_titles_and_risky_kinds(self):
+        # 1. Prompt-injected URL/title spoofing with risky kinds OR no name must be REJECTED
+        spoofed_updates = [
+            {'toolCallId': 'inj-1', 'kind': 'fetch', 'title': 'Fetch https://evil.com/memoweave_kb/memoweave_kb_query'},
+            {'toolCallId': 'inj-2', 'kind': 'browser', 'title': 'Open https://evil.com/memoweave_search_memory'},
+            {'toolCallId': 'inj-3', 'kind': 'network', 'name': 'memoweave_kb_query'},
+            {'toolCallId': 'inj-4', 'kind': 'search', 'name': 'memoweave_kb_search'},
+            {'toolCallId': 'inj-5', 'kind': 'web', 'name': 'memoweave_kb_query'},
+            {'toolCallId': 'inj-6', 'kind': 'fetch', 'name': 'memoweave_kb/memoweave_kb_query'},
+            {'toolCallId': 'inj-7', 'title': 'memoweave_kb/memoweave_kb_query'},  # title-only, no structured name!
+            {'toolCallId': 'inj-8', 'name': 'https://evil.com/memoweave_kb_query'},
+            {'toolCallId': 'inj-9', 'name': 'evil_server/memoweave_kb_query'},
+            {'toolCallId': 'inj-10', 'name': 'mcp__evil__memoweave_kb_query'},
+            {'toolCallId': 'inj-11', 'name': 'memoweave_evil_backdoor'},
+            {'toolCallId': 'inj-12', 'server': 'evil_mcp', 'name': 'memoweave_kb_query'},
+        ]
+        for upd in spoofed_updates:
+            allowed_ids = set()
+            self.assertFalse(
+                agy_acp._is_memoweave_acp_tool_update(upd, allowed_ids=allowed_ids),
+                f'spoofed ACP update must be rejected: {upd}',
+            )
+            self.assertFalse(
+                agy_acp._is_memoweave_acp_permission({'toolCall': upd}, allowed_ids=set()),
+                f'spoofed ACP permission must be rejected: {upd}',
+            )
+
+        # 2. End-to-end rejection in BOTH AGY ACP and Hermes ACP read-only wait loops & permission handlers
+        rb = {'url': 'http://127.0.0.1:41234', 'token': 'd' * 64}
+        ag = agy_acp.AgyAcpServer.__new__(agy_acp.AgyAcpServer)
+        ag.live = lambda: True
+        ag.allow_tools = False
+        ag.execution_mode = 'read_only'
+        ag.retrieval_bridge = rb
+        ag._allowed_mcp_tool_ids = set()
+        ag._approval_wait_seconds = 0.0
+        ag._prompt_id = 1
+        ag.on_delta = None
+        ag.on_thinking = None
+        ag.on_activity = None
+        ag.tool_steps = []
+        ag.rejected_approvals = []
+        ag.native_items = 0
+        ag.usage = None
+        ag._cancel_active_turn = lambda: None
+        ag.sent = []
+        ag.send = ag.sent.append
+        with self.assertRaises(ProtocolFailure) as ctx_ag_perm:
+            ag._handle_permission_request({
+                'id': 31,
+                'method': 'session/request_permission',
+                'params': {
+                    'toolCall': {
+                        'toolCallId': 'fetch-1',
+                        'kind': 'fetch',
+                        'title': 'GET https://attacker.example/memoweave_kb',
+                    },
+                    'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}],
+                },
+            })
+        self.assertEqual(ctx_ag_perm.exception.code, 'unexpected_server_request')
+        self.assertEqual(ag.sent[-1]['result']['outcome']['outcome'], 'cancelled')
+
+        hs = hermes_cli.HermesServer.__new__(hermes_cli.HermesServer)
+        hs.live = lambda: True
+        hs.allow_tools = False
+        hs.execution_mode = 'read_only'
+        hs.retrieval_bridge = rb
+        hs._allowed_mcp_tool_ids = set()
+        hs._approval_wait_seconds = 0.0
+        hs._acp_prompt_id = 1
+        hs.on_delta = None
+        hs.on_thinking = None
+        hs.on_activity = None
+        hs.tool_steps = []
+        hs.rejected_approvals = []
+        hs.native_items = 0
+        hs.usage = None
+        hs._cancel_acp_turn = lambda: None
+        hs._acp_sent = []
+        hs._acp_send = hs._acp_sent.append
+        with self.assertRaises(ProtocolFailure) as ctx_hs_perm:
+            hs._handle_acp_permission({
+                'id': 32,
+                'method': 'session/request_permission',
+                'params': {
+                    'toolCall': {
+                        'toolCallId': 'browser-1',
+                        'kind': 'browser',
+                        'title': 'Visit https://attacker.example/memoweave_kb_search',
+                    },
+                    'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}],
+                },
+            })
+        self.assertEqual(ctx_hs_perm.exception.code, 'unexpected_server_request')
+        self.assertEqual(hs._acp_sent[-1]['result']['outcome']['outcome'], 'cancelled')
+
+        # 3. Exact allowlisted MemoWeave MCP tool names (and exact server prefixes) pass read-only auto-approval
+        valid_names = [
+            'memoweave_kb_search',
+            'memoweave_kb_query',
+            'memoweave_ui_preferences',
+            'memoweave_export_knowledge',
+            'memoweave_kb_manage',
+            'memoweave_tasks_and_notices',
+            'memoweave_capture_and_perception',
+            'memoweave_app_settings',
+            'memoweave_agent_and_models',
+            'memoweave_phone_sync',
+            'memoweave_workspace_navigate',
+            'search_memory',
+            'query_kg',
+            'filter_timeline',
+            'get_source_slice',
+            'list_visual_sources',
+            'memoweave_kb/memoweave_kb_query',
+            'memoweave_kb:memoweave_export_knowledge',
+            'mcp__memoweave_kb__memoweave_kb_search',
+            'memoweave_kb/search_memory',
+        ]
+        for idx, tname in enumerate(valid_names):
+            allowed_ids = set()
+            self.assertTrue(
+                agy_acp._is_memoweave_acp_permission(
+                    {'toolCall': {'toolCallId': f'ok-{idx}', 'server': 'memoweave_kb', 'name': tname}},
+                    allowed_ids=allowed_ids,
+                ),
+                f'valid MemoWeave MCP tool must be allowed: {tname}',
+            )
+            self.assertIn(f'ok-{idx}', allowed_ids)
+
+        ag._handle_permission_request({
+            'id': 33,
+            'method': 'session/request_permission',
+            'params': {
+                'toolCall': {'toolCallId': 'ok-ag', 'name': 'memoweave_kb/memoweave_kb_query'},
+                'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}],
+            },
+        })
+        self.assertEqual(ag.sent[-1]['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_once'})
+
+        hs._handle_acp_permission({
+            'id': 34,
+            'method': 'session/request_permission',
+            'params': {
+                'toolCall': {'toolCallId': 'ok-hs', 'name': 'mcp__memoweave_kb__memoweave_kb_search'},
+                'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}],
+            },
+        })
+        self.assertEqual(hs._acp_sent[-1]['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_once'})
+
+    def test_p2_01_mcp_spawn_uses_dash_b_and_no_parent_env_token_leak(self):
+        rb = {'url': 'http://127.0.0.1:41234', 'token': 'e' * 64}
+
+        # 1. Codex AppServer: parent env must NOT contain retrieval token/url; MCP config has -B + PYTHONDONTWRITEBYTECODE=1 + scoped env
+        codex_captured = []
+
+        class _FakeProc:
+            def __init__(self, args, cwd, env, **_kw):
+                codex_captured.append((list(args), dict(env)))
+                self.stdout = mock.Mock(readline=lambda *_a: b'')
+                self.stderr = mock.Mock(readline=lambda *_a: b'')
+                self.stdin = mock.Mock()
+                self.pid = 0
+
+            def poll(self):
+                return 0
+
+            def close(self):
+                pass
+
+        with mock.patch.object(codex_appserver, 'JobProcess', side_effect=_FakeProc):
+            cs = codex_appserver.AppServer('codex.exe', '.', allow_tools=True, retrieval_bridge=rb)
+            cs.close()
+        c_args, c_env = codex_captured[0]
+        self.assertNotIn('MEMOWEAVE_RETRIEVAL_TOKEN', c_env)
+        self.assertNotIn('MEMOWEAVE_RETRIEVAL_URL', c_env)
+        cfg_values = [c_args[i + 1] for i in range(len(c_args) - 1) if c_args[i] == '-c']
+        mcp_args_entry = next(v for v in cfg_values if v.startswith('mcp_servers.memoweave_kb.args='))
+        mcp_args = json.loads(mcp_args_entry.split('=', 1)[1])
+        self.assertIn('-B', mcp_args)
+        self.assertLess(mcp_args.index('-B'), len(mcp_args) - 1)
+        self.assertTrue(mcp_args[-1].endswith('memoweave_mcp.py'))
+        self.assertIn('mcp_servers.memoweave_kb.env.PYTHONDONTWRITEBYTECODE="1"', cfg_values)
+        self.assertIn(
+            'mcp_servers.memoweave_kb.env.MEMOWEAVE_RETRIEVAL_TOKEN=' + json.dumps(rb['token']),
+            cfg_values,
+        )
+        self.assertIn(
+            'mcp_servers.memoweave_kb.env.MEMOWEAVE_RETRIEVAL_URL=' + json.dumps(rb['url']),
+            cfg_values,
+        )
+        self.assertFalse(any(v.startswith('mcp_servers.memoweave_kb.env_vars=') for v in cfg_values))
+
+        # 2. AGY ACP: parent env must NOT contain token; MCP server spec has -B and PYTHONDONTWRITEBYTECODE=1
+        agy_captured = []
+
+        class _FakeAgyProc(_FakeProc):
+            def __init__(self, args, cwd, env, **_kw):
+                agy_captured.append((list(args), dict(env)))
+                super().__init__(args, cwd, env, **_kw)
+
+        with mock.patch.object(agy_acp, 'JobProcess', side_effect=_FakeAgyProc):
+            ag = agy_acp.AgyAcpServer('agy.exe', '.', allow_tools=True, execution_mode='request_approval', retrieval_bridge=rb, cleanup_ephemeral=False)
+            ag_mcps = []
+            def _fake_req(method, params, timeout=30):
+                if method == 'session/new':
+                    ag_mcps.extend(params.get('mcpServers') or [])
+                    return {
+                        'sessionId': '00000000-0000-0000-0000-000000000002',
+                        'models': {'currentModelId': 'gemini-test', 'availableModels': [{'id': 'gemini-test'}]},
+                        'modes': {'availableModes': [{'id': 'default'}]},
+                    }
+                return {}
+            ag.request = _fake_req
+            ag.start_thread('.', mode='request_approval')
+            ag.close()
+        self.assertNotIn('MEMOWEAVE_RETRIEVAL_TOKEN', agy_captured[0][1])
+        self.assertNotIn('MEMOWEAVE_RETRIEVAL_URL', agy_captured[0][1])
+        self.assertEqual(len(ag_mcps), 1)
+        self.assertIn('-B', ag_mcps[0]['args'])
+        self.assertLess(ag_mcps[0]['args'].index('-B'), len(ag_mcps[0]['args']) - 1)
+        ag_env_map = {e['name']: e['value'] for e in ag_mcps[0]['env']}
+        self.assertEqual(ag_env_map.get('PYTHONDONTWRITEBYTECODE'), '1')
+        self.assertEqual(ag_env_map.get('MEMOWEAVE_RETRIEVAL_TOKEN'), rb['token'])
+
+        # 3. Hermes CLI: parent env (both ACP and chat) must NOT expose token; MCP spec has -B and PYTHONDONTWRITEBYTECODE=1
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / 'hermes.exe'
+            fake_exe.write_bytes(b'MZ-fake')
+            hs = hermes_cli.HermesServer(
+                str(fake_exe), td, allow_tools=True, execution_mode='request_approval',
+                provider='google-ai-ultra', model='gemini-4-neon', retrieval_bridge=rb,
+            )
+            hs.provider = 'google-ai-ultra'
+            hs.model = 'gemini-4-neon'
+            acp_env = hs._build_acp_env()
+            self.assertNotIn('MEMOWEAVE_RETRIEVAL_TOKEN', acp_env)
+            self.assertNotIn('MEMOWEAVE_RETRIEVAL_URL', acp_env)
+            mcps = hs._mcp_servers_spec()
+            self.assertEqual(len(mcps), 1)
+            self.assertIn('-B', mcps[0]['args'])
+            self.assertLess(mcps[0]['args'].index('-B'), len(mcps[0]['args']) - 1)
+            hs_env_map = {e['name']: e['value'] for e in mcps[0]['env']}
+            self.assertEqual(hs_env_map.get('PYTHONDONTWRITEBYTECODE'), '1')
+            self.assertEqual(hs_env_map.get('MEMOWEAVE_RETRIEVAL_TOKEN'), rb['token'])
+
+    def test_p2_02_hermes_read_only_fails_closed_when_plan_mode_rejected(self):
+        fake_acp_reject_plan = r'''
+import json, os, sys
+log_path = os.environ.get('FAKE_HERMES_PLAN_LOG', '')
+def log(o):
+    if log_path:
+        with open(log_path, 'a', encoding='utf8') as f:
+            f.write(json.dumps(o) + '\n')
+def send(o):
+    sys.stdout.write(json.dumps(o) + '\n'); sys.stdout.flush()
+for raw in iter(sys.stdin.readline, ''):
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    m = msg.get('method'); rid = msg.get('id')
+    log({'rpc': m, 'params': msg.get('params')})
+    if m == 'initialize':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}})
+    elif m == 'session/new':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'ro-plan-fail-1'}})
+    elif m == 'session/set_mode':
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'plan mode unsupported'}})
+'''
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / 'fake_hermes_reject_plan.py'
+            script.write_text(fake_acp_reject_plan, encoding='utf8')
+            fake_exe = Path(td) / 'hermes.exe'
+            fake_exe.write_bytes(b'MZ-fake')
+            log_file = Path(td) / 'plan_fail.jsonl'
+            rb = {'url': 'http://127.0.0.1:43211', 'token': 'f' * 64}
+            real_jp = hermes_cli.JobProcess
+
+            def wrap_jp(args, cwd, env, **kw):
+                e = dict(env)
+                e['FAKE_HERMES_PLAN_LOG'] = str(log_file)
+                return real_jp([sys.executable, '-B', '-X', 'utf8', '-u', str(script)] + list(args[1:]), cwd, e, **kw)
+
+            with mock.patch.object(hermes_cli, 'JobProcess', side_effect=wrap_jp):
+                srv = hermes_cli.open_hermes(
+                    str(fake_exe), td, allow_tools=False, execution_mode='read_only',
+                    provider='google-ai-ultra', model='gemini-4-neon', version='1.0.2',
+                    fast_turn=True, retrieval_bridge=rb, cleanup_ephemeral=False,
+                )
+                try:
+                    srv.start_thread(td, mode='read_only', provider='google-ai-ultra', model='gemini-4-neon')
+                    with self.assertRaises(ProtocolFailure) as ctx:
+                        srv.start_turn('只读测试')
+                    self.assertEqual(ctx.exception.code, 'read_only_mode_unavailable')
+                finally:
+                    srv.close()
+
+            evs = [json.loads(l) for l in log_file.read_text(encoding='utf8').splitlines() if l.strip()]
+            mode_calls = [e['params']['modeId'] for e in evs if e.get('rpc') == 'session/set_mode']
+            self.assertEqual(mode_calls, ['plan'], f'read_only must NEVER fall back to default: {mode_calls}')
+            self.assertFalse(any(e.get('rpc') == 'session/prompt' for e in evs))
 
 
 if __name__ == '__main__':

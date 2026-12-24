@@ -22,8 +22,37 @@ export interface BuiltGraphSvg {
   height: number;
 }
 
-function escapeXml(value: string): string {
-  return value
+const XML_ILLEGAL_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+
+function stripUnpairedSurrogates(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          out += value[i] + value[i + 1];
+          i += 1;
+          continue;
+        }
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    out += value[i];
+  }
+  return out;
+}
+
+function sanitizeXmlText(value: string): string {
+  return stripUnpairedSurrogates(value.replace(XML_ILLEGAL_CONTROL_RE, ''));
+}
+
+export function escapeXml(value: string): string {
+  return sanitizeXmlText(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -32,8 +61,9 @@ function escapeXml(value: string): string {
 }
 
 function truncateChars(value: string, maxChars: number): string {
-  const chars = Array.from(value.trim());
-  if (chars.length <= maxChars) return value.trim();
+  const clean = sanitizeXmlText(value).trim();
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join('')}…`;
 }
 

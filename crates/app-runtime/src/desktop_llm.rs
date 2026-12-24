@@ -19,6 +19,16 @@ use std::{
     },
     time::Instant,
 };
+fn is_oauth_in_flight(state: PiOauthState) -> bool {
+    matches!(
+        state,
+        PiOauthState::Starting
+            | PiOauthState::AwaitingUser
+            | PiOauthState::AwaitingInput
+            | PiOauthState::Exchanging
+    )
+}
+
 pub struct DesktopLlm {
     store: Option<Arc<LlmSettingsStore>>,
     probe_doc: Option<memoweave_storage::ProtectedDocument>,
@@ -27,6 +37,9 @@ pub struct DesktopLlm {
     busy: AtomicBool,
     last_probe: Mutex<Option<(u64, LlmProbeResult)>>,
     oauth: Arc<PiOauthManager>,
+    oauth_active: Arc<AtomicBool>,
+    #[cfg(test)]
+    oauth_stop_spawns: std::sync::atomic::AtomicU64,
     catalog_cache: Mutex<Option<Value>>,
 }
 fn failed() -> UiError {
@@ -74,6 +87,15 @@ impl DesktopLlm {
             .as_ref()
             .and_then(|doc| doc.read().ok().flatten())
             .and_then(|bytes| serde_json::from_slice::<(u64, LlmProbeResult)>(&bytes).ok());
+        let oauth = Arc::new(PiOauthManager::new());
+        let oauth_active = Arc::new(AtomicBool::new(false));
+        {
+            let oauth_ref = oauth.clone();
+            let flag = oauth_active.clone();
+            oauth.set_on_change(Arc::new(move || {
+                flag.store(is_oauth_in_flight(oauth_ref.status().status), Ordering::Release);
+            }));
+        }
         Self {
             store,
             probe_doc,
@@ -81,7 +103,10 @@ impl DesktopLlm {
             active: Mutex::new(None),
             busy: AtomicBool::new(false),
             last_probe: Mutex::new(persisted_probe),
-            oauth: Arc::new(PiOauthManager::new()),
+            oauth,
+            oauth_active,
+            #[cfg(test)]
+            oauth_stop_spawns: std::sync::atomic::AtomicU64::new(0),
             catalog_cache: Mutex::new(None),
         }
     }
@@ -207,10 +232,18 @@ impl DesktopLlm {
         {
             signal.store(true, Ordering::Release);
         }
-        let oauth = self.oauth.clone();
-        std::thread::spawn(move || {
-            let _ = oauth.cancel(None);
-        });
+        if self.oauth_active.swap(false, Ordering::AcqRel) {
+            #[cfg(test)]
+            self.oauth_stop_spawns.fetch_add(1, Ordering::Relaxed);
+            let oauth = self.oauth.clone();
+            let oauth_active = self.oauth_active.clone();
+            let _ = std::thread::Builder::new()
+                .name("llm-oauth-stop".into())
+                .spawn(move || {
+                    let status = oauth.cancel(None);
+                    oauth_active.store(is_oauth_in_flight(status.status), Ordering::Release);
+                });
+        }
     }
     pub(crate) fn control_quiescent(&self) -> bool {
         !self.busy.load(Ordering::Acquire)
@@ -284,7 +317,12 @@ impl DesktopLlm {
         })
     }
     pub fn set_oauth_change_handler(&self, cb: Arc<dyn Fn() + Send + Sync>) {
-        self.oauth.set_on_change(cb);
+        let oauth = self.oauth.clone();
+        let oauth_active = self.oauth_active.clone();
+        self.oauth.set_on_change(Arc::new(move || {
+            oauth_active.store(is_oauth_in_flight(oauth.status().status), Ordering::Release);
+            cb();
+        }));
     }
     pub fn start_oauth_login(
         &self,
@@ -293,24 +331,54 @@ impl DesktopLlm {
     ) -> Result<PiOauthStatus, UiError> {
         let runtime = self.runtime()?;
         let store = self.shared_store()?;
-        self.oauth
-            .start(&runtime, store, provider, options)
-            .map_err(config_error)
+        self.oauth_active.store(true, Ordering::Release);
+        match self.oauth.start(&runtime, store, provider, options) {
+            Ok(status) => {
+                self.oauth_active
+                    .store(is_oauth_in_flight(status.status), Ordering::Release);
+                Ok(status)
+            }
+            Err(err) => {
+                self.oauth_active.store(
+                    is_oauth_in_flight(self.oauth.status().status),
+                    Ordering::Release,
+                );
+                Err(config_error(err))
+            }
+        }
     }
     pub fn oauth_status(&self) -> PiOauthStatus {
-        self.oauth.status()
+        let status = self.oauth.status();
+        self.oauth_active
+            .store(is_oauth_in_flight(status.status), Ordering::Release);
+        status
     }
     pub fn submit_oauth_input(
         &self,
         session_id: &str,
         value: &str,
     ) -> Result<PiOauthStatus, UiError> {
-        self.oauth
-            .submit_input(session_id, value)
-            .map_err(config_error)
+        let res = self.oauth.submit_input(session_id, value);
+        match res {
+            Ok(status) => {
+                self.oauth_active
+                    .store(is_oauth_in_flight(status.status), Ordering::Release);
+                Ok(status)
+            }
+            Err(err) => {
+                self.oauth_active.store(
+                    is_oauth_in_flight(self.oauth.status().status),
+                    Ordering::Release,
+                );
+                Err(config_error(err))
+            }
+        }
     }
     pub fn cancel_oauth_login(&self, session_id: Option<&str>) -> PiOauthStatus {
-        self.oauth.cancel(session_id)
+        let status = self.oauth.cancel(session_id);
+        self.oauth_active
+            .store(is_oauth_in_flight(status.status), Ordering::Release);
+        status
     }
     pub fn logout_provider(&self, provider: &str) -> Result<LlmSettings, UiError> {
         let saved = self.store()?.logout_provider(provider).map_err(config_error)?;
@@ -335,20 +403,33 @@ impl DesktopLlm {
         max_tokens: Option<u32>,
         cancel: &AtomicBool,
     ) -> Result<AnalyzeImageResult, AnalyzeImageError> {
+        let is_cancelled = || cancel.load(Ordering::Acquire);
+        self.analyze_image_with_cancel(image_path, prompt, max_tokens, &is_cancelled)
+    }
+
+    pub(crate) fn analyze_image_with_cancel(
+        &self,
+        image_path: &Path,
+        prompt: &str,
+        max_tokens: Option<u32>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<AnalyzeImageResult, AnalyzeImageError> {
+        if is_cancelled() {
+            return Err(AnalyzeImageError::Pi(PiError::Cancelled));
+        }
         let runtime = self.runtime().map_err(|_| AnalyzeImageError::Unavailable)?;
         let store = self.store().map_err(|_| AnalyzeImageError::Unavailable)?;
         let revision = store
             .snapshot()
             .map_err(|_| AnalyzeImageError::Unavailable)?
             .revision;
-        let is_cancelled = || cancel.load(Ordering::Acquire);
         let mut process = PiProcess::open(
             &runtime,
             store,
             revision,
             RunId::new(),
             &json!([]),
-            &is_cancelled,
+            is_cancelled,
         )
         .map_err(|e| match e {
             PiError::Unavailable => AnalyzeImageError::Unavailable,
@@ -357,7 +438,7 @@ impl DesktopLlm {
         if let Some(handler) = self.oauth_refresh_handler() {
             process.set_oauth_refresh_handler(handler);
         }
-        process.analyze_image(image_path, prompt, max_tokens, &is_cancelled)
+        process.analyze_image(image_path, prompt, max_tokens, is_cancelled)
     }
 
     /// Runs a single bounded read-only text completion (0 tools, max 1 model request) using the
@@ -468,5 +549,30 @@ pub fn open_external_url(url: &str) -> Result<bool, UiError> {
     #[cfg(not(windows))]
     {
         Err(error("open_url_failed", "当前平台暂不支持打开外部链接。"))
+    }
+}
+
+#[cfg(test)]
+mod global_stop_tests {
+    use super::*;
+
+    #[test]
+    fn request_global_stop_skips_thread_spawn_when_no_oauth_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::open(dir.path()).unwrap();
+        let llm = DesktopLlm::new(&profile, Arc::new(AtomicBool::new(false)));
+
+        // Repeated 35ms exit-poll / Emergency Stop calls when no OAuth is active must spawn 0 threads.
+        for _ in 0..50 {
+            llm.request_global_stop();
+        }
+        assert_eq!(llm.oauth_stop_spawns.load(Ordering::Relaxed), 0);
+
+        // When an OAuth session is marked active, exactly 1 cancel thread is spawned across repeated polls.
+        llm.oauth_active.store(true, Ordering::Release);
+        for _ in 0..50 {
+            llm.request_global_stop();
+        }
+        assert_eq!(llm.oauth_stop_spawns.load(Ordering::Relaxed), 1);
     }
 }

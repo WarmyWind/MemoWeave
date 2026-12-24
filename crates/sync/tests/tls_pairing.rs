@@ -548,17 +548,36 @@ fn primary_host_auto_approve_binds_via_short_code_and_tracks_pairing_active() {
     assert!(host.is_pairing_active());
     assert!(probe());
 
+    // 1. 6-digit short code MUST NOT silently auto-approve: it requires explicit host confirmation
+    //    with a deterministic 6-digit SAS code (MITM hardening against unauthenticated UDP discovery).
     let device = phone();
-    let channel = PhoneChannel::connect(
-        host.address(),
-        identity.certificate(),
-        &identity.fingerprint(),
-        &device,
-        Some(&qr.short_code),
-    )
-    .unwrap();
-    assert_eq!(channel.generation, 1);
-    drop(channel);
+    let expected_sas =
+        compute_sas_code(&identity.fingerprint(), &device.public_key(), &qr.short_code);
+    thread::scope(|scope| {
+        let addr = host.address();
+        let cert = identity.certificate();
+        let fp = identity.fingerprint();
+        let sc = qr.short_code.clone();
+        let dev = &device;
+        let client = scope.spawn(move || PhoneChannel::connect(addr, cert, &fp, dev, Some(&sc)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let pending = loop {
+            if let Some(p) = host.pending_approval().unwrap() {
+                break p;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "6-digit short code must require explicit host approval"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(pending.device, device.device_id);
+        assert_eq!(pending.sas_code.as_deref(), Some(expected_sas.as_str()));
+        assert!(trust.current(device.device_id).is_err());
+        host.decide_pairing(pending.request, true).unwrap();
+        let channel = client.join().unwrap().unwrap();
+        assert_eq!(channel.generation, 1);
+    });
 
     assert!(!host.is_pairing_active());
     assert!(!probe());
@@ -585,6 +604,77 @@ fn primary_host_auto_approve_binds_via_short_code_and_tracks_pairing_active() {
             &identity.fingerprint(),
             &other,
             Some(&qr.token),
+        )
+        .is_err()
+    );
+
+    // 2. Out-of-band 43-char QR token stays 1-step auto-approved without pending host prompt.
+    let qr_oob = host.issue_pairing().unwrap();
+    let qr_device = phone();
+    let qr_channel = PhoneChannel::connect(
+        host.address(),
+        identity.certificate(),
+        &identity.fingerprint(),
+        &qr_device,
+        Some(&qr_oob.token),
+    )
+    .unwrap();
+    assert_eq!(qr_channel.generation, 1);
+    drop(qr_channel);
+    assert!(host.pending_approval().unwrap().is_none());
+    assert_eq!(trust.current(qr_device.device_id).unwrap().generation, 1);
+
+    // 3. Denying a short-code request prevents trust and on_paired invocation.
+    let qr_deny = host.issue_pairing().unwrap();
+    let denied = phone();
+    thread::scope(|scope| {
+        let addr = host.address();
+        let cert = identity.certificate();
+        let fp = identity.fingerprint();
+        let sc = qr_deny.short_code.clone();
+        let dev = &denied;
+        let client = scope.spawn(move || PhoneChannel::connect(addr, cert, &fp, dev, Some(&sc)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let pending = loop {
+            if let Some(p) = host.pending_approval().unwrap() {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
+        host.decide_pairing(pending.request, false).unwrap();
+        assert!(client.join().unwrap().is_err());
+    });
+    assert!(trust.current(denied.device_id).is_err());
+
+    // 4. 5 failed short-code attempts invalidate the short code immediately (probe becomes false).
+    let qr_limit = host.issue_pairing().unwrap();
+    assert!(probe());
+    let bad_code = if qr_limit.short_code == "123456" {
+        "654321"
+    } else {
+        "123456"
+    };
+    for _ in 0..5 {
+        assert!(
+            PhoneChannel::connect(
+                host.address(),
+                identity.certificate(),
+                &identity.fingerprint(),
+                &denied,
+                Some(bad_code),
+            )
+            .is_err()
+        );
+    }
+    assert!(!probe(), "UDP pairing_active probe must turn off after 5 failed short-code attempts");
+    assert!(
+        PhoneChannel::connect(
+            host.address(),
+            identity.certificate(),
+            &identity.fingerprint(),
+            &denied,
+            Some(&qr_limit.short_code),
         )
         .is_err()
     );

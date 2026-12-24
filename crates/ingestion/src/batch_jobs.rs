@@ -9,6 +9,8 @@ use std::sync::Arc;
 mod recovered_import_receipts;
 use recovered_import_receipts::recovered_receipt_id;
 
+const MAX_BATCH_HISTORY: i64 = 64;
+
 pub fn batch_jobs_migration() -> Migration {
     Migration {
         owner: "ING",
@@ -199,8 +201,31 @@ impl BatchJobs {
             compare_and_swap: vec![],
         };
         self.writer.command(&spec,||if (self.gate)(&epochs){Ok(())}else{Err(StorageError::Rejected("batch_revoked".into()))},|tx|{
-            let count:i64=tx.query_row("SELECT count(*) FROM ing_import_batches",[],|r|r.get(0))?;
-            if count>=64{return Err(StorageError::Rejected("batch_history_full".into()))}
+            let active_count: i64 = tx.query_row(
+                "SELECT count(*) FROM ing_import_batches b WHERE b.cancelled=0 AND EXISTS(SELECT 1 FROM ing_import_batch_items i WHERE i.batch_id=b.id AND i.state IN ('awaiting_bytes','queued','running'))",
+                [],
+                |r| r.get(0),
+            )?;
+            if active_count >= MAX_BATCH_HISTORY {
+                return Err(StorageError::Rejected("batch_history_full".into()));
+            }
+            let total_count: i64 =
+                tx.query_row("SELECT count(*) FROM ing_import_batches", [], |r| r.get(0))?;
+            if total_count >= MAX_BATCH_HISTORY {
+                let to_prune = (total_count - MAX_BATCH_HISTORY) + 1;
+                let prunable = tx.query_map(
+                    "SELECT b.id FROM ing_import_batches b WHERE b.cancelled!=0 OR NOT EXISTS(SELECT 1 FROM ing_import_batch_items i WHERE i.batch_id=b.id AND i.state IN ('awaiting_bytes','queued','running')) ORDER BY b.created_ms ASC, b.id ASC LIMIT ?1",
+                    [to_prune],
+                    |r| r.get::<_, String>(0),
+                )?;
+                if (prunable.len() as i64) < to_prune {
+                    return Err(StorageError::Rejected("batch_history_full".into()));
+                }
+                for old_id in prunable {
+                    tx.execute("DELETE FROM ing_import_batch_items WHERE batch_id=?1", [&old_id])?;
+                    tx.execute("DELETE FROM ing_import_batches WHERE id=?1", [&old_id])?;
+                }
+            }
             tx.execute("INSERT INTO ing_import_batches VALUES(?1,1,?2,?3,?4,?5,0)",rusqlite::params![selection.id.to_string(),serde_json::to_string(&epochs).unwrap(),serde_json::to_string(&purpose).unwrap(),sources.len() as u32,created_ms])?;
             for (ordinal,(file,source)) in selection.files.iter().zip(sources).enumerate(){tx.execute("INSERT INTO ing_import_batch_items(batch_id,item_id,ordinal,source_key,source_json,metadata_json,state) VALUES(?1,?2,?3,?4,?5,?6,'awaiting_bytes')",rusqlite::params![selection.id.to_string(),file.id.to_string(),ordinal as u32,source.idempotency_key(),serde_json::to_string(source).unwrap(),serde_json::to_string(file).unwrap()])?;}
             Ok(serde_json::json!(true))
@@ -259,7 +284,7 @@ impl BatchJobs {
         self.reader
             .query(|c| {
                 c.query_map(
-                    "SELECT id FROM ing_import_batches ORDER BY created_ms DESC,id LIMIT 64",
+                    "SELECT id FROM ing_import_batches ORDER BY created_ms DESC,id DESC LIMIT 64",
                     [],
                     |r| r.get::<_, String>(0),
                 )

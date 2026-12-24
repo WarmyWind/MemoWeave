@@ -122,21 +122,51 @@ def agy_version(executable):
 
 
 _HOST_ACP_KINDS = frozenset({
-    'execute', 'shell', 'command', 'terminal', 'edit', 'write', 'delete', 'read', 'file', 'patch', 'fs',
+    'execute', 'shell', 'command', 'terminal', 'edit', 'write', 'delete',
+    'read', 'file', 'patch', 'fs',
+    'fetch', 'network', 'browser', 'search', 'web',
 })
+
+_MEMOWEAVE_ALLOWED_TOOL_NAMES = frozenset({
+    'memoweave_kb_search',
+    'memoweave_kb_query',
+    'memoweave_ui_preferences',
+    'memoweave_export_knowledge',
+    'memoweave_kb_manage',
+    'memoweave_tasks_and_notices',
+    'memoweave_capture_and_perception',
+    'memoweave_app_settings',
+    'memoweave_agent_and_models',
+    'memoweave_phone_sync',
+    'memoweave_workspace_navigate',
+    'memoweave_search_memory',
+    'memoweave_query_kg',
+    'memoweave_filter_timeline',
+    'memoweave_get_source_slice',
+    'memoweave_list_visual_sources',
+    'search_memory',
+    'query_kg',
+    'filter_timeline',
+    'get_source_slice',
+    'list_visual_sources',
+})
+
+_MEMOWEAVE_SERVER_PREFIXES = (
+    'memoweave_kb/',
+    'memoweave_kb:',
+    'mcp__memoweave_kb__',
+)
 
 
 def _is_memoweave_acp_name(value):
     s = str(value or '').strip().lower()
     if not s:
         return False
-    return (
-        s.startswith('memoweave_')
-        or 'memoweave_kb' in s
-        or '__memoweave_' in s
-        or '/memoweave_' in s
-        or ':memoweave_' in s
-    )
+    for prefix in _MEMOWEAVE_SERVER_PREFIXES:
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    return s in _MEMOWEAVE_ALLOWED_TOOL_NAMES
 
 
 def _is_memoweave_acp_tool_update(update, allowed_ids=None):
@@ -146,12 +176,16 @@ def _is_memoweave_acp_tool_update(update, allowed_ids=None):
     kind = str(update.get('kind') or '').strip().lower()
     if kind in _HOST_ACP_KINDS:
         return False
-    name = str(update.get('name') or '').strip()
-    title = str(update.get('title') or '').strip()
+    server = str(
+        update.get('server') or update.get('mcpServer') or update.get('serverName') or ''
+    ).strip().lower()
+    if server and server != 'memoweave_kb':
+        return False
+    name = str(
+        update.get('name') or update.get('toolName') or update.get('tool') or ''
+    ).strip()
     if name:
         matched = _is_memoweave_acp_name(name)
-    elif title and _is_memoweave_acp_name(title):
-        matched = True
     elif tool_id and allowed_ids is not None and tool_id in allowed_ids:
         matched = True
     else:
@@ -496,10 +530,13 @@ class AgyAcpServer:
         elif self.execution_mode == 'full_access':
             args.append('--dangerously-skip-permissions')
 
+        env = child_environment()
+        env.pop('MEMOWEAVE_RETRIEVAL_URL', None)
+        env.pop('MEMOWEAVE_RETRIEVAL_TOKEN', None)
         self.process = JobProcess(
             args,
             cwd,
-            child_environment(),
+            env,
             max_processes=16 if self.allow_tools else 8,
             max_memory_mb=4096 if self.allow_tools else 2048,
         )
@@ -647,8 +684,9 @@ class AgyAcpServer:
                     mcp_servers.append({
                         'name': 'memoweave_kb',
                         'command': sys.executable,
-                        'args': ['-X', 'utf8', '-u', str(mcp_script)],
+                        'args': ['-B', '-X', 'utf8', '-u', str(mcp_script)],
                         'env': [
+                            {'name': 'PYTHONDONTWRITEBYTECODE', 'value': '1'},
                             {'name': 'MEMOWEAVE_RETRIEVAL_URL', 'value': str(self.retrieval_bridge['url'])},
                             {'name': 'MEMOWEAVE_RETRIEVAL_TOKEN', 'value': str(self.retrieval_bridge['token'])},
                         ],

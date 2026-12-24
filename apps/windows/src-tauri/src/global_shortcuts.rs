@@ -1,10 +1,12 @@
 //! Pure Win32 `RegisterHotKey`/`UnregisterHotKey` global shortcuts thread for Tauri host.
 use memoweave_desktop_api::SystemErgonomicsSettings;
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     ptr,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
@@ -125,14 +127,16 @@ struct PendingApply {
 
 pub struct GlobalShortcutManager {
     thread_id: u32,
-    pending: Arc<Mutex<Option<PendingApply>>>,
+    pending: Arc<Mutex<VecDeque<PendingApply>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl GlobalShortcutManager {
     pub fn start(on_trigger: Arc<dyn Fn(&'static str) + Send + Sync>) -> Option<Self> {
-        let pending: Arc<Mutex<Option<PendingApply>>> = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<VecDeque<PendingApply>>> = Arc::new(Mutex::new(VecDeque::new()));
         let worker_pending = pending.clone();
+        let startup_aborted = Arc::new(AtomicBool::new(false));
+        let worker_aborted = startup_aborted.clone();
         let (tid_tx, tid_rx) = mpsc::channel::<u32>();
         let handle = thread::Builder::new()
             .name("memoweave-global-hotkeys".into())
@@ -141,7 +145,9 @@ impl GlobalShortcutManager {
                 let mut init_msg: Msg = unsafe { std::mem::zeroed() };
                 unsafe { PeekMessageW(&mut init_msg, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
                 let tid = unsafe { GetCurrentThreadId() };
-                let _ = tid_tx.send(tid);
+                if worker_aborted.load(Ordering::Acquire) || tid_tx.send(tid).is_err() {
+                    return;
+                }
                 let mut registered_ids: Vec<i32> = Vec::new();
                 let mut msg: Msg = unsafe { std::mem::zeroed() };
                 loop {
@@ -151,8 +157,9 @@ impl GlobalShortcutManager {
                     }
                     match msg.message {
                         WM_RECONFIGURE => {
-                            let req = worker_pending.lock().ok().and_then(|mut g| g.take());
-                            if let Some(req) = req {
+                            loop {
+                                let req = worker_pending.lock().ok().and_then(|mut q| q.pop_front());
+                                let Some(req) = req else { break };
                                 let warnings =
                                     reconfigure_hotkeys(&mut registered_ids, &req.settings);
                                 let _ = req.reply.send(warnings);
@@ -176,7 +183,19 @@ impl GlobalShortcutManager {
                 }
             })
             .ok()?;
-        let thread_id = tid_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        let thread_id = match tid_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(tid) => tid,
+            Err(_) => {
+                startup_aborted.store(true, Ordering::Release);
+                if let Ok(tid) = tid_rx.try_recv() {
+                    unsafe {
+                        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                    }
+                    let _ = handle.join();
+                }
+                return None;
+            }
+        };
         Some(Self {
             thread_id,
             pending,
@@ -186,16 +205,19 @@ impl GlobalShortcutManager {
 
     pub fn apply(&self, settings: &SystemErgonomicsSettings) -> Vec<String> {
         let (tx, rx) = mpsc::channel();
-        if let Ok(mut slot) = self.pending.lock() {
-            *slot = Some(PendingApply {
+        if let Ok(mut queue) = self.pending.lock() {
+            queue.push_back(PendingApply {
                 settings: settings.clone(),
                 reply: tx,
             });
         } else {
             return vec!["全局快捷键线程暂不可用。".into()];
         }
-        unsafe {
-            PostThreadMessageW(self.thread_id, WM_RECONFIGURE, 0, 0);
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_RECONFIGURE, 0, 0) };
+        if posted == 0 {
+            return rx
+                .try_recv()
+                .unwrap_or_else(|_| vec!["全局快捷键线程暂不可用。".into()]);
         }
         rx.recv_timeout(Duration::from_secs(2))
             .unwrap_or_else(|_| vec!["全局快捷键更新超时。".into()])
@@ -304,6 +326,37 @@ mod tests {
         });
         assert!(w2.is_empty());
         mgr2.shutdown();
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn concurrent_apply_requests_are_drained_fifo_without_dropping_replies() {
+        let mgr = Arc::new(
+            GlobalShortcutManager::start(Arc::new(|_| {})).expect("shortcut thread started"),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let mgr = mgr.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                let settings = SystemErgonomicsSettings {
+                    shortcuts_enabled: false,
+                    quick_search_shortcut: format!("Ctrl+Alt+Shift+F{}", (i % 12) + 1),
+                    toggle_perception_shortcut: "Ctrl+Alt+Shift+F12".into(),
+                    ..Default::default()
+                };
+                barrier.wait();
+                mgr.apply(&settings)
+            }));
+        }
+        for h in handles {
+            let warnings = h.join().unwrap();
+            assert!(
+                warnings.is_empty(),
+                "concurrent apply must not drop reply channels or time out, got: {warnings:?}"
+            );
+        }
         mgr.shutdown();
     }
 }

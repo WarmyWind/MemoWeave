@@ -12,7 +12,7 @@ use self::parse::{
 use crate::{
     desktop_root::{
         DesktopRoot,
-        kb_curation::{nodes_explicitly_disambiguated, parse_person_tokens},
+        kb_curation::{nodes_merge_conflict, parse_person_tokens},
     },
     kb_index::extract_terms,
     kb_store::{KbStore, StoredArchive, StoredNodeOverride, StoredTimelineEntry, now_ms},
@@ -42,6 +42,76 @@ fn pinyin_key(s: &str) -> String {
         }
     }
     out
+}
+
+fn is_phase_or_direction_zh(c: char) -> bool {
+    matches!(
+        c,
+        '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
+            | '两' | '初' | '终' | '首' | '末'
+            | '东' | '南' | '西' | '北' | '中' | '上' | '下' | '左' | '右' | '前' | '后'
+            | '内' | '外' | '甲' | '乙' | '丙' | '丁'
+    )
+}
+
+/// Returns true when two 1-edit-apart lowercase strings differ ONLY by a digit, version,
+/// phase, direction, quarter, or standalone single-letter variant token (e.g. `项目一期` vs `项目二期`,
+/// `灯塔计划v1` vs `灯塔计划v2`, `方案a` vs `方案b`, `华东集群` vs `华南集群`, `q1` vs `q2`).
+fn differs_only_by_unit_variant(a_lc: &str, b_lc: &str) -> bool {
+    let ca: Vec<char> = a_lc.chars().collect();
+    let cb: Vec<char> = b_lc.chars().collect();
+    let (la, lb) = (ca.len(), cb.len());
+    if la == lb {
+        let mut diff_idx = None;
+        for k in 0..la {
+            if ca[k] != cb[k] {
+                if diff_idx.is_some() {
+                    return false;
+                }
+                diff_idx = Some(k);
+            }
+        }
+        let Some(k) = diff_idx else {
+            return false;
+        };
+        let (x, y) = (ca[k], cb[k]);
+        if x.is_ascii_digit() || y.is_ascii_digit() {
+            return true;
+        }
+        if is_phase_or_direction_zh(x) && is_phase_or_direction_zh(y) {
+            return true;
+        }
+        if x.is_ascii_alphabetic() && y.is_ascii_alphabetic() {
+            let left_alpha = k > 0 && ca[k - 1].is_ascii_alphabetic();
+            let right_alpha = k + 1 < la && ca[k + 1].is_ascii_alphabetic();
+            if !left_alpha && !right_alpha {
+                return true;
+            }
+        }
+        return false;
+    }
+    if la.abs_diff(lb) == 1 {
+        let (longer, shorter) = if la > lb { (&ca, &cb) } else { (&cb, &ca) };
+        let mut k = 0;
+        while k < shorter.len() && longer[k] == shorter[k] {
+            k += 1;
+        }
+        if longer[k + 1..] != shorter[k..] {
+            return false;
+        }
+        let ch = longer[k];
+        if ch.is_ascii_digit() || is_phase_or_direction_zh(ch) {
+            return true;
+        }
+        if ch.is_ascii_alphabetic() {
+            let left_alpha = k > 0 && longer[k - 1].is_ascii_alphabetic();
+            let right_alpha = k + 1 < longer.len() && longer[k + 1].is_ascii_alphabetic();
+            if !left_alpha && !right_alpha {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn han_count(s: &str) -> usize {
@@ -214,12 +284,18 @@ fn keep_priority(n: &KbGraphNode, created_ms_map: &BTreeMap<String, i64>) -> (u8
 
 fn detect_entity_duplicates(
     nodes: &[KbGraphNode],
+    edges: &[memoweave_desktop::KbGraphEdge],
     created_ms_map: &BTreeMap<String, i64>,
 ) -> Vec<DraftProposal> {
     let active: Vec<&KbGraphNode> = nodes
         .iter()
         .filter(|n| !n.archived && matches!(n.kind.as_str(), "person" | "project" | "topic" | "decision"))
         .collect();
+    let mut neighbors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for e in edges {
+        neighbors.entry(e.from.as_str()).or_default().insert(e.to.as_str());
+        neighbors.entry(e.to.as_str()).or_default().insert(e.from.as_str());
+    }
     let mut out = Vec::new();
     let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for i in 0..active.len() {
@@ -231,7 +307,7 @@ fn detect_entity_duplicates(
             continue;
         }
         for &b in active.iter().skip(i + 1) {
-            if a.kind != b.kind || nodes_explicitly_disambiguated(a, b) {
+            if a.kind != b.kind || nodes_merge_conflict(a, b) {
                 continue;
             }
             let b_core = if b.kind == "person" { parse_person_tokens(&b.label).0 } else { b.label.trim().to_owned() };
@@ -246,13 +322,39 @@ fn detect_entity_duplicates(
                     let xl = x.trim().to_lowercase();
                     xl.chars().count() >= 2 && b.aliases.iter().any(|y| y.trim().to_lowercase() == xl)
                 });
+            let shared_cooccurrence = (a.project_id.is_some() && a.project_id == b.project_id)
+                || (a.source.is_some() && a.source == b.source)
+                || neighbors
+                    .get(a.id.as_str())
+                    .zip(neighbors.get(b.id.as_str()))
+                    .is_some_and(|(na, nb)| !na.is_disjoint(nb));
+            let ca: Vec<char> = a_core.chars().collect();
+            let cb: Vec<char> = b_core.chars().collect();
+            let same_first_char = !ca.is_empty() && !cb.is_empty() && ca[0] == cb[0];
+            let shared_han = ca
+                .iter()
+                .filter(|c| crate::kb_index::is_han(**c) && cb.contains(c))
+                .count();
+            let max_len = ca.len().max(cb.len());
+            let phonetic_corroborated = if a.kind == "person" {
+                shared_cooccurrence
+                    || (same_first_char
+                        && (shared_han >= 2 || (ca.len() >= 3 && cb.len() >= 3 && shared_han >= 1)))
+            } else {
+                shared_cooccurrence
+                    || (same_first_char && max_len >= 3 && shared_han * 3 >= max_len * 2)
+            };
+            let unit_variant_diff = a_lc != b_lc && differs_only_by_unit_variant(&a_lc, &b_lc);
             let phonetic_match = han_count(&a_core) >= 2
                 && han_count(&b_core) >= 2
                 && a_lc != b_lc
                 && !a_py.is_empty()
-                && a_py == b_py;
+                && a_py == b_py
+                && !unit_variant_diff
+                && phonetic_corroborated;
             let near_dup = a_lc == b_lc
-                || (a_lc.chars().count() >= 3
+                || (!unit_variant_diff
+                    && a_lc.chars().count() >= 3
                     && b_lc.chars().count() >= 3
                     && edit_distance_le_1(&a_lc, &b_lc)
                     && a_lc.chars().next() == b_lc.chars().next());
@@ -701,6 +803,7 @@ impl DesktopRoot {
             ..Default::default()
         })?;
         let active_nodes = graph_snap.nodes;
+        let active_edges = graph_snap.edges;
         let active_tl: Vec<StoredTimelineEntry> = self
             .kb
             .list_timeline_entries(false)?
@@ -709,7 +812,7 @@ impl DesktopRoot {
             .collect();
         let (corpus_sections, scanned_source_keys) = self.collect_groom_corpus(&archives, &overrides);
         let mut drafts = detect_value_conflicts(&active_nodes, &updated_ms_map, &active_tl, &corpus_sections, &scanned_source_keys);
-        drafts.extend(detect_entity_duplicates(&active_nodes, &created_ms_map));
+        drafts.extend(detect_entity_duplicates(&active_nodes, &active_edges, &created_ms_map));
         drafts.extend(detect_outdated_decisions(&active_nodes, &updated_ms_map, &active_tl, &corpus_sections, &archives, &scanned_source_keys));
         let ts = now_ms();
         let mut created = 0u32;
@@ -876,13 +979,26 @@ impl DesktopRoot {
                 .current(src, &UseScope::LongTerm)
                 .ok()
                 .map(|rec| {
-                    let utc = match &rec.time.occurred {
-                        OccurrenceTime::Known { at } => at.utc,
-                        OccurrenceTime::Interval { range } => range.start.utc,
-                        OccurrenceTime::Unknown { .. } => rec.time.captured_at.utc,
+                    let ms = match &rec.time.occurred {
+                        OccurrenceTime::Known { at } => at.utc.timestamp_millis(),
+                        OccurrenceTime::Interval { range } => range.start.utc.timestamp_millis(),
+                        OccurrenceTime::Unknown { .. } => {
+                            let now = now_ms();
+                            let mtime_raw = self
+                                .modules
+                                .sources
+                                .imported_modified_at(&rec.source)
+                                .map(|m| m.utc.timestamp_millis());
+                            crate::folder_organizer::effective_file_work_ms(
+                                mtime_raw,
+                                &rec.display_name,
+                                &rec.display_name,
+                                now,
+                            )
+                            .unwrap_or_else(|| rec.time.captured_at.utc.timestamp_millis())
+                        }
                     };
-                    let d = utc.with_timezone(&chrono_tz::Asia::Shanghai).format("%Y-%m-%d").to_string();
-                    (d, utc.timestamp_millis())
+                    (format_ms_date(ms), ms)
                 })
                 .unwrap_or_else(|| (format_ms_date(now_ms()), now_ms()))
         };

@@ -7,31 +7,44 @@ fn centered_excerpt(text: &str, query: &str, max_chars: usize) -> String {
     if chars.len() <= max_chars {
         return text.trim().to_owned();
     }
-    let needle = query.trim().to_lowercase();
+    let needle: String = query.trim().chars().flat_map(char::to_lowercase).collect();
     let hit_char = if !needle.is_empty() {
-        let lower_text = text.to_lowercase();
+        let mut lower_text = String::with_capacity(text.len());
+        let mut lower_byte_to_orig_char: Vec<(usize, usize)> = Vec::with_capacity(chars.len());
+        for (orig_idx, &ch) in chars.iter().enumerate() {
+            let start_byte = lower_text.len();
+            for lc in ch.to_lowercase() {
+                lower_text.push(lc);
+            }
+            lower_byte_to_orig_char.push((start_byte, orig_idx));
+        }
+        let map_lower_byte = |byte_idx: usize| -> usize {
+            match lower_byte_to_orig_char.binary_search_by_key(&byte_idx, |&(b, _)| b) {
+                Ok(i) => lower_byte_to_orig_char[i].1,
+                Err(i) => i
+                    .saturating_sub(1)
+                    .min(chars.len().saturating_sub(1)),
+            }
+        };
         lower_text
             .find(&needle)
-            .map(|byte_idx| lower_text[..byte_idx].chars().count())
+            .map(&map_lower_byte)
             .or_else(|| {
                 needle
                     .split_whitespace()
                     .filter(|tok| tok.chars().count() >= 2)
-                    .find_map(|tok| {
-                        lower_text
-                            .find(tok)
-                            .map(|byte_idx| lower_text[..byte_idx].chars().count())
-                    })
+                    .find_map(|tok| lower_text.find(tok).map(&map_lower_byte))
             })
     } else {
         None
     };
     let start = if let Some(pos) = hit_char {
-        let raw_start = pos.saturating_sub(max_chars / 3);
+        let pos = pos.min(chars.len());
+        let raw_start = pos.saturating_sub(max_chars / 3).min(chars.len());
         if raw_start == 0 {
             0
         } else {
-            let search_end = (raw_start + 36).min(pos);
+            let search_end = raw_start.saturating_add(36).min(pos).min(chars.len());
             (raw_start..search_end)
                 .find(|&idx| {
                     matches!(
@@ -39,13 +52,14 @@ fn centered_excerpt(text: &str, query: &str, max_chars: usize) -> String {
                         '\n' | '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' | ' '
                     )
                 })
-                .map(|idx| idx + 1)
+                .map(|idx| (idx + 1).min(chars.len()))
                 .unwrap_or(raw_start)
         }
     } else {
         0
     };
-    let end = (start + max_chars).min(chars.len());
+    let end = start.saturating_add(max_chars).min(chars.len());
+    let start = start.min(end);
     let slice: String = chars[start..end].iter().collect();
     let trimmed = slice.trim();
     let prefix = if start > 0 { "…" } else { "" };
@@ -124,16 +138,50 @@ impl DesktopRoot {
         });
         let trimmed_query = query.trim();
         let lower_q = trimmed_query.to_ascii_lowercase();
-        let total_chars = trimmed_query.chars().count().max(1);
-        let symbol_chars = trimmed_query
-            .chars()
-            .filter(|c| c.is_ascii_punctuation() || matches!(c, '<' | '>' | '=' | '+' | '%' | '^' | '&' | '*'))
-            .count();
-        let looks_like_injection_or_gibberish = lower_q.contains("<script")
-            || lower_q.contains("drop table")
-            || lower_q.contains("' or ")
-            || lower_q.contains("1=1")
-            || (total_chars >= 6 && symbol_chars * 100 / total_chars >= 35);
+        let looks_like_injection_or_gibberish = {
+            let has_xss = lower_q.contains("<script") || lower_q.contains("</script");
+            let has_sqli = lower_q.contains("' or 1=1")
+                || lower_q.contains("\" or 1=1")
+                || lower_q.contains("' or '1'='1")
+                || lower_q.contains("or 1=1--")
+                || lower_q.contains("1=1--")
+                || lower_q.contains("';")
+                || lower_q.contains("\";")
+                || (lower_q.contains("drop table")
+                    && (lower_q.contains(';') || lower_q.contains("--")))
+                || (lower_q.contains("union select")
+                    && (lower_q.contains('\'') || lower_q.contains("--")));
+            let has_cjk = trimmed_query.chars().any(|c| (c as u32) >= 0x3400);
+            let is_url_or_path = lower_q.contains("http://")
+                || lower_q.contains("https://")
+                || trimmed_query.contains(":\\")
+                || trimmed_query.contains("\\\\")
+                || trimmed_query.starts_with('/');
+            let has_tech_symbol = lower_q.contains("c++")
+                || lower_q.contains("c#")
+                || lower_q.contains("f#")
+                || lower_q.contains(".net")
+                || lower_q.contains("g++");
+            let total_chars = trimmed_query.chars().count().max(1);
+            let symbol_chars = trimmed_query
+                .chars()
+                .filter(|c| {
+                    c.is_ascii_punctuation()
+                        || matches!(c, '<' | '>' | '=' | '+' | '%' | '^' | '&' | '*')
+                })
+                .count();
+            let alnum_chars = trimmed_query
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .count();
+            let pure_symbol_gibberish = !has_cjk
+                && !is_url_or_path
+                && !has_tech_symbol
+                && total_chars >= 10
+                && symbol_chars * 100 / total_chars >= 65
+                && alnum_chars < 3;
+            has_xss || has_sqli || pure_symbol_gibberish
+        };
         let result = if looks_like_injection_or_gibberish {
             self.hybrid
                 .search(&hybrid_query, None)
@@ -515,5 +563,36 @@ impl DesktopRoot {
                 entities,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod excerpt_tests {
+    use super::centered_excerpt;
+
+    #[test]
+    fn centered_excerpt_handles_case_expanding_unicode_without_panic() {
+        // '\u{0130}' ('İ') expands to 2 Unicode scalar values ("i\u{307}") when lowercased,
+        // so lower_text.chars().count() >> text.chars().count().
+        let prefix = "\u{0130}".repeat(500);
+        let text = format!("{prefix}。这是结尾处的目标关键词 LighthouseTarget 段落。");
+        let excerpt = centered_excerpt(&text, "lighthousetarget", 120);
+        assert!(
+            excerpt.contains("LighthouseTarget"),
+            "excerpt should include the matched tail query, got: {excerpt}"
+        );
+        assert!(excerpt.starts_with('…'));
+
+        // Multi-token fallback with case-expanding prefix must also never panic.
+        let fallback = centered_excerpt(&text, "不存在的前缀 lighthousetarget", 80);
+        assert!(fallback.contains("LighthouseTarget"));
+
+        // Matching the dotted-I character itself near the tail must map cleanly.
+        let dotted_tail = format!("{}尾部\u{0130}标记", "\u{0130}".repeat(450));
+        let excerpt_dotted = centered_excerpt(&dotted_tail, "尾部\u{0130}标记", 60);
+        assert!(excerpt_dotted.contains("尾部\u{0130}标记"));
+
+        // Zero max_chars edge case must never panic.
+        let _ = centered_excerpt(&text, "lighthousetarget", 0);
     }
 }

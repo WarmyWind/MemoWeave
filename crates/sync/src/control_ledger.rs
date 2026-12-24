@@ -148,6 +148,27 @@ impl ControlLedger {
         })
     }
 
+    /// True when `control` was previously issued & confirmed for the SAME trusted `device`
+    /// under an earlier trust generation (`capture.generation < current_generation`),
+    /// e.g. after cleanly re-pairing the same phone to the same PC.
+    pub fn authorizes_prior_generation_capture(
+        &self,
+        device: DeviceId,
+        current_generation: u64,
+        control: &ControlVersion,
+    ) -> bool {
+        self.entries.read().is_ok_and(|entries| {
+            entries
+                .captures
+                .get(&(device.to_string(), control.version))
+                .is_some_and(|capture| {
+                    capture.applied
+                        && capture.generation < current_generation
+                        && capture.epochs == control.epochs
+                })
+        })
+    }
+
     /// True if this paired device generation has any confirmed capture grant on record.
     pub fn has_confirmed_capture(&self, device: DeviceId, generation: u64) -> bool {
         let prefix = device.to_string();
@@ -354,4 +375,74 @@ fn wire_number(number: i64) -> Result<u64, TransferError> {
         .ok()
         .filter(|number| (1..=MAX_WIRE_INTEGER).contains(number))
         .ok_or(TransferError::Storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memoweave_domain::TimeMark;
+    use memoweave_policy::DesiredState;
+    use memoweave_storage::{DatabaseKey, MigrationRegistry, Storage};
+
+    #[test]
+    fn p0_06_prior_generation_capture_recognized_without_relaxing_exact_generation_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = MigrationRegistry::default();
+        for m in [
+            crate::device_trust::migration(),
+            crate::transfers::migration(),
+            migration(),
+            capture_authority_migration(),
+        ] {
+            reg.register(m).unwrap();
+        }
+        let db = Storage::open(
+            dir.path().join("ledger.db"),
+            DatabaseKey::from_bytes([61; 32]),
+            &reg,
+        )
+        .unwrap();
+        let ledger = ControlLedger::open(db.module_writer("SYN").unwrap(), &db.read_view()).unwrap();
+        let device = DeviceId::new();
+        let epochs = Epochs {
+            policy: 2,
+            deletion: 1,
+        };
+        let active = SourceControl {
+            source_id: format!("phone-microphone:{device}"),
+            desired: DesiredState::Active,
+            active_until: Some(TimeMark {
+                utc: chrono::Utc::now() + chrono::Duration::minutes(30),
+                original_timezone: "UTC".into(),
+                uncertainty_ms: 0,
+            }),
+        };
+        let gen1_ctrl = ledger
+            .resolve(
+                device,
+                ControlAuthority {
+                    epochs: epochs.clone(),
+                    stop_operation: None,
+                    retention_revision: 1,
+                },
+                vec![active],
+                vec![],
+                Some(1),
+                || true,
+            )
+            .unwrap()
+            .control;
+        ledger
+            .confirm_capture(device, 1, &gen1_ctrl, || true)
+            .unwrap();
+
+        // Exact generation check stays strict (gen 2 rejects gen 1 control).
+        assert!(ledger.authorizes_capture(device, 1, &gen1_ctrl));
+        assert!(!ledger.authorizes_capture(device, 2, &gen1_ctrl));
+
+        // Prior-generation helper cleanly identifies gen 1 capture for the SAME device at gen 2.
+        assert!(ledger.authorizes_prior_generation_capture(device, 2, &gen1_ctrl));
+        assert!(!ledger.authorizes_prior_generation_capture(device, 1, &gen1_ctrl));
+        assert!(!ledger.authorizes_prior_generation_capture(DeviceId::new(), 2, &gen1_ctrl));
+    }
 }

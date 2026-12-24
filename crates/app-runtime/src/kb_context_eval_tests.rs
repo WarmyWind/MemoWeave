@@ -345,3 +345,921 @@ fn r33_realistic_50_query_multiturn_longdoc_neural_eval() {
     assert!(fp_rate <= 0.05, "FP rate {fp_rate:.4} > 0.05");
     assert!(p95_ms < 50.0, "p95 {p95_ms:.2}ms >= 50ms");
 }
+
+#[test]
+fn p0_08_long_doc_returned_context_contains_core_fact() {
+    let (_dir, kb) = open_eval_kb();
+    let long_specs: [(&str, &str, &str, &str, &str); 10] = [
+        (
+            "ld-0",
+            "星桥数据库迁移白皮书",
+            "星桥迁移采用双写灰度切流，停机窗口严格控制在12分钟以内，回滚演练由何志远签字验收。",
+            "星桥数据库迁移停机窗口是多少分钟，回滚演练谁签字？",
+            "何志远",
+        ),
+        (
+            "ld-1",
+            "天枢清结算重构评审纪要",
+            "天枢清结算核心账务模块将于2026-09-18切入华东三活机房，最终核准经费260万元。",
+            "天枢清结算重构核准经费和华东三活切入日期",
+            "260万元",
+        ),
+        (
+            "ld-2",
+            "启明零信任网关验收报告",
+            "启明风控网关采用双向mTLS证书轮换，证书有效期为90天，对接供应商为磐石安全科技。",
+            "启明零信任网关证书有效期几天，对接哪家供应商？",
+            "磐石安全科技",
+        ),
+        (
+            "ld-3",
+            "织梦湖仓一体压测总结",
+            "织梦数据湖仓在峰值每秒18万条写入场景下P99延迟低于42毫秒，冷数据自动沉降对象存储。",
+            "织梦湖仓一体压测P99延迟多少毫秒？",
+            "42毫秒",
+        ),
+        (
+            "ld-4",
+            "长虹全链路告警治理手册",
+            "长虹告警平台将P0级故障平均恢复时间MTTR压缩至6分钟，值班轮换表由赵宇航维护。",
+            "长虹告警平台MTTR压缩到几分钟，值班表谁维护？",
+            "赵宇航",
+        ),
+        (
+            "ld-5",
+            "沧海跨境汇兑合规备忘录",
+            "沧海跨境结算通道已通过新加坡金管局预审，日终对账批次定在每日23:30执行。",
+            "沧海跨境汇兑每日对账批次几点执行？",
+            "23:30",
+        ),
+        (
+            "ld-6",
+            "金乌计费引擎弹性扩容方案",
+            "金乌计费引擎大促压测支持每分钟45万笔扣费请求，灾备切换演练定于2026-10-25。",
+            "金乌计费引擎弹性扩容灾备切换演练哪天进行？",
+            "2026-10-25",
+        ),
+        (
+            "ld-7",
+            "玉衡调度中枢边缘节点规划",
+            "玉衡任务调度中枢将在西南与华北新增64台边缘推理节点，单节点功耗上限350瓦。",
+            "玉衡调度中枢新增多少台边缘节点，单节点功耗上限？",
+            "350瓦",
+        ),
+        (
+            "ld-8",
+            "墨韵年度云资源采购合同",
+            "墨韵云主机采购框架协议有效期至2026-12-20，预留实例折扣率锁定为六二折。",
+            "墨韵年度云资源采购合同折扣率和有效期",
+            "六二折",
+        ),
+        (
+            "ld-9",
+            "扶摇实时日志检索架构升级",
+            "扶摇日志引擎升级至列式倒排混合存储，冷热分层检索成本同比下降48%。",
+            "扶摇实时日志检索架构升级成本下降多少？",
+            "48%",
+        ),
+    ];
+
+    let mut nodes = Vec::with_capacity(long_specs.len());
+    for (i, (id, title, fact, _, key_tok)) in long_specs.iter().enumerate() {
+        let body = noisy_long_doc(title, fact, i + 1);
+        // 1. Embedding text must never silently chop off the core fact past char 900.
+        let embed_text = crate::kb_index::format_node_embed_text(title, &[], &[], &body);
+        assert!(
+            embed_text.contains("核心决议与关键事实：") && embed_text.contains(key_tok),
+            "{id}: format_node_embed_text truncated core fact (key={key_tok}): {embed_text}"
+        );
+        nodes.push(mk_node(id, "note", title, &body, 1000 + i as i64));
+    }
+    kb.bulk_upsert_nodes_and_edges(&nodes, &[]).unwrap();
+    let emb = EvalNeuralEmbedder;
+    let _ = kb.sync_neural_vectors(&emb, 32).unwrap();
+
+    // 2. For ALL 10 long-doc queries, expected node must be in top-5 AND its returned
+    //    KbContextNode.summary must actually contain the ground-truth core fact within 600 chars!
+    for (id, _, fact, query, key_tok) in &long_specs {
+        let sub = query_kb_context_with_embedder(&kb, query, 2, 10, 24, Some(&emb))
+            .unwrap_or_else(|| panic!("{id}: empty subgraph for query '{query}'"));
+        let pos = sub
+            .nodes
+            .iter()
+            .position(|n| n.id == *id)
+            .unwrap_or_else(|| panic!("{id}: missing from subgraph for '{query}'"));
+        assert!(pos < 5, "{id}: ranked at {pos} >= 5 for '{query}'");
+        let node = &sub.nodes[pos];
+        assert!(
+            node.summary.chars().count() <= 600,
+            "{id}: returned summary exceeded 600 chars ({})",
+            node.summary.chars().count()
+        );
+        assert!(
+            node.summary.contains("核心决议与关键事实："),
+            "{id}: returned summary missing core marker for '{query}': {}",
+            node.summary
+        );
+        assert!(
+            node.summary.contains(fact) && node.summary.contains(key_tok),
+            "{id}: returned summary missing core fact '{key_tok}' for '{query}': {}",
+            node.summary
+        );
+    }
+
+    // 3. Fallback when query has zero term overlap (e.g. 1-hop neighbor) returns clean head <= 600 chars.
+    let sample = noisy_long_doc("星桥数据库迁移白皮书", "核心事实", 1);
+    let fallback = query_centered_summary(&sample, "完全无关火星词汇", 600);
+    assert_eq!(fallback.chars().count(), 600);
+    assert!(fallback.starts_with("【内部工作纪要"));
+}
+
+#[test]
+fn r69_eval_hard_adversarial_retrieval_suite() {
+    use crate::audio_project_filing::{AudioFilingOutcome, evaluate_and_file_audio};
+    use crate::chat::build_multiturn_kb_query;
+    use crate::desktop_root::DesktopRoot;
+    use crate::desktop_root::kb_curation::detect_duplicate_groups;
+    use chrono::TimeZone;
+    use memoweave_desktop::{
+        ChatHistoryTurn, DesktopAction, DesktopCore, DesktopView, IpcRequest, KbArchiveMode,
+        KbCreateNodeInput, KbCreateTimelineEntryInput, KbGraphQuery, KbUpdateNodeInput,
+    };
+    use memoweave_domain::{EntityId, RunId};
+    use memoweave_memory::{Entity, EntityKind};
+
+    let ask = |root: &DesktopRoot, action: DesktopAction| -> DesktopView {
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action,
+        })
+        .unwrap()
+    };
+
+    // =========================================================================
+    // Dimensions 1-5a: Core KBG retrieval, temporal fidelity, unarchived
+    // supersession, near-miss abstention, symbols & multi-turn query expansion.
+    // =========================================================================
+    let (_dir_kb, kb) = open_eval_kb();
+    let now = now_ms();
+    let recent_3d_ms = now - 3 * 86_400_000;
+    let recent_5d_ms = now - 5 * 86_400_000;
+    let old_180d_ms = now - 180 * 86_400_000;
+    let march_2026_ms = chrono_tz::Asia::Shanghai
+        .with_ymd_and_hms(2026, 3, 15, 12, 0, 0)
+        .unwrap()
+        .to_utc()
+        .timestamp_millis();
+
+    let mut nodes: Vec<StoredKbNode> = Vec::new();
+    // Dim 1: Long noisy document with buried core answer span
+    nodes.push(mk_node(
+        "ld-0",
+        "note",
+        "星桥数据库迁移白皮书",
+        &noisy_long_doc(
+            "星桥数据库迁移白皮书",
+            "星桥迁移采用双写灰度切流，停机窗口严格控制在12分钟以内，回滚演练由何志远签字验收。",
+            1,
+        ),
+        recent_5d_ms,
+    ));
+
+    // Dim 2: Active recent work vs March 2026 historical archive + ticket ID 20250399
+    nodes.push(mk_node(
+        "act-dec-work",
+        "project",
+        "十二月星桥全量灰度交付推进",
+        "当前正在推进生产集群最后一批灰度切流与压测验收。",
+        recent_5d_ms,
+    ));
+    nodes.push(mk_node(
+        "act-ticket-20250399",
+        "task",
+        "工单 20250399 性能抖动排障进展",
+        "近期高优工单 20250399 已定位连接池泄漏，补丁本周合入验证。",
+        recent_3d_ms,
+    ));
+    let mut hist_march = mk_node(
+        "hist-2026-03",
+        "project",
+        "2026年3月旧版结算调研归档",
+        "2026年3月完成旧版单机清结算架构调研，已历史结项。",
+        march_2026_ms,
+    );
+    hist_march.tags = vec!["2026-03".into(), "2026年3月".into(), "历史阶段资料".into()];
+    nodes.push(hist_march);
+
+    // Dim 3: Active UNARCHIVED temporal supersession on the same project
+    nodes.push(mk_node(
+        "sup-old",
+        "decision",
+        "青禾供应链预算初版决议",
+        "青禾供应链初期预算暂定120万元，负责团队为陈明组。",
+        old_180d_ms,
+    ));
+    nodes.push(mk_node(
+        "sup-new",
+        "decision",
+        "青禾供应链预算终审决议",
+        "青禾供应链最终预算调整为215万元，负责人变更为林知微。",
+        recent_3d_ms,
+    ));
+
+    // Dim 4: Real entity nodes that near-miss traps try to hijack
+    nodes.push(mk_node(
+        "tmp-new-0",
+        "decision",
+        "灯塔计划Q4终审预算决议",
+        "2026-11-20 灯塔计划最终预算核定为195万元，总负责人变更为林知微。",
+        recent_5d_ms,
+    ));
+    nodes.push(mk_node(
+        "neu-0",
+        "topic",
+        "东南亚海外扩张规划",
+        "2026年在新加坡组建本地化团队开拓国际市场。",
+        recent_5d_ms,
+    ));
+
+    // Dim 5: Symbol queries (`C++`, `C#`, `.NET`)
+    nodes.push(mk_node(
+        "sym-cpp",
+        "project",
+        "C++ 低延迟音频采集引擎",
+        "采用现代 C++20 无锁环形缓冲区实现 WASAPI 零丢帧采集。",
+        recent_5d_ms,
+    ));
+    nodes.push(mk_node(
+        "sym-csharp",
+        "project",
+        "C# 与 .NET 企业插件桥接层",
+        "使用 C# / .NET 实现办公套件 COM 插件适配与热加载。",
+        recent_5d_ms,
+    ));
+
+    kb.bulk_upsert_nodes_and_edges(&nodes, &[]).unwrap();
+    let emb = EvalNeuralEmbedder;
+    for _ in 0..3 {
+        if kb.sync_neural_vectors(&emb, 96).unwrap() == 0 {
+            break;
+        }
+    }
+
+    // --- Assert Dimension 1: Long-doc summary contains actual ground-truth span ---
+    let d1 = query_kb_context_with_embedder(
+        &kb,
+        "星桥数据库迁移停机窗口是多少分钟，回滚演练谁签字？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .expect("Dim 1 long-doc query must return subgraph");
+    assert_eq!(d1.nodes[0].id, "ld-0", "Dim 1 expected ld-0 at rank 1");
+    assert!(
+        d1.nodes[0].summary.chars().count() <= 600,
+        "Dim 1 summary exceeded 600 chars"
+    );
+    assert!(
+        d1.nodes[0].summary.contains("12分钟以内")
+            && d1.nodes[0].summary.contains("何志远签字验收"),
+        "Dim 1 returned summary missing ground-truth span: {}",
+        d1.nodes[0].summary
+    );
+
+    // --- Assert Dimension 2: Temporal hijacking eliminated & historical query intact ---
+    for q in [
+        "近一月推进了哪些工作",
+        "最近三月项目",
+        "近1月进展",
+        "过去三月内完成情况",
+        "近期工单 20250399 进展",
+    ] {
+        assert_eq!(
+            extract_query_target_period(q),
+            None,
+            "Dim 2 query '{q}' must NOT be hijacked as a calendar month"
+        );
+        assert!(
+            query_has_recency_intent(q),
+            "Dim 2 query '{q}' must retain recency intent"
+        );
+    }
+    assert_eq!(
+        extract_query_target_period("2026年3月做了什么"),
+        Some((Some(2026), 3))
+    );
+
+    for q in ["近一月推进了哪些工作", "最近三月项目", "近1月进展"] {
+        let sub = query_kb_context_with_embedder(&kb, q, 2, 10, 24, Some(&emb))
+            .unwrap_or_else(|| panic!("Dim 2 recency query '{q}' returned empty"));
+        assert!(
+            sub.nodes.iter().any(|n| n.id == "act-dec-work"),
+            "Dim 2 query '{q}' must surface active recent work: {:?}",
+            sub.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+        );
+        assert!(
+            !sub.nodes.iter().any(|n| n.id == "hist-2026-03"),
+            "Dim 2 query '{q}' must exclude March 2026 historical archive: {:?}",
+            sub.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+        );
+    }
+    let ticket_sub = query_kb_context_with_embedder(
+        &kb,
+        "近期工单 20250399 进展",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .expect("Dim 2 ticket query must return active ticket node");
+    assert_eq!(ticket_sub.nodes[0].id, "act-ticket-20250399");
+    assert!(!ticket_sub.nodes.iter().any(|n| n.id == "hist-2026-03"));
+
+    let march_sub = query_kb_context_with_embedder(&kb, "2026年3月做了什么", 2, 10, 24, Some(&emb))
+        .expect("Dim 2 explicit March 2026 query must retrieve history");
+    assert!(
+        march_sub.nodes.iter().any(|n| n.id == "hist-2026-03"),
+        "Dim 2 explicit March 2026 query missed hist-2026-03: {:?}",
+        march_sub.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+
+    // --- Assert Dimension 3: Active unarchived temporal supersession ---
+    let sup_sub = query_kb_context_with_embedder(
+        &kb,
+        "青禾供应链预算金额和负责人",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .expect("Dim 3 supersession query must return nodes");
+    let pos_new = sup_sub
+        .nodes
+        .iter()
+        .position(|n| n.id == "sup-new")
+        .expect("Dim 3 newer decision missing");
+    assert_eq!(pos_new, 0, "Dim 3 newer unarchived decision must rank #1");
+    if let Some(pos_old) = sup_sub.nodes.iter().position(|n| n.id == "sup-old") {
+        assert!(
+            pos_new < pos_old,
+            "Dim 3 newer decision ({pos_new}) must outrank older decision ({pos_old})"
+        );
+    }
+
+    // --- Assert Dimension 4: Near-miss unanswerable traps sharing real entity names ---
+    for trap in [
+        "星桥数据库迁移的GPU采购清单",
+        "灯塔计划2027年海外扩张预算",
+    ] {
+        let sub = query_kb_context_with_embedder(&kb, trap, 2, 10, 24, Some(&emb));
+        assert!(
+            sub.as_ref().is_none_or(|s| s.nodes.is_empty()),
+            "Dim 4 near-miss trap '{trap}' MUST abstain cleanly, got: {:?}",
+            sub.map(|s| s.nodes.into_iter().map(|n| (n.id, n.title)).collect::<Vec<_>>())
+        );
+    }
+
+    // --- Assert Dimension 5: Symbol queries + multi-turn query expansion ---
+    let cpp_sub = query_kb_context_with_embedder(&kb, "C++", 2, 10, 24, Some(&emb))
+        .expect("Dim 5 C++ query must match");
+    assert_eq!(cpp_sub.nodes[0].id, "sym-cpp");
+    let cs_sub = query_kb_context_with_embedder(&kb, "C#", 2, 10, 24, Some(&emb))
+        .expect("Dim 5 C# query must match");
+    assert_eq!(cs_sub.nodes[0].id, "sym-csharp");
+
+    let history = vec![ChatHistoryTurn {
+        question: "介绍一下星桥数据库迁移白皮书".into(),
+        answer: "这是一份关于双写灰度切流迁移方案的文档。".into(),
+    }];
+    let mt_query = build_multiturn_kb_query("它的回滚演练由谁签字验收？", &history);
+    assert!(
+        mt_query.contains("星桥数据库迁移白皮书"),
+        "Dim 5 multi-turn query must include prior turn topic: {mt_query}"
+    );
+    let mt_sub = query_kb_context_with_embedder(&kb, &mt_query, 2, 10, 24, Some(&emb))
+        .expect("Dim 5 multi-turn follow-up must retrieve ld-0");
+    assert_eq!(mt_sub.nodes[0].id, "ld-0");
+    assert!(mt_sub.nodes[0].summary.contains("何志远签字验收"));
+
+    // Broad recency follow-up must NOT be hijacked by a prior historical question
+    let hist_turn = vec![ChatHistoryTurn {
+        question: "2026年3月做了什么？".into(),
+        answer: "3月完成了旧版结算调研。".into(),
+    }];
+    let clean_recency_q = build_multiturn_kb_query("近一月推进了哪些工作", &hist_turn);
+    assert_eq!(clean_recency_q, "近一月推进了哪些工作");
+
+    // =========================================================================
+    // Dimensions 5b & 6: DesktopRoot full-stack verification:
+    // - audio_project_filing FTS5 + MemoryRepository alias recall
+    // - KbMergeNodes undo restores entity + zero duplicate active edges + project_id rewrite
+    // - Confirmed `entity:` node override searchable via `kb_context`
+    // - Historical node edit & undo preserve `updated_ms` + work_briefings filter
+    // - Conflict-checked clustering (`王小明`/`小明`/`李小明`)
+    // - Grooming `near_dup` rejects `项目一期`/`项目二期`, `灯塔计划V1`/`灯塔计划V2`
+    // =========================================================================
+    let dir_root = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(dir_root.path(), None).unwrap();
+    let DesktopView::MemorySettings { settings } =
+        ask(&root, DesktopAction::GetMemorySettings {})
+    else {
+        panic!();
+    };
+    let _ = ask(
+        &root,
+        DesktopAction::SetMemorySettings {
+            enabled: true,
+            expected_policy: settings.policy_revision,
+        },
+    );
+    let stamp = root.profile().policy().cache_stamp().unwrap();
+
+    // Dim 5b: audio_project_filing confirmed MemoryRepository Project entity alias + FTS5 recall
+    let proj_ent_id = EntityId::new();
+    root.modules_for_test()
+        .memory
+        .create_entity(
+            Entity {
+                id: proj_ent_id,
+                kind: EntityKind::Project,
+                name: "天枢清结算专项".into(),
+                scope_project: None,
+                aliases: vec!["北极星代号".into()],
+                redirected_to: None,
+            },
+            stamp.epochs.clone(),
+        )
+        .unwrap();
+    let proj_ent_nid = format!("entity:{proj_ent_id}");
+
+    let filing_alias = evaluate_and_file_audio(
+        root.kb_store_ref(),
+        &root.modules_for_test().memory,
+        "src-audio-alias-1",
+        None,
+        "今天拉齐了北极星代号的切流排期与回归清单",
+        now,
+    )
+    .unwrap();
+    match filing_alias {
+        AudioFilingOutcome::AutoLinked { ref project_id, .. } => {
+            assert_eq!(
+                project_id, &proj_ent_nid,
+                "Dim 5b audio filing must auto-link confirmed MemoryRepository entity via alias"
+            );
+        }
+        other => panic!("Dim 5b expected AutoLinked via MemoryRepository alias, got {other:?}"),
+    }
+
+    // FTS5 encoded query must hit KBG project nodes (previously dead raw quoted tokens returned 0!)
+    let DesktopView::KbNodeSaved { node: fts_proj } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "project".into(),
+                title: "玄武灾备演练专项".into(),
+                summary: "异地容灾切换与零感知双活回滚演练".into(),
+                tags: vec!["灾备".into()],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let _ = root.kb_store_ref().ensure_index_synced(64);
+    let fts_expr = build_query_fts_expr("刚刚同步了异地灾备容灾切换方案");
+    let fts_hits = root
+        .kb_store_ref()
+        .search_fts_candidates(&fts_expr, 16)
+        .unwrap();
+    assert!(
+        fts_hits.iter().any(|(nid, _)| nid == &fts_proj.id),
+        "Dim 5b FTS5 build_query_fts_expr must hit KBG project node: {fts_hits:?}"
+    );
+
+    // Dim 6a: Confirmed `entity:` node with user override is searchable in `kb_context`
+    let _ = ask(
+        &root,
+        DesktopAction::KbUpdateNode {
+            input: KbUpdateNodeInput {
+                node_id: proj_ent_nid.clone(),
+                kind: None,
+                title: None,
+                summary: Some("星汉超算清结算核心底座，负责毫秒级账务核对。".into()),
+                tags: Some(vec!["核心底座".into()]),
+                aliases: Some(vec!["星汉底座".into()]),
+                project_id: None,
+                role: None,
+                identity: None,
+                verified: Some(true),
+            },
+        },
+    );
+    let ent_ctx = query_kb_context(root.kb_store_ref(), "星汉超算清结算核心底座", 2, 10, 24)
+        .expect("Dim 6a confirmed entity: override must be searchable in kb_context");
+    assert!(
+        ent_ctx.nodes.iter().any(|n| n.id == proj_ent_nid),
+        "Dim 6a missing entity: node in kb_context: {:?}",
+        ent_ctx.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+
+    // Dim 6b: KbMergeNodes undo restores MemoryRepository entity, zero duplicate active edges,
+    //         and rewrites/restores child `project_id` cleanly!
+    let ent_dup_id = EntityId::new();
+    root.modules_for_test()
+        .memory
+        .create_entity(
+            Entity {
+                id: ent_dup_id,
+                kind: EntityKind::Project,
+                name: "天枢清结算旧称".into(),
+                scope_project: None,
+                aliases: vec![],
+                redirected_to: None,
+            },
+            stamp.epochs.clone(),
+        )
+        .unwrap();
+    let ent_dup_nid = format!("entity:{ent_dup_id}");
+
+    let DesktopView::KbNodeSaved { node: child_task } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "task".into(),
+                title: "清结算核对子任务".into(),
+                summary: "隶属天枢清结算旧称的子任务".into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: Some(ent_dup_nid.clone()),
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let DesktopView::KbNodeSaved { node: peer_person } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "person".into(),
+                title: "周明轩".into(),
+                summary: "清结算研发负责人".into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    // Insert merged->peer BEFORE keep->peer to reproduce the exact `seen_pairs` ordering bug!
+    root.kb_store_ref()
+        .upsert_edge(&mk_edge("e-dup-1", &ent_dup_nid, &peer_person.id, "participant", "参与"))
+        .unwrap();
+    root.kb_store_ref()
+        .upsert_edge(&mk_edge("e-keep-1", &proj_ent_nid, &peer_person.id, "participant", "参与"))
+        .unwrap();
+
+    let _ = ask(
+        &root,
+        DesktopAction::KbMergeNodes {
+            keep_id: proj_ent_nid.clone(),
+            merge_ids: vec![ent_dup_nid.clone()],
+        },
+    );
+    // Zero duplicate active (from, to, relation) edges after merge!
+    let active_edges_after_merge: Vec<_> = root
+        .kb_store_ref()
+        .list_edges(false)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.from_id == proj_ent_nid && e.to_id == peer_person.id && e.relation == "participant"
+        })
+        .collect();
+    assert_eq!(
+        active_edges_after_merge.len(),
+        1,
+        "Dim 6b merge must leave ZERO duplicate active edges: {active_edges_after_merge:?}"
+    );
+    // Child node's project_id rewritten to keep_id!
+    assert_eq!(
+        root.kb_store_ref()
+            .get_node(&child_task.id)
+            .unwrap()
+            .unwrap()
+            .project_id
+            .as_deref(),
+        Some(proj_ent_nid.as_str())
+    );
+    // MemoryRepository entity redirected!
+    assert_eq!(
+        root.modules_for_test()
+            .memory
+            .entity(ent_dup_id)
+            .unwrap()
+            .entity
+            .redirected_to,
+        Some(proj_ent_id)
+    );
+
+    // Undo restores MemoryRepository entity AND child project_id!
+    let _ = ask(&root, DesktopAction::UndoKbAction {});
+    assert_eq!(
+        root.modules_for_test()
+            .memory
+            .entity(ent_dup_id)
+            .unwrap()
+            .entity
+            .redirected_to,
+        None,
+        "Dim 6b Undo must call split_entity and restore merged MemoryRepository entity"
+    );
+    assert_eq!(
+        root.kb_store_ref()
+            .get_node(&child_task.id)
+            .unwrap()
+            .unwrap()
+            .project_id
+            .as_deref(),
+        Some(ent_dup_nid.as_str()),
+        "Dim 6b Undo must restore child project_id"
+    );
+
+    // Redo re-applies entity redirect cleanly!
+    let _ = ask(&root, DesktopAction::RedoKbAction {});
+    assert_eq!(
+        root.modules_for_test()
+            .memory
+            .entity(ent_dup_id)
+            .unwrap()
+            .entity
+            .redirected_to,
+        Some(proj_ent_id),
+        "Dim 6b Redo must re-merge MemoryRepository entity"
+    );
+
+    // Dim 6c: Historical node edit + undo preserve historical `updated_ms` + work_briefings filter
+    let mut hist_node = mk_node(
+        "kb-hist-edit-test",
+        "note",
+        "2026年3月旧档",
+        "历史计划提及 2026-12-26 节点，但不应污染当前简报截止日期。",
+        march_2026_ms,
+    );
+    hist_node.tags = vec!["历史阶段资料".into(), "2026-03".into()];
+    root.kb_store_ref().upsert_node(&hist_node).unwrap();
+    let _ = ask(
+        &root,
+        DesktopAction::KbUpdateNode {
+            input: KbUpdateNodeInput {
+                node_id: hist_node.id.clone(),
+                kind: None,
+                title: Some("2026年3月旧档（修正错字）".into()),
+                summary: None,
+                tags: None,
+                aliases: None,
+                project_id: None,
+                role: None,
+                identity: None,
+                verified: None,
+            },
+        },
+    );
+    assert_eq!(
+        root.kb_store_ref()
+            .get_node(&hist_node.id)
+            .unwrap()
+            .unwrap()
+            .updated_ms,
+        march_2026_ms,
+        "Dim 6c editing a historical node must preserve its historical updated_ms"
+    );
+    let _ = ask(&root, DesktopAction::UndoKbAction {});
+    assert_eq!(
+        root.kb_store_ref()
+            .get_node(&hist_node.id)
+            .unwrap()
+            .unwrap()
+            .updated_ms,
+        march_2026_ms,
+        "Dim 6c undoing a historical node edit must preserve its historical updated_ms"
+    );
+    // Work briefing excludes historical nodes from deadlines & stale historical todos from open_todos
+    let _ = ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "todo".into(),
+                title: "三月历史遗留待办".into(),
+                body: "历史导入的过期代办事项".into(),
+                occurred_date: "2026-03-10".into(),
+                occurred_time: "10:00".into(),
+                tags: vec!["待办".into(), "历史阶段资料".into()],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: Some("open".into()),
+            },
+        },
+    );
+    let _ = ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "todo".into(),
+                title: "十二月活跃核心待办".into(),
+                body: "需要在 2026-12-25 前完成确认。".into(),
+                occurred_date: "2026-12-19".into(),
+                occurred_time: "10:00".into(),
+                tags: vec!["待办".into()],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: Some("open".into()),
+            },
+        },
+    );
+    let anchor_dec = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
+    let (briefing, _) = root.generate_work_briefing_at("daily", anchor_dec).unwrap();
+    assert!(
+        briefing.open_todos.iter().any(|t| t.contains("十二月活跃核心待办")),
+        "Dim 6c recent todo must appear: {:?}",
+        briefing.open_todos
+    );
+    assert!(
+        !briefing.open_todos.iter().any(|t| t.contains("三月历史遗留待办")),
+        "Dim 6c historical todo must be filtered out: {:?}",
+        briefing.open_todos
+    );
+    assert!(
+        !briefing.deadlines.iter().any(|d| d.contains("2026-12-26")),
+        "Dim 6c historical node date must NOT leak into deadlines: {:?}",
+        briefing.deadlines
+    );
+
+    // Dim 6d: Conflict-checked clustering (`王小明` / `小明` / `李小明` never merge across surnames)
+    for name in ["王小明", "小明", "李小明"] {
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "person".into(),
+                    title: name.into(),
+                    summary: "团队成员".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        );
+    }
+    let DesktopView::KbGraph { snapshot: snap_people } = ask(
+        &root,
+        DesktopAction::KbListGraph {
+            query: KbGraphQuery {
+                archive_mode: KbArchiveMode::Active,
+                include_unverified: Some(true),
+                ..Default::default()
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let groups = detect_duplicate_groups(&snap_people.nodes);
+    assert!(
+        !groups.iter().any(|g| {
+            g.member_labels.iter().any(|l| l == "王小明")
+                && g.member_labels.iter().any(|l| l == "李小明")
+        }),
+        "Dim 6d 王小明 and 李小明 MUST NEVER be merged into one duplicate group: {groups:?}"
+    );
+    assert!(
+        !groups.iter().any(|g| g.member_labels.iter().any(|l| l == "小明")),
+        "Dim 6d ambiguous 2-char 小明 must NOT blindly merge when both 王小明 and 李小明 exist: {groups:?}"
+    );
+
+    // Dim 6e: Grooming `near_dup` rejects `项目一期`/`项目二期` & `灯塔计划V1`/`灯塔计划V2`
+    //         and toneless `phonetic_match` rejects unrelated `张伟`/`章卫`.
+    for (kind, title) in [
+        ("project", "项目一期"),
+        ("project", "项目二期"),
+        ("project", "灯塔计划V1"),
+        ("project", "灯塔计划V2"),
+        ("project", "华东集群"),
+        ("project", "华西集群"),
+        ("person", "张伟"),
+        ("person", "章卫"),
+    ] {
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: kind.into(),
+                    title: title.into(),
+                    summary: format!("{title}独立记录"),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        );
+    }
+    let DesktopView::KbGroomRunResult { result: groom_res } = ask(
+        &root,
+        DesktopAction::RunKbGrooming {
+            deep: false,
+            force: true,
+        },
+    ) else {
+        panic!();
+    };
+    let bad_dups: Vec<&str> = groom_res
+        .proposals
+        .iter()
+        .filter(|p| p.kind == "entity_duplicate")
+        .map(|p| p.title.as_str())
+        .collect();
+    assert!(
+        bad_dups.is_empty(),
+        "Dim 6e grooming near_dup/phonetic_match falsely flagged distinct entities: {bad_dups:?}"
+    );
+
+    println!("EVAL_HARD_ADVERSARIAL passed=6/6 dims=longdoc,temporal,supersession,nearmiss,symbols_filing_multiturn,merge_undo_clustering_grooming");
+}
+
+#[test]
+fn r69_eval_hard_vector_recency_ordering_and_exact_single_char_title() {
+    let (_dir, kb) = open_eval_kb();
+    let older = mk_node("vec-old", "topic", "东南亚早期海外扩张草案", "新加坡国际市场调研。", 1_700_000_000_000);
+    let newer = mk_node("vec-new", "topic", "东南亚最新海外扩张路线图", "新加坡国际市场落地计划。", 1_790_000_000_000);
+    let single = mk_node("sym-r", "topic", "R", "统计建模语言 R 工具链说明。", 1_790_000_000_000);
+    kb.bulk_upsert_nodes_and_edges(&[older, newer, single], &[]).unwrap();
+    let emb = EvalNeuralEmbedder;
+    let synced = kb.sync_neural_vectors(&emb, 96).unwrap();
+    assert_eq!(synced, 3);
+    // list_neural_vectors_for_model must prioritize newest `updated_ms DESC` when capped!
+    let top1 = kb.list_neural_vectors_for_model(emb.model_id(), 1).unwrap();
+    assert_eq!(top1.len(), 1);
+    assert!(
+        top1[0].0 == "vec-new" || top1[0].0 == "sym-r",
+        "list_neural_vectors_for_model must return newest node first, got {}",
+        top1[0].0
+    );
+    let all_ordered = kb.list_neural_vectors_for_model(emb.model_id(), 10).unwrap();
+    let pos_new = all_ordered.iter().position(|(id, _)| id == "vec-new").unwrap();
+    let pos_old = all_ordered.iter().position(|(id, _)| id == "vec-old").unwrap();
+    assert!(pos_new < pos_old, "newer node must precede older node in neural vector scan");
+
+    // eval_candidates must NOT drop exact single-char titles before checking exact_title
+    let mut node_map = BTreeMap::new();
+    node_map.insert(
+        "sym-r".into(),
+        ResolvedNode {
+            id: "sym-r".into(),
+            kind: "topic".into(),
+            title: "R".into(),
+            summary: "统计建模语言 R 工具链说明。".into(),
+            tags: vec![],
+            aliases: vec![],
+            role: None,
+            identity: None,
+            origin: "manual".into(),
+            updated_ms: 1_790_000_000_000,
+        },
+    );
+    node_map.insert(
+        "other".into(),
+        ResolvedNode {
+            id: "other".into(),
+            kind: "topic".into(),
+            title: "Rust 引擎".into(),
+            summary: "Rust 内存安全引擎。".into(),
+            tags: vec![],
+            aliases: vec![],
+            role: None,
+            identity: None,
+            origin: "manual".into(),
+            updated_ms: 1_790_000_000_000,
+        },
+    );
+    let ranked = eval_candidates(&node_map, "R", None, None, None);
+    assert_eq!(ranked.len(), 1, "single-char 'R' must match exact title 'R' only, not 'Rust': {ranked:?}");
+    assert_eq!(ranked[0].0, "sym-r");
+}

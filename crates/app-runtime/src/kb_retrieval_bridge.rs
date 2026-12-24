@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -35,6 +35,9 @@ const MAX_ITEMS: usize = 12;
 const MAX_RESPONSE_CHARS: usize = 4_500;
 const MAX_SLICE_CHARS: usize = 3_000;
 const DEFAULT_MAX_CALLS: usize = 8;
+const MAX_CONCURRENT_CONNS: usize = 4;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+const READ_POLL_SLICE: Duration = Duration::from_millis(150);
 
 pub type PermitSourceFn = Arc<dyn Fn(&SourceRecord) -> bool + Send + Sync>;
 pub type BridgeSemanticSearchFn = Arc<dyn Fn(&str, usize) -> Vec<SemanticHit> + Send + Sync>;
@@ -63,6 +66,7 @@ pub struct RetrievalBridgeHandle {
     token: Zeroizing<String>,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     #[cfg(test)]
     calls_used: Arc<AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -171,6 +175,86 @@ fn source_permitted(cfg: &RetrievalBridgeConfig, record: &SourceRecord) -> bool 
     true
 }
 
+struct BridgeState {
+    cfg: RetrievalBridgeConfig,
+    token: Zeroizing<String>,
+    listen_port: u16,
+    stop: Arc<AtomicBool>,
+    calls_used: Arc<AtomicUsize>,
+    max_calls: usize,
+    active_conns: Arc<AtomicUsize>,
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(counter: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNS {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveConnGuard(counter.clone())),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn is_allowed_host(raw: &str, listen_port: u16) -> bool {
+    let host = raw.trim();
+    if host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let expected_ip = format!("127.0.0.1:{listen_port}");
+    let expected_local = format!("localhost:{listen_port}");
+    host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_local)
+}
+
+enum ReadStep {
+    Bytes(usize),
+    Eof,
+    TimedOut,
+    Stopped,
+    IoError,
+}
+
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> ReadStep {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return ReadStep::Stopped;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return ReadStep::TimedOut;
+        };
+        let _ = stream.set_read_timeout(Some(remaining.min(READ_POLL_SLICE)));
+        match stream.read(buf) {
+            Ok(0) => return ReadStep::Eof,
+            Ok(n) => return ReadStep::Bytes(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return ReadStep::IoError,
+        }
+    }
+}
+
 impl RetrievalBridgeHandle {
     pub fn start(config: RetrievalBridgeConfig) -> Option<Self> {
         if config.retrieval_scope != UseScope::LongTerm && config.app_control_root.is_none() {
@@ -183,14 +267,21 @@ impl RetrievalBridgeHandle {
         let token = mint_token();
         let stop = Arc::new(AtomicBool::new(false));
         let calls_used = Arc::new(AtomicUsize::new(0));
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let max_calls = if config.max_calls == 0 { DEFAULT_MAX_CALLS } else { config.max_calls };
-        let t_token = token.clone();
-        let t_stop = stop.clone();
-        let t_calls = calls_used.clone();
+        let state = Arc::new(BridgeState {
+            cfg: config,
+            token: token.clone(),
+            listen_port: addr.port(),
+            stop: stop.clone(),
+            calls_used: calls_used.clone(),
+            max_calls,
+            active_conns: active_conns.clone(),
+        });
         let worker = std::thread::Builder::new()
             .name("memoweave-retrieval-bridge".into())
             .spawn(move || {
-                serve_loop(listener, config, t_token, t_stop, t_calls, max_calls);
+                serve_loop(listener, state);
             })
             .ok()?;
         Some(Self {
@@ -198,6 +289,7 @@ impl RetrievalBridgeHandle {
             token,
             addr,
             stop,
+            active_conns,
             #[cfg(test)]
             calls_used,
             worker: Some(worker),
@@ -228,6 +320,10 @@ impl Drop for RetrievalBridgeHandle {
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
         if let Some(w) = self.worker.take() {
             let _ = w.join();
+        }
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        while self.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -294,24 +390,36 @@ fn trim_json_to_char_cap(val: &mut Value, cap: usize) {
     }
 }
 
-fn serve_loop(
-    listener: TcpListener,
-    cfg: RetrievalBridgeConfig,
-    token: Zeroizing<String>,
-    stop: Arc<AtomicBool>,
-    calls_used: Arc<AtomicUsize>,
-    max_calls: usize,
-) {
-    while !stop.load(Ordering::Acquire) {
+fn serve_loop(listener: TcpListener, state: Arc<BridgeState>) {
+    while !state.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                if stop.load(Ordering::Acquire) {
+                if state.stop.load(Ordering::Acquire) {
                     break;
                 }
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                handle_conn(&mut stream, &cfg, &token, &calls_used, max_calls);
+                let Some(guard) = try_acquire_conn(&state.active_conns) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    write_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({"error": "bridge_busy"}),
+                    );
+                    continue;
+                };
+                let conn_state = state.clone();
+                if std::thread::Builder::new()
+                    .name("memoweave-bridge-conn".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_conn(&mut stream, &conn_state);
+                    })
+                    .is_err()
+                {
+                    // Guard drops cleanly when spawn fails; nothing else needed.
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(8));
@@ -321,29 +429,42 @@ fn serve_loop(
     }
 }
 
-fn handle_conn(
-    stream: &mut TcpStream,
-    cfg: &RetrievalBridgeConfig,
-    expected_token: &str,
-    calls_used: &AtomicUsize,
-    max_calls: usize,
-) {
+fn handle_conn(stream: &mut TcpStream, state: &BridgeState) {
+    let cfg = &state.cfg;
+    let expected_token = state.token.as_str();
+    let calls_used = &state.calls_used;
+    let max_calls = state.max_calls;
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(n) => {
+        match read_with_deadline(stream, &mut chunk, deadline, &state.stop) {
+            ReadStep::Bytes(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     break pos;
                 }
                 if buf.len() > MAX_HEADER_BYTES {
-                    write_response(stream, 431, "Header Too Large", &json!({"error": "header_too_large"}));
+                    write_response(
+                        stream,
+                        431,
+                        "Header Too Large",
+                        &json!({"error": "header_too_large"}),
+                    );
                     return;
                 }
             }
-            Err(_) => return,
+            ReadStep::TimedOut => {
+                write_response(
+                    stream,
+                    408,
+                    "Request Timeout",
+                    &json!({"error": "request_timeout"}),
+                );
+                return;
+            }
+            ReadStep::Eof | ReadStep::Stopped | ReadStep::IoError => return,
         }
     };
     let head_str = match std::str::from_utf8(&buf[..header_end]) {
@@ -358,26 +479,49 @@ fn handle_conn(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_owned();
-    let is_tools_list = method == "GET" && path == "/v1/tools/list";
-    if !is_tools_list && method != "POST" {
-        write_response(stream, 405, "Method Not Allowed", &json!({"error": "method_not_allowed"}));
-        return;
-    }
     let mut content_len: usize = 0;
     let mut got_token: Option<String> = None;
+    let mut host_count: usize = 0;
+    let mut host_forbidden = false;
+    let mut origin_forbidden = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
+            if k.eq_ignore_ascii_case("host") {
+                host_count += 1;
+                if host_count > 1 || !is_allowed_host(v, state.listen_port) {
+                    host_forbidden = true;
+                }
+            } else if k.eq_ignore_ascii_case("origin") {
+                if !v.trim().is_empty() {
+                    origin_forbidden = true;
+                }
+            } else if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(usize::MAX);
             } else if k.eq_ignore_ascii_case("x-memoweave-token") {
                 got_token = Some(v.trim().to_owned());
             } else if k.eq_ignore_ascii_case("authorization") {
                 let raw = v.trim();
-                if let Some(rest) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
+                if let Some(rest) = raw
+                    .strip_prefix("Bearer ")
+                    .or_else(|| raw.strip_prefix("bearer "))
+                {
                     got_token = Some(rest.trim().to_owned());
                 }
             }
         }
+    }
+    if host_forbidden {
+        write_response(stream, 403, "Forbidden", &json!({"error": "forbidden_host"}));
+        return;
+    }
+    if origin_forbidden {
+        write_response(stream, 403, "Forbidden", &json!({"error": "forbidden_origin"}));
+        return;
+    }
+    let is_tools_list = method == "GET" && path == "/v1/tools/list";
+    if !is_tools_list && method != "POST" {
+        write_response(stream, 405, "Method Not Allowed", &json!({"error": "method_not_allowed"}));
+        return;
     }
     let Some(tok) = got_token else {
         write_response(stream, 401, "Unauthorized", &json!({"error": "unauthorized"}));
@@ -403,16 +547,30 @@ fn handle_conn(
     }
     let body_start = header_end + 4;
     while buf.len() < body_start + content_len {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
+        match read_with_deadline(stream, &mut chunk, deadline, &state.stop) {
+            ReadStep::Bytes(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() > body_start + max_body {
-                    write_response(stream, 413, "Payload Too Large", &json!({"error": "payload_too_large"}));
+                    write_response(
+                        stream,
+                        413,
+                        "Payload Too Large",
+                        &json!({"error": "payload_too_large"}),
+                    );
                     return;
                 }
             }
-            Err(_) => return,
+            ReadStep::Eof => break,
+            ReadStep::TimedOut => {
+                write_response(
+                    stream,
+                    408,
+                    "Request Timeout",
+                    &json!({"error": "request_timeout"}),
+                );
+                return;
+            }
+            ReadStep::Stopped | ReadStep::IoError => return,
         }
     }
     let body_slice = &buf[body_start..buf.len().min(body_start + content_len)];
@@ -598,16 +756,22 @@ struct ListVisualSourcesReq {
 }
 
 fn score_text_match(query_lc: &str, label: &str, text: &str) -> f64 {
-    let (bigrams, ascii) = extract_terms(query_lc);
-    let q_syns = match_synonym_groups(query_lc);
-    if bigrams.is_empty() && ascii.is_empty() && q_syns.is_empty() {
+    let query_lc = query_lc.trim();
+    if query_lc.is_empty() {
         return 0.0;
     }
     let lbl_lc = label.to_lowercase();
     let txt_lc = text.to_lowercase();
+    let (bigrams, ascii) = extract_terms(query_lc);
+    let q_syns = match_synonym_groups(query_lc);
     let mut score = 0.0f64;
-    if !query_lc.is_empty() && (lbl_lc.contains(query_lc) || txt_lc.contains(query_lc)) {
+    if lbl_lc == query_lc || (query_lc.chars().count() >= 2 && lbl_lc.contains(query_lc)) {
+        score += 12.0;
+    } else if query_lc.chars().count() >= 2 && txt_lc.contains(query_lc) {
         score += 10.0;
+    }
+    if bigrams.is_empty() && ascii.is_empty() && q_syns.is_empty() {
+        return score;
     }
     for bg in &bigrams {
         if lbl_lc.contains(bg.as_str()) {
@@ -1062,22 +1226,75 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
     if let Some(mem) = &cfg.memory
         && let Ok(all) = mem.list_entities(256)
     {
+        let overrides = cfg
+            .kb
+            .as_ref()
+            .and_then(|kb| kb.list_overrides().ok())
+            .unwrap_or_default();
+        let archives = cfg
+            .kb
+            .as_ref()
+            .and_then(|kb| kb.list_archives().ok())
+            .unwrap_or_default();
+        let merges = cfg
+            .kb
+            .as_ref()
+            .and_then(|kb| kb.list_merges().ok())
+            .unwrap_or_default();
         let q_lc = q.to_lowercase();
         let mut hits: Vec<(f64, Value)> = Vec::new();
         for rev in all {
             let e = rev.entity;
-            let hay = format!("{} {}", e.name, e.aliases.join(" "));
-            let sc = score_text_match(&q_lc, &e.name, &hay);
+            let nid = format!("entity:{}", e.id);
+            if archives
+                .get(&("node".into(), nid.clone()))
+                .is_some_and(|a| a.archived)
+                || KbStore::resolve_merge_target(&merges, &nid) != nid
+            {
+                continue;
+            }
+            let ov = overrides.get(&nid);
+            if ov.is_some_and(|o| o.deleted) {
+                continue;
+            }
+            let name = ov
+                .and_then(|o| o.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(e.name);
+            let mut aliases = e.aliases;
+            if let Some(ov_al) = ov.and_then(|o| o.aliases.as_ref()) {
+                for a in ov_al {
+                    let clean = a.trim();
+                    if !clean.is_empty()
+                        && !aliases.iter().any(|x| x.trim().eq_ignore_ascii_case(clean))
+                    {
+                        aliases.push(clean.to_owned());
+                    }
+                }
+            }
+            let summary = ov.and_then(|o| o.summary.as_deref()).unwrap_or("");
+            let tags = ov
+                .and_then(|o| o.tags.as_deref())
+                .unwrap_or(&[])
+                .join(" ");
+            let hay = format!("{} {} {} {}", name, aliases.join(" "), tags, summary);
+            let sc = score_text_match(&q_lc, &name, &hay);
             if sc >= 2.0 {
-                hits.push((
-                    sc,
-                    json!({
-                        "entity_id": e.id.to_string(),
-                        "kind": format!("{:?}", e.kind).to_lowercase(),
-                        "name": e.name,
-                        "aliases": e.aliases,
-                    }),
-                ));
+                let mut item = json!({
+                    "entity_id": e.id.to_string(),
+                    "node_id": nid,
+                    "kind": ov
+                        .and_then(|o| o.kind.clone())
+                        .unwrap_or_else(|| format!("{:?}", e.kind).to_lowercase()),
+                    "name": name,
+                    "aliases": aliases,
+                });
+                if !summary.trim().is_empty() {
+                    item["summary"] = json!(summary.chars().take(400).collect::<String>());
+                }
+                hits.push((sc, item));
             }
         }
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1533,6 +1750,130 @@ mod tests {
         assert_eq!(handle.calls_used(), 8);
         drop(handle);
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_err());
+    }
+
+    #[test]
+    fn p2_01_bridge_hardening_blocks_dns_rebinding_origin_csrf_and_slowloris_without_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::open(dir.path()).unwrap();
+        let sources = Arc::new(SourceStore::new(
+            profile.storage().module_writer("ING").unwrap(),
+            profile.storage().read_view(),
+            Arc::new(profile.blobs().unwrap()),
+            Arc::new(|_, _| true),
+        ));
+        let kb = KbStore::new(profile).unwrap();
+        let handle = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources,
+            memory: None,
+            kb: Some(kb),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::LongTerm,
+            permit_source: Arc::new(|_| true),
+            allowed_source_ids: None,
+            max_calls: 32,
+            allow_visual_chat_context: false,
+            perception: None,
+            turn_visuals: None,
+            app_control_root: None,
+            allow_high_risk: false,
+        })
+        .unwrap();
+        let addr = handle.addr;
+        let port = addr.port();
+        let tok_buf = handle.spec().token;
+        let tok = tok_buf.as_str();
+        let body = r#"{"query":"test"}"#;
+
+        // 1. DNS Rebinding: bad Host header -> 403 Forbidden
+        let bad_host_req = format!(
+            "POST /v1/query_kg HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(http_raw(addr, &bad_host_req).0, 403);
+
+        // Wrong port on loopback Host -> 403 Forbidden
+        let wrong_port_req = format!(
+            "POST /v1/query_kg HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            port.wrapping_add(1).max(1),
+            body.len()
+        );
+        assert_eq!(http_raw(addr, &wrong_port_req).0, 403);
+
+        // 2. Browser CSRF: non-empty Origin header -> 403 Forbidden
+        let origin_req = format!(
+            "POST /v1/query_kg HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(http_raw(addr, &origin_req).0, 403);
+
+        // 3. Valid Host: 127.0.0.1:<port> & localhost:<port> + Bearer token -> 200 OK
+        for valid_host in [format!("127.0.0.1:{port}"), format!("LOCALHOST:{port}")] {
+            let ok_req = format!(
+                "POST /v1/query_kg HTTP/1.1\r\nHost: {valid_host}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert_eq!(http_raw(addr, &ok_req).0, 200, "valid Host {valid_host} must pass");
+        }
+
+        // 4. Slowloris client dripping bytes slowly must NOT block a concurrent request,
+        //    and must be forcefully timed out after REQUEST_DEADLINE!
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        slow.write_all(b"POST /v1/query_kg HTTP/1.1\r\nH").unwrap();
+        slow.flush().unwrap();
+
+        // While slowloris holds slot 1, a normal request on another socket returns 200 immediately.
+        let t_ok = Instant::now();
+        let ok_req = format!(
+            "POST /v1/query_kg HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(http_raw(addr, &ok_req).0, 200);
+        assert!(
+            t_ok.elapsed() < Duration::from_secs(1),
+            "concurrent valid request must not stall behind slowloris"
+        );
+
+        // Drip one more byte mid-way; server must STILL enforce total REQUEST_DEADLINE and send 408.
+        std::thread::sleep(Duration::from_millis(1200));
+        let _ = slow.write_all(b"o");
+        let _ = slow.flush();
+        let mut slow_resp = String::new();
+        let _ = slow.read_to_string(&mut slow_resp);
+        assert!(
+            slow_resp.starts_with("HTTP/1.1 408 "),
+            "slowloris connection must be terminated with 408 after deadline, got: {slow_resp:?}"
+        );
+        drop(slow);
+
+        // 5. Connection cap: 4 stalled slots -> 5th immediately returns 503 Service Unavailable,
+        //    and Drop terminates cleanly without hanging!
+        let mut stalls = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNS {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"P").unwrap();
+            stalls.push(s);
+        }
+        // Give accept loop a moment to register all 4 active connections.
+        let cap_deadline = Instant::now() + Duration::from_secs(1);
+        while handle.active_conns.load(Ordering::Acquire) < MAX_CONCURRENT_CONNS
+            && Instant::now() < cap_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(http_raw(addr, &ok_req).0, 503);
+
+        let drop_start = Instant::now();
+        drop(handle);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "Drop must never hang on active slowloris sockets"
+        );
+        drop(stalls);
     }
 }
 

@@ -10,6 +10,17 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingMode {
+    /// Out-of-band 43-char high-entropy QR token (host cert authenticated out-of-band).
+    QrToken,
+    /// 6-digit LAN discovery short code (requires explicit host approval + SAS confirmation).
+    ShortCode,
+}
+
+pub const MAX_QR_PAIRING_ATTEMPTS: u8 = 8;
+pub const MAX_SHORT_CODE_ATTEMPTS: u8 = 5;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairingQr {
@@ -27,10 +38,33 @@ struct Window {
     short_digest: [u8; 32],
     deadline: Instant,
     attempts: u8,
+    short_code_attempts: u8,
+    short_code_invalidated: bool,
 }
 pub struct PairingWindow {
     current: Mutex<Option<Window>>,
     gate: EnableGate,
+}
+
+/// Deterministic 6-digit Short Authentication String (SAS) binding the host TLS cert,
+/// client Ed25519 public key, and canonical pairing token so MITM relays cannot silently
+/// bind a rogue device during 6-digit LAN discovery pairing.
+pub fn compute_sas_code(
+    host_cert_sha256: &str,
+    client_pubkey: &[u8; 32],
+    token: &str,
+) -> String {
+    let normalized = normalize_short_code(token);
+    let canonical_token = normalized.as_deref().unwrap_or(token);
+    let mut hasher = Sha256::new();
+    hasher.update(b"memoweave-sas-v1");
+    hasher.update(host_cert_sha256.as_bytes());
+    hasher.update(client_pubkey);
+    hasher.update(canonical_token.as_bytes());
+    let digest = hasher.finalize();
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let code = raw % 1_000_000;
+    format!("{:03}-{:03}", code / 1_000, code % 1_000)
 }
 
 fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -96,6 +130,8 @@ impl PairingWindow {
             short_digest,
             deadline: now + Duration::from_secs(300),
             attempts: 0,
+            short_code_attempts: 0,
+            short_code_invalidated: false,
         });
         Ok(PairingQr {
             schema_version: 1,
@@ -118,13 +154,34 @@ impl PairingWindow {
             return false;
         };
         slot.as_ref()
-            .is_some_and(|w| now < w.deadline && w.attempts < 8)
+            .is_some_and(|w| now < w.deadline && w.attempts < MAX_QR_PAIRING_ATTEMPTS)
+    }
+    pub fn is_short_code_active(&self) -> bool {
+        self.is_short_code_active_at(Instant::now())
+    }
+    fn is_short_code_active_at(&self, now: Instant) -> bool {
+        if !(self.gate)() {
+            return false;
+        }
+        let Ok(slot) = self.current.lock() else {
+            return false;
+        };
+        slot.as_ref().is_some_and(|w| {
+            now < w.deadline
+                && w.attempts < MAX_QR_PAIRING_ATTEMPTS
+                && !w.short_code_invalidated
+                && w.short_code_attempts < MAX_SHORT_CODE_ATTEMPTS
+        })
     }
     /// Consumed even if trust persistence subsequently fails. A new explicit QR/code is required.
-    pub(crate) fn consume(&self, token: &str) -> Result<()> {
-        self.consume_at(token, Instant::now())
+    pub(crate) fn consume_with_mode(&self, token: &str) -> Result<PairingMode> {
+        self.consume_at_with_mode(token, Instant::now())
     }
+    #[cfg(test)]
     fn consume_at(&self, token: &str, now: Instant) -> Result<()> {
+        self.consume_at_with_mode(token, now).map(|_| ())
+    }
+    fn consume_at_with_mode(&self, token: &str, now: Instant) -> Result<PairingMode> {
         let mut slot = self.current.lock().map_err(|_| TrustError::Storage)?;
         let Some(window) = slot.as_mut() else {
             return Err(TrustError::Rejected);
@@ -140,20 +197,32 @@ impl PairingWindow {
                 .as_bytes(),
         )
         .into();
-        let short_match =
-            normalized_short.is_some() && ct_eq(&window.short_digest, &short_supplied);
-        let valid = (self.gate)()
+        let is_short_attempt = !full_match && normalized_short.is_some();
+        if is_short_attempt {
+            window.short_code_attempts = window.short_code_attempts.saturating_add(1);
+        }
+        let short_match = is_short_attempt
+            && !window.short_code_invalidated
+            && window.short_code_attempts <= MAX_SHORT_CODE_ATTEMPTS
+            && ct_eq(&window.short_digest, &short_supplied);
+        let gate_ok = (self.gate)()
             && now < window.deadline
-            && window.attempts <= 8
-            && (full_match || short_match);
-        if valid || now >= window.deadline || window.attempts >= 8 {
+            && window.attempts <= MAX_QR_PAIRING_ATTEMPTS;
+        let matched = if gate_ok && full_match {
+            Some(PairingMode::QrToken)
+        } else if gate_ok && short_match {
+            Some(PairingMode::ShortCode)
+        } else {
+            None
+        };
+        if matched.is_none() && is_short_attempt && window.short_code_attempts >= MAX_SHORT_CODE_ATTEMPTS {
+            window.short_code_invalidated = true;
+        }
+        if matched.is_some() || now >= window.deadline || window.attempts >= MAX_QR_PAIRING_ATTEMPTS
+        {
             *slot = None;
         }
-        if valid {
-            Ok(())
-        } else {
-            Err(TrustError::Rejected)
-        }
+        matched.ok_or(TrustError::Rejected)
     }
     pub fn close(&self) {
         if let Ok(mut current) = self.current.lock() {
@@ -217,5 +286,67 @@ mod tests {
         // Neither short code nor 43-char token can replay after consumption.
         assert!(w.consume_at(&qr.short_code, now).is_err());
         assert!(w.consume_at(&qr.token, now).is_err());
+    }
+
+    #[test]
+    fn p0_04_distinguishes_pairing_mode_enforces_five_short_code_attempts_and_computes_sas() {
+        let w = PairingWindow::new(Arc::new(|| true));
+        let now = Instant::now();
+
+        // 1. Distinguish QR token vs 6-digit short code modes.
+        let qr1 = w.issue_at("127.0.0.1:1".into(), b"cert", now).unwrap();
+        assert_eq!(
+            w.consume_at_with_mode(&qr1.token, now).unwrap(),
+            PairingMode::QrToken
+        );
+        let qr2 = w.issue_at("127.0.0.1:1".into(), b"cert", now).unwrap();
+        let formatted = format!("{}-{}", &qr2.short_code[..3], &qr2.short_code[3..]);
+        assert_eq!(
+            w.consume_at_with_mode(&formatted, now).unwrap(),
+            PairingMode::ShortCode
+        );
+
+        // 2. Five failed 6-digit attempts invalidate the short code immediately.
+        let qr3 = w.issue_at("127.0.0.1:1".into(), b"cert", now).unwrap();
+        assert!(w.is_short_code_active_at(now));
+        let wrong_code = if qr3.short_code == "123456" {
+            "654321"
+        } else {
+            "123456"
+        };
+        for _ in 0..MAX_SHORT_CODE_ATTEMPTS {
+            assert!(w.consume_at_with_mode(wrong_code, now).is_err());
+        }
+        assert!(
+            !w.is_short_code_active_at(now),
+            "short code must be invalidated immediately after 5 failed attempts"
+        );
+        assert!(
+            w.consume_at_with_mode(&qr3.short_code, now).is_err(),
+            "real short code must be rejected once short-code budget is exhausted"
+        );
+
+        // 3. Deterministic SAS binds host cert, client pubkey, and canonical token.
+        let pk_a = [7u8; 32];
+        let pk_b = [8u8; 32];
+        let sas_plain = compute_sas_code(&qr3.certificate_sha256, &pk_a, &qr3.short_code);
+        let sas_fmt = compute_sas_code(
+            &qr3.certificate_sha256,
+            &pk_a,
+            &format!("{} - {}", &qr3.short_code[..3], &qr3.short_code[3..]),
+        );
+        assert_eq!(sas_plain, sas_fmt);
+        assert_eq!(sas_plain.len(), 7);
+        assert_eq!(sas_plain.as_bytes()[3], b'-');
+        assert_ne!(
+            sas_plain,
+            compute_sas_code(&qr3.certificate_sha256, &pk_b, &qr3.short_code),
+            "MITM client public key must change SAS"
+        );
+        assert_ne!(
+            sas_plain,
+            compute_sas_code(&"f".repeat(64), &pk_a, &qr3.short_code),
+            "rogue host certificate fingerprint must change SAS"
+        );
     }
 }

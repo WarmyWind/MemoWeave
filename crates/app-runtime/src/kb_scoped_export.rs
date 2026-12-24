@@ -133,14 +133,149 @@ pub(crate) fn clean_display_path(path: &Path) -> String {
     }
 }
 
-fn has_path_traversal(raw: &str) -> bool {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with(r"\\") || s.chars().any(char::is_control) {
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
         return true;
     }
-    Path::new(s)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_relative(path: &Path) -> bool {
+    let mut has_any = false;
+    for comp in path.components() {
+        has_any = true;
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                #[cfg(windows)]
+                if seg.to_string_lossy().contains(':') {
+                    return false;
+                }
+                #[cfg(not(windows))]
+                let _ = seg;
+            }
+            // Rejects Component::RootDir (\Users\..., /Windows/Temp),
+            // Component::Prefix (D:escape, C:bar, UNC), and Component::ParentDir (..).
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir => return false,
+        }
+    }
+    has_any
+}
+
+fn has_path_traversal(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.starts_with(r"\\")
+        || s.starts_with("//")
+        || s.starts_with(r"\/")
+        || s.starts_with(r"/\")
+        || s.chars().any(char::is_control)
+    {
+        return true;
+    }
+    let path = Path::new(s);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return true;
+    }
+    if path.is_absolute() {
+        #[cfg(windows)]
+        {
+            let mut comps = path.components();
+            let valid_disk = matches!(
+                (comps.next(), comps.next()),
+                (Some(Component::Prefix(p)), Some(Component::RootDir))
+                    if matches!(p.kind(), std::path::Prefix::Disk(_))
+            );
+            if !valid_disk {
+                return true;
+            }
+            if comps.any(|c| match c {
+                Component::Normal(seg) => seg.to_string_lossy().contains(':'),
+                Component::CurDir => false,
+                _ => true,
+            }) {
+                return true;
+            }
+        }
+        false
+    } else {
+        !is_pure_relative(path)
+    }
+}
+
+fn relative_target_has_reparse_in_managed(managed: &Path, rel: &Path) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(managed)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return true;
+    }
+    let mut cur = managed.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && is_symlink_or_reparse_point(&meta)
+                {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn absolute_target_has_reparse_in_managed(
+    managed: &Path,
+    managed_canon: &Path,
+    candidate: &Path,
+) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(managed)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return true;
+    }
+    let mut cur = Some(candidate);
+    while let Some(p) = cur {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if is_symlink_or_reparse_point(&meta) {
+                return true;
+            }
+            if let Ok(canon) = p.canonicalize() {
+                if canon == managed_canon || !canon.starts_with(managed_canon) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn deepest_existing_canonical(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if is_symlink_or_reparse_point(&meta) {
+                return None;
+            }
+            return p.canonicalize().ok();
+        }
+        cur = p.parent();
+    }
+    None
 }
 
 pub(crate) fn managed_exports_dir(profile_dir: &Path) -> PathBuf {
@@ -149,60 +284,127 @@ pub(crate) fn managed_exports_dir(profile_dir: &Path) -> PathBuf {
 
 /// Returns true iff `output_dir` is omitted/empty OR safely resolves inside `<profile_dir>/exports/`.
 pub(crate) fn is_within_managed_exports(profile_dir: &Path, output_dir: Option<&str>) -> bool {
+    let managed = managed_exports_dir(profile_dir);
+    if let Ok(meta) = fs::symlink_metadata(&managed)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return false;
+    }
     let Some(raw) = output_dir.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
     if has_path_traversal(raw) {
         return false;
     }
-    let managed = managed_exports_dir(profile_dir);
     let _ = fs::create_dir_all(&managed);
-    let managed_canon = managed.canonicalize().unwrap_or(managed);
+    let Ok(managed_canon) = managed.canonicalize() else {
+        return false;
+    };
     let candidate = PathBuf::from(raw);
     if !candidate.is_absolute() {
-        // Relative paths without `..` are anchored directly under managed exports dir.
-        return true;
-    }
-    if let Ok(canon) = candidate.canonicalize() {
-        return canon.starts_with(&managed_canon);
-    }
-    // If target subdir does not exist yet, check deepest existing ancestor
-    let mut cur = candidate.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Ok(canon_parent) = parent.canonicalize() {
-            return canon_parent.starts_with(&managed_canon);
+        if !is_pure_relative(&candidate) {
+            return false;
         }
-        cur = parent;
+        if relative_target_has_reparse_in_managed(&managed, &candidate) {
+            return false;
+        }
+        let target = managed.join(&candidate);
+        return deepest_existing_canonical(&target)
+            .is_some_and(|canon| canon.starts_with(&managed_canon));
     }
-    false
+    if absolute_target_has_reparse_in_managed(&managed, &managed_canon, &candidate) {
+        return false;
+    }
+    deepest_existing_canonical(&candidate)
+        .is_some_and(|canon| canon.starts_with(&managed_canon))
 }
 
 fn resolve_export_dir(profile_dir: &Path, output_dir: Option<&str>) -> Result<PathBuf, UiError> {
     let managed = managed_exports_dir(profile_dir);
+    if let Ok(meta) = fs::symlink_metadata(&managed)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return Err(error(
+            "invalid_export_path",
+            "默认导出目录不能是符号链接或重解析点。",
+        ));
+    }
     fs::create_dir_all(&managed)
         .map_err(|_| error("export_write_failed", "无法创建默认导出目录。"))?;
+    if let Ok(meta) = fs::symlink_metadata(&managed)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return Err(error(
+            "invalid_export_path",
+            "默认导出目录不能是符号链接或重解析点。",
+        ));
+    }
+    let managed_canon = managed
+        .canonicalize()
+        .map_err(|_| error("export_write_failed", "无法验证默认导出目录位置。"))?;
     let Some(raw) = output_dir.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(managed);
     };
     if has_path_traversal(raw) {
         return Err(error(
             "invalid_export_path",
-            "导出路径不允许包含路径穿越（..）、网络共享路径或控制字符。",
+            "导出路径不允许包含路径穿越（..）、根相对/盘符相对路径、网络共享路径或控制字符。",
         ));
     }
     let candidate = PathBuf::from(raw);
-    let target = if candidate.is_absolute() {
-        candidate
+    let is_relative_managed = !candidate.is_absolute();
+    let target = if is_relative_managed {
+        if !is_pure_relative(&candidate) {
+            return Err(error(
+                "invalid_export_path",
+                "相对导出路径仅允许普通子目录名，不支持根相对或盘符相对路径。",
+            ));
+        }
+        if relative_target_has_reparse_in_managed(&managed, &candidate) {
+            return Err(error(
+                "invalid_export_path",
+                "导出路径不允许经过符号链接或重解析点。",
+            ));
+        }
+        managed.join(&candidate)
     } else {
-        managed.join(candidate)
+        if absolute_target_has_reparse_in_managed(&managed, &managed_canon, &candidate) {
+            return Err(error(
+                "invalid_export_path",
+                "导出路径不允许经过符号链接或重解析点。",
+            ));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && is_symlink_or_reparse_point(&meta)
+        {
+            return Err(error(
+                "invalid_export_path",
+                "导出目标目录不能是符号链接或重解析点。",
+            ));
+        }
+        candidate
     };
     fs::create_dir_all(&target)
         .map_err(|_| error("export_write_failed", "无法创建指定的导出目录。"))?;
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return Err(error(
+            "invalid_export_path",
+            "导出目标目录不能是符号链接或重解析点。",
+        ));
+    }
     let canon = target
         .canonicalize()
         .map_err(|_| error("export_write_failed", "无法验证导出目录位置。"))?;
     if canon.to_string_lossy().starts_with(r"\\?\UNC\") {
         return Err(error("invalid_export_path", "不支持导出到网络共享路径。"));
+    }
+    if is_relative_managed && !canon.starts_with(&managed_canon) {
+        return Err(error(
+            "invalid_export_path",
+            "相对导出路径必须严格位于织记托管 exports/ 目录内。",
+        ));
     }
     Ok(target)
 }
@@ -889,5 +1091,124 @@ impl DesktopRoot {
             matched_node_title: matched_anchor.as_ref().map(|a| a.label.clone()),
             candidates: vec![],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_windows_root_relative_drive_relative_unc_and_traversal_paths() {
+        let profile = tempfile::tempdir().unwrap();
+        let malicious = [
+            r"\Users\Public",
+            "/Windows/Temp",
+            "D:escape",
+            "C:escape",
+            r"\\server\share",
+            "//server/share",
+            r"\\?\UNC\server\share",
+            r"\\.\C:\Temp",
+            "../outside",
+            r"nested\..\..\outside",
+            "sub/ads:stream",
+        ];
+        for raw in malicious {
+            assert!(
+                has_path_traversal(raw),
+                "has_path_traversal MUST reject {raw:?}"
+            );
+            assert!(
+                !is_within_managed_exports(profile.path(), Some(raw)),
+                "is_within_managed_exports MUST return false for {raw:?}"
+            );
+            let err = resolve_export_dir(profile.path(), Some(raw))
+                .expect_err(&format!("resolve_export_dir MUST fail for {raw:?}"));
+            assert_eq!(err.code, "invalid_export_path", "unexpected error for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn allows_pure_relative_and_managed_absolute_subdirs_and_gates_outside_absolute() {
+        let profile = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let managed = managed_exports_dir(profile.path());
+        fs::create_dir_all(&managed).unwrap();
+        let managed_canon = managed.canonicalize().unwrap();
+
+        assert!(is_within_managed_exports(profile.path(), None));
+        assert!(is_within_managed_exports(profile.path(), Some("q4_report")));
+        assert!(is_within_managed_exports(profile.path(), Some("./nested/sub")));
+
+        let resolved_rel = resolve_export_dir(profile.path(), Some("nested/sub")).unwrap();
+        assert!(resolved_rel.canonicalize().unwrap().starts_with(&managed_canon));
+
+        let managed_abs = managed.join("abs_sub");
+        assert!(is_within_managed_exports(
+            profile.path(),
+            Some(&managed_abs.to_string_lossy())
+        ));
+
+        // Outside absolute path is NOT traversal (allowed after explicit ApprovalRequired),
+        // but MUST return is_within_managed_exports == false so the ApprovalRequired gate fires!
+        let outside_str = outside.path().to_string_lossy().into_owned();
+        assert!(!has_path_traversal(&outside_str));
+        assert!(!is_within_managed_exports(
+            profile.path(),
+            Some(&outside_str)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_directory_junction_inside_managed_exports() {
+        let profile = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let managed = managed_exports_dir(profile.path());
+        fs::create_dir_all(&managed).unwrap();
+
+        let junction = managed.join("escape_link");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J must succeed in temp dir");
+
+        assert!(
+            !is_within_managed_exports(profile.path(), Some("escape_link")),
+            "junction directly under exports/ must NOT pass is_within_managed_exports"
+        );
+        assert!(
+            !is_within_managed_exports(profile.path(), Some("escape_link/sub")),
+            "subdir under junction must NOT pass is_within_managed_exports"
+        );
+        assert!(
+            !is_within_managed_exports(
+                profile.path(),
+                Some(&junction.join("sub").to_string_lossy())
+            ),
+            "absolute path through junction inside exports/ must NOT pass is_within_managed_exports"
+        );
+
+        let err = resolve_export_dir(profile.path(), Some("escape_link/sub"))
+            .expect_err("resolve_export_dir MUST reject junction inside managed exports/");
+        assert_eq!(err.code, "invalid_export_path");
+
+        let err_abs = resolve_export_dir(
+            profile.path(),
+            Some(&junction.join("sub").to_string_lossy()),
+        )
+        .expect_err("resolve_export_dir MUST reject absolute path through junction inside exports/");
+        assert_eq!(err_abs.code, "invalid_export_path");
+
+        // Clean up junction cleanly before tempdir drops
+        let _ = fs::remove_dir(&junction);
     }
 }

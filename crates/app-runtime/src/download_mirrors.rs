@@ -60,9 +60,47 @@ struct MirrorManifestFile {
     #[serde(default)]
     schema_version: u32,
     #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
     probe_url: Option<String>,
     #[serde(default)]
     nodes: Vec<MirrorNodeConfig>,
+    #[serde(default)]
+    signature: Option<String>,
+}
+
+struct CanonicalJson<'a>(&'a serde_json::Value);
+
+impl Serialize for CanonicalJson<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0 {
+            serde_json::Value::Null => serializer.serialize_unit(),
+            serde_json::Value::Bool(b) => serializer.serialize_bool(*b),
+            serde_json::Value::Number(n) => n.serialize(serializer),
+            serde_json::Value::String(s) => serializer.serialize_str(s),
+            serde_json::Value::Array(arr) => {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for item in arr {
+                    seq.serialize_element(&CanonicalJson(item))?;
+                }
+                seq.end()
+            }
+            serde_json::Value::Object(map) => {
+                use serde::ser::SerializeMap;
+                let sorted: std::collections::BTreeMap<&str, &serde_json::Value> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                let mut m = serializer.serialize_map(Some(sorted.len()))?;
+                for (k, v) in sorted {
+                    m.serialize_entry(k, &CanonicalJson(v))?;
+                }
+                m.end()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +292,45 @@ fn sanitize_manifest_nodes(mut nodes: Vec<MirrorNodeConfig>) -> Vec<MirrorNodeCo
     out
 }
 
+fn parse_rfc3339_utc(raw: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn bundled_baseline_updated_at() -> chrono::DateTime<chrono::Utc> {
+    serde_json::from_str::<MirrorManifestFile>(EMBEDDED_MIRRORS_JSON)
+        .ok()
+        .and_then(|m| parse_rfc3339_utc(m.updated_at.as_deref()))
+        .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap_or_default())
+}
+
+fn official_mirrors_pubkey() -> Option<[u8; 32]> {
+    crate::app_updater::decode_ed25519_pubkey(crate::app_updater::OFFICIAL_EMBEDDED_ED25519_PUBKEY_B64)
+}
+
+/// Canonicalize a raw parsed `mirrors.json` object by removing ONLY top-level `"signature"`,
+/// recursively sorting all object keys alphabetically via `BTreeMap`, and emitting compact UTF-8
+/// JSON — byte-for-byte identical to Android `DownloadMirrorRouter.canonicalMirrorsPayload` and
+/// Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+pub(crate) fn canonicalize_json_without_signature(
+    root: &serde_json::Value,
+) -> Result<Vec<u8>, String> {
+    let Some(obj) = root.as_object() else {
+        return Err("mirrors manifest root must be a JSON object".into());
+    };
+    let sorted: std::collections::BTreeMap<&str, CanonicalJson<'_>> = obj
+        .iter()
+        .filter(|(k, _)| k.as_str() != "signature")
+        .map(|(k, v)| (k.as_str(), CanonicalJson(v)))
+        .collect();
+    serde_json::to_vec(&sorted).map_err(|e| format!("failed to canonicalize mirrors json: {e}"))
+}
+
 fn parse_manifest_json(raw: &str) -> Option<(String, Vec<MirrorNodeConfig>)> {
     let parsed = serde_json::from_str::<MirrorManifestFile>(raw).ok()?;
     let nodes = sanitize_manifest_nodes(parsed.nodes);
@@ -268,10 +345,67 @@ fn parse_manifest_json(raw: &str) -> Option<(String, Vec<MirrorNodeConfig>)> {
     Some((probe, nodes))
 }
 
+fn parse_and_verify_signed_manifest_json(
+    raw: &str,
+    pubkey: &[u8; 32],
+    min_updated_at: chrono::DateTime<chrono::Utc>,
+) -> Option<(String, Vec<MirrorNodeConfig>, chrono::DateTime<chrono::Utc>)> {
+    let root = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let obj = root.as_object()?;
+    let sig_str = obj
+        .get("signature")
+        .and_then(|v| v.as_str())?
+        .trim();
+    if sig_str.is_empty() {
+        return None;
+    }
+    let canonical = canonicalize_json_without_signature(&root).ok()?;
+    if !crate::app_updater::verify_ed25519_bytes(pubkey, &canonical, sig_str) {
+        return None;
+    }
+    let parsed = serde_json::from_value::<MirrorManifestFile>(root).ok()?;
+    if parsed.schema_version != 1 {
+        return None;
+    }
+    let updated_at_str = parsed.updated_at.as_deref()?.trim();
+    let remote_ts = parse_rfc3339_utc(Some(updated_at_str))?;
+    if remote_ts < min_updated_at {
+        return None;
+    }
+    let nodes = sanitize_manifest_nodes(parsed.nodes);
+    if nodes.is_empty() {
+        return None;
+    }
+    let probe = parsed
+        .probe_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| is_github_acceleratable_url(s))
+        .unwrap_or_else(|| DEFAULT_PROBE_URL.to_owned());
+    Some((probe, nodes, remote_ts))
+}
+
+fn load_verified_cache_from_path(
+    cache_path: &Path,
+    pubkey: &[u8; 32],
+    min_updated_at: chrono::DateTime<chrono::Utc>,
+) -> Option<(String, Vec<MirrorNodeConfig>, chrono::DateTime<chrono::Utc>)> {
+    let raw = fs::read_to_string(cache_path).ok()?;
+    match parse_and_verify_signed_manifest_json(&raw, pubkey, min_updated_at) {
+        Some(valid) => Some(valid),
+        None => {
+            // Remove legacy unsigned, tampered, or rolled-back cache files cleanly so they cannot poison routing.
+            let _ = fs::remove_file(cache_path);
+            None
+        }
+    }
+}
+
 fn load_local_mirror_catalog(install_dir: &Path) -> (String, Vec<MirrorNodeConfig>, String) {
     let cache_path = remote_mirrors_cache_path();
-    if let Ok(raw) = fs::read_to_string(&cache_path)
-        && let Some((probe, nodes)) = parse_manifest_json(&raw)
+    let min_updated_at = bundled_baseline_updated_at();
+    if let Some(pubkey) = official_mirrors_pubkey()
+        && let Some((probe, nodes, _)) =
+            load_verified_cache_from_path(&cache_path, &pubkey, min_updated_at)
     {
         return (probe, nodes, "remote_cached".into());
     }
@@ -294,6 +428,15 @@ fn load_local_mirror_catalog(install_dir: &Path) -> (String, Vec<MirrorNodeConfi
     (probe, nodes, "builtin".into())
 }
 
+pub(crate) fn trusted_mirror_prefixes(install_dir: &Path) -> Vec<String> {
+    let (_, nodes, _) = load_local_mirror_catalog(install_dir);
+    nodes
+        .into_iter()
+        .filter(|n| n.kind != "direct" && is_safe_mirror_prefix(&n.prefix))
+        .map(|n| normalize_prefix(&n.prefix))
+        .collect()
+}
+
 fn should_refresh_remote_cache() -> bool {
     let path = remote_mirrors_cache_path();
     let Ok(meta) = fs::metadata(&path) else {
@@ -308,8 +451,44 @@ fn should_refresh_remote_cache() -> bool {
         .unwrap_or(true)
 }
 
+fn refresh_remote_mirrors_from_urls(
+    attempts: &[String],
+    cache_path: &Path,
+    pubkey: &[u8; 32],
+    min_updated_at: chrono::DateTime<chrono::Utc>,
+) -> Option<(String, Vec<MirrorNodeConfig>)> {
+    let effective_min = load_verified_cache_from_path(cache_path, pubkey, min_updated_at)
+        .map(|(_, _, cached_ts)| min_updated_at.max(cached_ts))
+        .unwrap_or(min_updated_at);
+    for url in attempts {
+        if let Ok((status, _, body)) = winhttp_client::send_request_with_body(
+            "GET",
+            url,
+            None,
+            None,
+            &[("Accept", "application/json")],
+            None,
+            2_500,
+            64 * 1024,
+        ) && (200..300).contains(&status)
+            && let Ok(text) = std::str::from_utf8(&body)
+            && let Some((probe, parsed_nodes, _)) =
+                parse_and_verify_signed_manifest_json(text, pubkey, effective_min)
+        {
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(cache_path, text);
+            return Some((probe, parsed_nodes));
+        }
+    }
+    None
+}
+
 fn try_refresh_remote_mirrors(nodes: &[MirrorNodeConfig]) -> Option<(String, Vec<MirrorNodeConfig>)> {
-    // Try up to 3 fastest/prioritized nodes (plus direct) to pull updated packaging/mirrors.json.
+    let pubkey = official_mirrors_pubkey()?;
+    let min_updated_at = bundled_baseline_updated_at();
+    // Try up to 4 fastest/prioritized nodes (plus direct) to pull updated signed packaging/mirrors.json.
     let mut attempts: Vec<String> = Vec::new();
     for node in nodes.iter().take(4) {
         if let Some(u) = rewrite_url_for_node(REMOTE_MIRRORS_MANIFEST_URL, node) {
@@ -319,29 +498,8 @@ fn try_refresh_remote_mirrors(nodes: &[MirrorNodeConfig]) -> Option<(String, Vec
     if !attempts.iter().any(|u| u == REMOTE_MIRRORS_MANIFEST_URL) {
         attempts.push(REMOTE_MIRRORS_MANIFEST_URL.to_owned());
     }
-    for url in attempts {
-        if let Ok((status, _, body)) = winhttp_client::send_request_with_body(
-            "GET",
-            &url,
-            None,
-            None,
-            &[("Accept", "application/json")],
-            None,
-            2_500,
-            64 * 1024,
-        ) && (200..300).contains(&status)
-            && let Ok(text) = std::str::from_utf8(&body)
-            && let Some((probe, parsed_nodes)) = parse_manifest_json(text)
-        {
-            let cache_path = remote_mirrors_cache_path();
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&cache_path, text);
-            return Some((probe, parsed_nodes));
-        }
-    }
-    None
+    let cache_path = remote_mirrors_cache_path();
+    refresh_remote_mirrors_from_urls(&attempts, &cache_path, &pubkey, min_updated_at)
 }
 
 fn probe_single_url(url: &str) -> Option<u64> {
@@ -816,5 +974,219 @@ mod tests {
         blocked_direct.insert("github-direct".into(), None);
         blocked_direct.insert("cn-ghproxy-org".into(), Some(450));
         assert_eq!(select_best_auto_node(&nodes, &blocked_direct, true), "cn-ghproxy-org");
+    }
+
+    fn spawn_mirrors_http(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}/mirrors.json", addr.port()), handle)
+    }
+
+    fn make_signed_mirrors_json(
+        signing: &memoweave_sync::ed25519_dalek::SigningKey,
+        updated_at: &str,
+        nodes: &[MirrorNodeConfig],
+    ) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use memoweave_sync::ed25519_dalek::Signer;
+        let mut doc = serde_json::json!({
+            "schema_version": 1,
+            "updated_at": updated_at,
+            "probe_url": DEFAULT_PROBE_URL,
+            "nodes": nodes,
+        });
+        let canonical = canonicalize_json_without_signature(&doc).unwrap();
+        let sig = STANDARD.encode(signing.sign(&canonical).to_bytes());
+        doc.as_object_mut()
+            .unwrap()
+            .insert("signature".into(), serde_json::Value::String(sig));
+        serde_json::to_string_pretty(&doc).unwrap()
+    }
+
+    #[test]
+    fn canonicalize_json_without_signature_matches_android_python_raw_ast_parity() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use memoweave_sync::ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let pubkey = signing.verifying_key().to_bytes();
+        let min_ts = bundled_baseline_updated_at();
+
+        // Raw JSON with:
+        // - omitted optional `probe_url`
+        // - omitted optional `prefix` on the `direct` node
+        // - extra forward-compatible metadata (`min_client_version` and nested unsorted object)
+        // - deliberately unsorted keys and Chinese UTF-8 label
+        let raw_unsigned = r#"{
+            "updated_at": "2027-02-01T12:00:00Z",
+            "min_client_version": "0.1.68",
+            "extra_meta": { "z_flag": true, "a_note": "织记镜像" },
+            "nodes": [
+                {
+                    "priority": 10,
+                    "prefix": "https://mirror.example.com/",
+                    "kind": "github_prefix",
+                    "region": "cn",
+                    "label": "中国大陆加速 · 测试",
+                    "id": "cn-test"
+                },
+                {
+                    "priority": 100,
+                    "kind": "direct",
+                    "region": "global",
+                    "label": "GitHub 官方直连",
+                    "id": "github-direct"
+                }
+            ],
+            "schema_version": 1
+        }"#;
+        let mut parsed_val: serde_json::Value = serde_json::from_str(raw_unsigned).unwrap();
+        let canonical = canonicalize_json_without_signature(&parsed_val).unwrap();
+        let expected_compact = concat!(
+            r#"{"extra_meta":{"a_note":"织记镜像","z_flag":true},"#,
+            r#""min_client_version":"0.1.68","#,
+            r#""nodes":["#,
+            r#"{"id":"cn-test","kind":"github_prefix","label":"中国大陆加速 · 测试","prefix":"https://mirror.example.com/","priority":10,"region":"cn"},"#,
+            r#"{"id":"github-direct","kind":"direct","label":"GitHub 官方直连","priority":100,"region":"global"}"#,
+            r#"],"schema_version":1,"updated_at":"2027-02-01T12:00:00Z"}"#
+        );
+        assert_eq!(
+            String::from_utf8(canonical.clone()).unwrap(),
+            expected_compact,
+            "canonical JSON must match Android DownloadMirrorRouter / Python sort_keys compact UTF-8 byte-for-byte"
+        );
+
+        let sig = STANDARD.encode(signing.sign(&canonical).to_bytes());
+        parsed_val
+            .as_object_mut()
+            .unwrap()
+            .insert("signature".into(), serde_json::Value::String(sig.clone()));
+        assert_eq!(
+            canonicalize_json_without_signature(&parsed_val).unwrap(),
+            canonical,
+            "stripping top-level signature must yield identical canonical bytes"
+        );
+
+        let signed_pretty = serde_json::to_string_pretty(&parsed_val).unwrap();
+        let (probe, nodes, ts) =
+            parse_and_verify_signed_manifest_json(&signed_pretty, &pubkey, min_ts)
+                .expect("raw-AST signed manifest with omitted optional fields and extra metadata must verify");
+        assert_eq!(probe, DEFAULT_PROBE_URL);
+        assert_eq!(ts, parse_rfc3339_utc(Some("2027-02-01T12:00:00Z")).unwrap());
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].id, "cn-test");
+        assert_eq!(nodes[1].id, "github-direct");
+        assert_eq!(nodes[1].prefix, "");
+
+        // Tampering with an unknown forward-compatible field MUST invalidate the signature!
+        let tampered_extra = signed_pretty.replace("\"0.1.68\"", "\"0.1.69\"");
+        assert!(
+            parse_and_verify_signed_manifest_json(&tampered_extra, &pubkey, min_ts).is_none(),
+            "tampering extra metadata field must fail Ed25519 verification"
+        );
+
+        // Non-object root MUST be rejected cleanly.
+        assert!(canonicalize_json_without_signature(&serde_json::json!([1, 2, 3])).is_err());
+    }
+
+    #[test]
+    fn remote_mirrors_require_valid_ed25519_signature_and_anti_rollback_and_clean_unsigned_cache() {
+        use memoweave_sync::ed25519_dalek::SigningKey;
+        let signing = SigningKey::from_bytes(&[0x37u8; 32]);
+        let pubkey = signing.verifying_key().to_bytes();
+        let other_key = SigningKey::from_bytes(&[0x99u8; 32]);
+        let min_ts = bundled_baseline_updated_at();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("mirrors-cache.json");
+
+        let sample_nodes = vec![
+            MirrorNodeConfig {
+                id: "cn-verified".into(),
+                label: "签名校验节点".into(),
+                region: "cn".into(),
+                kind: "github_prefix".into(),
+                prefix: "https://verified.mirror.example/".into(),
+                priority: 5,
+            },
+            MirrorNodeConfig {
+                id: "github-direct".into(),
+                label: "GitHub 官方直连".into(),
+                region: "global".into(),
+                kind: "direct".into(),
+                prefix: String::new(),
+                priority: 100,
+            },
+        ];
+
+        // 1. Unsigned remote mirrors.json MUST be rejected and NOT persisted to cache.
+        let unsigned_json = serde_json::to_string(&serde_json::json!({
+            "schema_version": 1,
+            "updated_at": "2027-01-15T00:00:00Z",
+            "probe_url": DEFAULT_PROBE_URL,
+            "nodes": sample_nodes,
+        }))
+        .unwrap();
+        let (u1, h1) = spawn_mirrors_http(unsigned_json.as_bytes().to_vec());
+        assert!(refresh_remote_mirrors_from_urls(&[u1], &cache_path, &pubkey, min_ts).is_none());
+        h1.join().unwrap();
+        assert!(!cache_path.exists());
+
+        // 2. Forged/wrong-key signature and tampered payload MUST be rejected.
+        let forged_json = make_signed_mirrors_json(&other_key, "2027-01-15T00:00:00Z", &sample_nodes);
+        let (u2, h2) = spawn_mirrors_http(forged_json.as_bytes().to_vec());
+        assert!(refresh_remote_mirrors_from_urls(&[u2], &cache_path, &pubkey, min_ts).is_none());
+        h2.join().unwrap();
+        assert!(!cache_path.exists());
+
+        let valid_signed = make_signed_mirrors_json(&signing, "2027-01-15T00:00:00Z", &sample_nodes);
+        let tampered_signed = valid_signed.replace("https://verified.mirror.example/", "https://evil.attacker.example/");
+        assert!(parse_and_verify_signed_manifest_json(&tampered_signed, &pubkey, min_ts).is_none());
+
+        // 3. Rollback updated_at (< bundled updated_at) MUST be rejected even with a valid signature!
+        let rollback_json = make_signed_mirrors_json(&signing, "2025-01-01T00:00:00Z", &sample_nodes);
+        let (u3, h3) = spawn_mirrors_http(rollback_json.as_bytes().to_vec());
+        assert!(refresh_remote_mirrors_from_urls(&[u3], &cache_path, &pubkey, min_ts).is_none());
+        h3.join().unwrap();
+        assert!(!cache_path.exists());
+
+        // 4. Legacy unsigned cache file on disk MUST be rejected and deleted cleanly!
+        fs::write(&cache_path, &unsigned_json).unwrap();
+        assert!(cache_path.is_file());
+        assert!(load_verified_cache_from_path(&cache_path, &pubkey, min_ts).is_none());
+        assert!(!cache_path.exists(), "legacy unsigned mirrors-cache.json must be removed");
+
+        // 5. Valid Ed25519-signed remote mirrors.json with updated_at >= bundled is accepted & cached!
+        let (u4, h4) = spawn_mirrors_http(valid_signed.as_bytes().to_vec());
+        let accepted = refresh_remote_mirrors_from_urls(&[u4], &cache_path, &pubkey, min_ts)
+            .expect("valid signed remote mirrors.json must be accepted");
+        h4.join().unwrap();
+        assert!(cache_path.is_file());
+        assert!(accepted.1.iter().any(|n| n.id == "cn-verified"));
+
+        // Cached verified file loads cleanly on restart.
+        let reloaded = load_verified_cache_from_path(&cache_path, &pubkey, min_ts)
+            .expect("verified cache must load cleanly");
+        assert!(reloaded.1.iter().any(|n| n.id == "cn-verified"));
+
+        // 6. Rollback against already-cached verified timestamp is also rejected.
+        let older_than_cache = make_signed_mirrors_json(&signing, "2026-12-25T00:00:00Z", &sample_nodes);
+        let (u5, h5) = spawn_mirrors_http(older_than_cache.as_bytes().to_vec());
+        assert!(refresh_remote_mirrors_from_urls(&[u5], &cache_path, &pubkey, min_ts).is_none());
+        h5.join().unwrap();
     }
 }

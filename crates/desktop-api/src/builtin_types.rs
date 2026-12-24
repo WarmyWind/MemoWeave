@@ -66,6 +66,8 @@ pub struct PhonePairApproval {
     pub request: RunId,
     pub device: DeviceId,
     pub public_key_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

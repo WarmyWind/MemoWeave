@@ -984,6 +984,7 @@ impl DesktopRoot {
             shortcuts_changed: Mutex::new(None),
             hydration_progress: Arc::new(Mutex::new(RuntimeHydrationProgress::default())),
             hydration_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            verified_update: Mutex::new(None),
             ergonomics: Arc::new(crate::system_ergonomics::SystemErgonomicsStore::open(
                 directory,
             )),
@@ -994,6 +995,8 @@ impl DesktopRoot {
             work_briefing_scheduler: Mutex::new(None),
             kb_undo: Mutex::new(crate::kb_undo::KbUndoStack::default()),
             folder_organizer: crate::folder_organizer::FolderOrganizerState::default(),
+            chat_sessions_lock: Mutex::new(()),
+            people_meta_lock: Mutex::new(()),
             #[cfg(test)]
             test_external_readonly: Mutex::new(None),
             discovery,

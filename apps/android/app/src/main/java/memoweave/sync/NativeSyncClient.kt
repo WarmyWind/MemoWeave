@@ -58,12 +58,16 @@ class NativeSyncClient(
     private val timelineStore by lazy { PhoneTimelineStore(context) }
     private val codec = SyncWireCodec(context.assets.open("sync/messages.schema.json").bufferedReader().use { it.readText() })
 
-    private data class ApprovedPairing(val previous: PairedHost?)
+    private data class ApprovedPairing(val previous: PairedHost?, val previousControls: LocalControls)
 
     fun paired(): PairedHost? = prefs.getString("host", null)?.let { json.decodeFromString(it) }
 
     private fun save(host: PairedHost) {
         check(prefs.edit().putString("host", json.encodeToString(host)).commit())
+    }
+
+    private fun clearPairedHost() {
+        check(prefs.edit().remove("host").commit())
     }
 
     fun updatePairedEndpoint(newEndpoint: String): PairedHost? {
@@ -103,6 +107,9 @@ class NativeSyncClient(
         showDeviceFingerprint: (String) -> Unit = {},
     ): PairedHost {
         val trimmed = code.trim()
+        SyncWireTransport.tryParsePinnedShortCodePairing(trimmed)?.let { pinned ->
+            return pairWithParsed(pinned, uploadDuringPair = uploadDuringPair, showDeviceFingerprint = showDeviceFingerprint)
+        }
         if (SyncWireTransport.isSixDigitPairingCode(trimmed)) {
             return pairWithShortCode(trimmed, uploadDuringPair = uploadDuringPair, showDeviceFingerprint = showDeviceFingerprint)
         }
@@ -135,6 +142,7 @@ class NativeSyncClient(
         val host = parsed.host
         val keys = DeviceKeys.identity()
         val previous = paired()
+        val previousControls = PhoneControls.current(context)
         check(current())
         showDeviceFingerprint(PinnedChannel.fingerprint(PinnedChannel.publicBytes(keys)))
         val needsFollowUp = PinnedChannel.connect(
@@ -147,19 +155,11 @@ class NativeSyncClient(
             onSocket,
         ).use { channel ->
             check(current())
-            workStore.clear()
-            mobileWorkStore.clear()
-            timelineStore.clear()
-            MobileKbRepository.get(context).clearAll()
-            memoweave.ui.chat.MobileChatRepository.get(context).resetForDesktopProfile(null)
-            memoweave.capture.SpeakerClaimRepository.get(context).clearAll()
-            PhoneControls.markPaired(context)
-            memoweave.capture.CaptureService.stopFromRemote(context)
             exchange(
                 channel,
                 host,
                 controlOnly = !uploadDuringPair,
-                approvedPairing = ApprovedPairing(previous),
+                approvedPairing = ApprovedPairing(previous, previousControls),
                 syncCompanion = uploadDuringPair,
             )
         }
@@ -179,6 +179,55 @@ class NativeSyncClient(
         private var lastAutoRelocateElapsedMs = -AUTO_RELOCATE_COOLDOWN_MS
 
         data class ParsedPairPayload(val host: PairedHost, val cert: ByteArray, val token: String)
+
+        internal fun shouldClearSpeakerClaimsAfterPair(
+            previousPrimaryDeviceId: String?,
+            newPrimaryDeviceId: String?,
+        ): Boolean {
+            val prev = previousPrimaryDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val next = newPrimaryDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            return prev != next
+        }
+
+        internal inline fun <T> runApprovedPairingTransaction(
+            previousHost: PairedHost?,
+            onBindPrimaryOccurred: () -> Boolean,
+            resolvedNewPrimary: () -> String?,
+            restoreHost: (PairedHost?) -> Unit,
+            restoreControls: () -> Unit,
+            restoreLedger: () -> Unit = {},
+            clearSpeakerClaimsOnHostSwitch: () -> Unit,
+            block: () -> T,
+        ): T {
+            var committed = false
+            return try {
+                val result = block()
+                committed = true
+                if (shouldClearSpeakerClaimsAfterPair(previousHost?.primaryDeviceId, resolvedNewPrimary())) {
+                    clearSpeakerClaimsOnHostSwitch()
+                }
+                result
+            } catch (err: Throwable) {
+                if (!committed && onBindPrimaryOccurred()) {
+                    try {
+                        restoreHost(previousHost)
+                    } catch (rollbackErr: Throwable) {
+                        err.addSuppressed(rollbackErr)
+                    }
+                    try {
+                        restoreControls()
+                    } catch (rollbackErr: Throwable) {
+                        err.addSuppressed(rollbackErr)
+                    }
+                    try {
+                        restoreLedger()
+                    } catch (rollbackErr: Throwable) {
+                        err.addSuppressed(rollbackErr)
+                    }
+                }
+                throw err
+            }
+        }
 
         fun parsePairingCode(rawInput: String): ParsedPairPayload =
             SyncWireTransport.parsePairingCode(rawInput)
@@ -346,6 +395,9 @@ class NativeSyncClient(
         val boot = PhoneIds.boot(context)
         val session = UUID.randomUUID().toString()
         var boundHost = initialHost
+        var onBindPrimaryRan = false
+        var boundPrimaryId: String? = null
+        var previousLedgerSnapshot = if (approvedPairing != null) ledger.snapshot() else null
 
         val transport = SyncSessionTransport(
             channel = channel,
@@ -361,6 +413,24 @@ class NativeSyncClient(
                 } else {
                     boundHost.primaryDeviceId
                 }
+                val switchingPrimary = shouldClearSpeakerClaimsAfterPair(previousPrimary, primaryDeviceId)
+                val firstBind = !onBindPrimaryRan
+                onBindPrimaryRan = true
+                boundPrimaryId = primaryDeviceId
+                if (approvedPairing != null) {
+                    workStore.clear()
+                    mobileWorkStore.clear()
+                    timelineStore.clear()
+                    MobileKbRepository.get(context).resetForDesktopProfile(null)
+                    memoweave.ui.chat.MobileChatRepository.get(context).resetForDesktopProfile(null)
+                    memoweave.capture.CaptureService.stopFromRemote(context)
+                    if (firstBind) {
+                        previousLedgerSnapshot = ledger.snapshot()
+                    }
+                } else if (switchingPrimary) {
+                    MobileKbRepository.get(context).resetForDesktopProfile(null)
+                    memoweave.ui.chat.MobileChatRepository.get(context).clearConversationForProfileSwitch(null)
+                }
                 PhoneControls.bindPrimary(context, primaryDeviceId, previousPrimary, approvedPairing != null)
                 ledger.bindPrimary(
                     primary = primaryDeviceId,
@@ -370,13 +440,11 @@ class NativeSyncClient(
                     newHostFingerprint = boundHost.fingerprint,
                     approvedPairing = approvedPairing != null,
                 )
-                if (previousPrimary != null && previousPrimary != primaryDeviceId) {
-                    MobileKbRepository.get(context).clearAll()
-                    memoweave.ui.chat.MobileChatRepository.get(context).clearConversationForProfileSwitch(null)
-                }
-                if (approvedPairing != null || (previousPrimary != null && previousPrimary != primaryDeviceId)) {
+                if (approvedPairing != null || switchingPrimary) {
                     memoweave.capture.PerceptionScheduleRepository.get(context).resetSyncBaseline()
                     memoweave.capture.HotwordRepository.get(context).resetSyncBaseline()
+                }
+                if (approvedPairing == null && switchingPrimary) {
                     memoweave.capture.SpeakerClaimRepository.get(context).clearAll()
                 }
                 if (approvedPairing != null || boundHost.primaryDeviceId == null || boundHost.primaryDeviceId != primaryDeviceId) {
@@ -396,9 +464,9 @@ class NativeSyncClient(
         } else {
             PhoneControls.current(context).version
         }
-        val handshake = transport.performHandshakeAndClockSync(certificate, advertised)
 
         var applied: ControlVersion? = null
+        var handshakeClock: ClockEstimate? = null
         fun applyControl(body: SyncBody.ControlSnapshot, acknowledge: Boolean = true): Boolean {
             val previousHash = PhoneControls.current(context).snapshotHash
             val ack = try {
@@ -406,7 +474,7 @@ class NativeSyncClient(
                     context,
                     body,
                     ManifestCodec.snapshotHash(body),
-                    handshake.clock,
+                    handshakeClock,
                     requireNotNull(transport.host.primaryDeviceId),
                 ) { operation ->
                     cache.purge(operation.sources)
@@ -443,7 +511,25 @@ class NativeSyncClient(
             return cleanup
         }
 
-        val cleanup = applyControl(handshake.snapshot, true)
+        val cleanup = if (approvedPairing != null) {
+            runApprovedPairingTransaction(
+                previousHost = approvedPairing.previous,
+                onBindPrimaryOccurred = { onBindPrimaryRan },
+                resolvedNewPrimary = { boundPrimaryId ?: transport.host.primaryDeviceId },
+                restoreHost = { prev -> if (prev != null) save(prev) else clearPairedHost() },
+                restoreControls = { PhoneControls.restoreAfterFailedPairing(context, approvedPairing.previousControls) },
+                restoreLedger = { previousLedgerSnapshot?.let { ledger.restore(it) } },
+                clearSpeakerClaimsOnHostSwitch = { memoweave.capture.SpeakerClaimRepository.get(context).clearAll() },
+            ) {
+                val handshake = transport.performHandshakeAndClockSync(certificate, advertised)
+                handshakeClock = handshake.clock
+                applyControl(handshake.snapshot, true)
+            }
+        } else {
+            val handshake = transport.performHandshakeAndClockSync(certificate, advertised)
+            handshakeClock = handshake.clock
+            applyControl(handshake.snapshot, true)
+        }
         if (controlOnly || cleanup) {
             if (!cleanup) {
                 PhoneSyncView.update {

@@ -278,7 +278,8 @@ internal object SyncCompanionRpc {
         applyControl: (SyncBody.ControlSnapshot, Boolean) -> Boolean,
         onDesktopProfileChanged: (String) -> Unit,
     ): Boolean {
-        val reqId = UUID.randomUUID().toString()
+        // Carry deterministic mutationId as wire request_id so retries preserve an idempotency key.
+        val reqId = resolveClientMutationRequestId(companion.mutationId)
         transport.setReadTimeout(30_000)
         transport.send(
             SyncBody.MobileKbMutate(
@@ -302,6 +303,7 @@ internal object SyncCompanionRpc {
                     createdItemId = reply.item_id,
                     snapshot = reply.snapshot,
                     asOfIso = Instant.now().toString(),
+                    errorSummary = reply.summary,
                 ) { _, newId ->
                     onDesktopProfileChanged(newId)
                 }

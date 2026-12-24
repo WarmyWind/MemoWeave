@@ -3,7 +3,7 @@ use super::{Bridge, UiError, WindowCloseBehavior, error, valid_origin};
 use memoweave_domain::RunId;
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tauri::{
@@ -66,8 +66,57 @@ struct PendingClose {
 #[derive(Default)]
 pub(super) struct WindowLifecycle {
     tray_ready: AtomicBool,
+    exit_in_progress: AtomicBool,
     pending: Mutex<Option<PendingClose>>,
     toggle_perception_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+pub(crate) fn try_begin_exit(exit_in_progress: &AtomicBool) -> bool {
+    exit_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn spawn_background_exit(
+    handle: tauri::AppHandle,
+    core: Arc<dyn super::DesktopCore>,
+    prompt_on_failure: bool,
+) {
+    let lifecycle = handle.state::<WindowLifecycle>();
+    if !try_begin_exit(&lifecycle.exit_in_progress) {
+        return;
+    }
+    if !prompt_on_failure
+        && let Some(window) = handle.get_webview_window("main")
+    {
+        let _ = window.hide();
+    }
+    tauri::async_runtime::spawn(async move {
+        let stop_core = core.clone();
+        let stopped = tauri::async_runtime::spawn_blocking(move || {
+            stop_core.native_stop_before_exit()
+        })
+        .await
+        .ok()
+        .is_some_and(|r| r.is_ok());
+        if stopped || !prompt_on_failure {
+            handle.exit(0);
+        } else {
+            handle
+                .state::<WindowLifecycle>()
+                .exit_in_progress
+                .store(false, Ordering::Release);
+            let target = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                show_main(&target);
+                if let Some(window) = target.get_webview_window("main")
+                    && trusted(&window)
+                {
+                    prompt(&window, true, true);
+                }
+            });
+        }
+    });
 }
 
 pub(crate) fn tray_perception_label(paused: bool) -> &'static str {
@@ -120,23 +169,43 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn upsert_pending_close(
+    pending: &mut Option<PendingClose>,
+    tray_ready: bool,
+    work_active: bool,
+    stop_started: bool,
+) -> ClosePrompt {
+    match pending.as_mut() {
+        Some(existing) => {
+            existing.prompt.tray_available = tray_ready;
+            existing.prompt.stop_started |= stop_started;
+            existing.prompt.work_active = work_active;
+            existing.prompt.clone()
+        }
+        None => {
+            let created = PendingClose {
+                prompt: ClosePrompt {
+                    token: RunId::new(),
+                    tray_available: tray_ready,
+                    stop_started,
+                    work_active,
+                },
+                busy: false,
+            };
+            let view = created.prompt.clone();
+            *pending = Some(created);
+            view
+        }
+    }
+}
+
 fn prompt(window: &tauri::WebviewWindow, work_active: bool, stop_started: bool) {
     let state = window.state::<WindowLifecycle>();
     let Ok(mut pending) = state.pending.lock() else {
         return;
     };
-    let view = pending
-        .get_or_insert_with(|| PendingClose {
-            prompt: ClosePrompt {
-                token: RunId::new(),
-                tray_available: state.tray_ready.load(Ordering::Acquire),
-                stop_started,
-                work_active,
-            },
-            busy: false,
-        })
-        .prompt
-        .clone();
+    let tray_ready = state.tray_ready.load(Ordering::Acquire);
+    let view = upsert_pending_close(&mut pending, tray_ready, work_active, stop_started);
     drop(pending);
     let _ = window.emit(CLOSE_EVENT, view);
 }
@@ -181,34 +250,8 @@ pub(super) fn install_tray(app: &tauri::App, initial_paused: bool) {
                 "tray-show-main" => show_main(app),
                 "tray-quit" => {
                     let core = app.state::<Bridge>().inner().0.clone();
-                    if !core.native_window_work_active() {
-                        let _ = core.native_stop_before_exit();
-                        app.exit(0);
-                    } else {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let stop_core = core.clone();
-                            let stopped = tauri::async_runtime::spawn_blocking(move || {
-                                stop_core.native_stop_before_exit()
-                            })
-                            .await
-                            .ok()
-                            .is_some_and(|r| r.is_ok());
-                            if stopped {
-                                handle.exit(0);
-                            } else {
-                                let target = handle.clone();
-                                let _ = handle.run_on_main_thread(move || {
-                                    show_main(&target);
-                                    if let Some(window) = target.get_webview_window("main")
-                                        && trusted(&window)
-                                    {
-                                        prompt(&window, true, true);
-                                    }
-                                });
-                            }
-                        });
-                    }
+                    let work_active = core.native_window_work_active();
+                    spawn_background_exit(app.clone(), core, work_active);
                 }
                 _ => {}
             })
@@ -246,6 +289,10 @@ pub(super) fn close_requested(window: &tauri::Window, event: &tauri::WindowEvent
         return;
     }
     let state = window.state::<WindowLifecycle>();
+    if state.exit_in_progress.load(Ordering::Acquire) {
+        api.prevent_close();
+        return;
+    }
     let already_prompted = state.pending.lock().map_or(true, |prompt| prompt.is_some());
     let tray_ready = state.tray_ready.load(Ordering::Acquire);
     let core = window.state::<Bridge>().inner().0.clone();
@@ -261,33 +308,12 @@ pub(super) fn close_requested(window: &tauri::Window, event: &tauri::WindowEvent
             let _ = webview.hide();
         }
         CloseDisposition::ExitImmediately => {
-            let _ = core.native_stop_before_exit();
+            api.prevent_close();
+            spawn_background_exit(window.app_handle().clone(), core, false);
         }
         CloseDisposition::StopAndExitSilently => {
             api.prevent_close();
-            let handle = window.app_handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let stop_core = core.clone();
-                let stopped = tauri::async_runtime::spawn_blocking(move || {
-                    stop_core.native_stop_before_exit()
-                })
-                .await
-                .ok()
-                .is_some_and(|r| r.is_ok());
-                if stopped {
-                    handle.exit(0);
-                } else {
-                    let target = handle.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        show_main(&target);
-                        if let Some(window) = target.get_webview_window("main")
-                            && trusted(&window)
-                        {
-                            prompt(&window, true, true);
-                        }
-                    });
-                }
-            });
+            spawn_background_exit(window.app_handle().clone(), core, true);
         }
     }
 }
@@ -349,6 +375,9 @@ pub(super) async fn respond_desktop_close(
                 return Ok(());
             }
             Choice::StopAndExit => {
+                if !try_begin_exit(&lifecycle.exit_in_progress) {
+                    return Err(stale());
+                }
                 if remember {
                     let _ = core
                         .inner()
@@ -371,8 +400,66 @@ pub(super) async fn respond_desktop_close(
         pending.take();
         drop(pending);
         window.app_handle().exit(0);
-    } else if let Some(entry) = pending.as_mut() {
-        entry.busy = false;
+    } else {
+        lifecycle.exit_in_progress.store(false, Ordering::Release);
+        if let Some(entry) = pending.as_mut() {
+            entry.busy = false;
+        }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_02_exit_in_progress_guard_is_single_flight_and_resettable() {
+        let flag = AtomicBool::new(false);
+        assert!(try_begin_exit(&flag), "first exit attempt acquires guard");
+        assert!(
+            !try_begin_exit(&flag),
+            "concurrent or duplicate exit attempt must be ignored"
+        );
+        assert!(
+            !try_begin_exit(&flag),
+            "subsequent duplicate attempts must remain blocked"
+        );
+        flag.store(false, Ordering::Release);
+        assert!(
+            try_begin_exit(&flag),
+            "reset after failed stop allows a clean retry"
+        );
+    }
+
+    #[test]
+    fn p3_03_reusing_pending_close_refreshes_work_active_and_monotonically_sets_stop_started() {
+        let mut pending: Option<PendingClose> = None;
+
+        // 1. Initial prompt created with idle state.
+        let p1 = upsert_pending_close(&mut pending, false, false, false);
+        assert!(!p1.tray_available);
+        assert!(!p1.work_active);
+        assert!(!p1.stop_started);
+
+        // 2. Re-triggering while active recording started refreshes work_active & tray_available while preserving token.
+        let p2 = upsert_pending_close(&mut pending, true, true, false);
+        assert_eq!(p2.token, p1.token);
+        assert!(p2.tray_available);
+        assert!(p2.work_active);
+        assert!(!p2.stop_started);
+
+        // 3. Background exit stop failure re-prompts with stop_started = true.
+        let p3 = upsert_pending_close(&mut pending, true, true, true);
+        assert_eq!(p3.token, p1.token);
+        assert!(p3.work_active);
+        assert!(p3.stop_started);
+
+        // 4. Subsequent re-prompt with stop_started = false keeps stop_started = true (monotonic OR)
+        //    while still refreshing work_active to the latest live state.
+        let p4 = upsert_pending_close(&mut pending, true, false, false);
+        assert_eq!(p4.token, p1.token);
+        assert!(!p4.work_active);
+        assert!(p4.stop_started);
+    }
 }
