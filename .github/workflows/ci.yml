@@ -37,18 +37,29 @@ jobs:
       - run: gradle -p apps/android testDebugUnitTest --no-daemon
 
   python-workers-and-release-tests:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Compile and test Python execution/import/release modules
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python3 -m py_compile workers/execution/*.py tools/release/sign_update_manifest.py tools/release/generate_release_feed.py
-          python3 -m unittest discover -s workers/execution/tests -v
-          python3 -m unittest discover -s tools/test -p test_release_feed.py -v
-          python3 -m unittest discover -s tools/test -p test_import_worker_gaps.py -v
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pyFiles = @(Get-ChildItem workers/execution/*.py | ForEach-Object { $_.FullName })
+          $pyFiles += @(
+            "workers/import/worker.py",
+            "tools/release/sign_update_manifest.py",
+            "tools/release/generate_release_feed.py",
+            "tools/release/publish_github_release.py"
+          )
+          python -B -m py_compile @pyFiles
+          python -B -m unittest discover -s workers/execution/tests -v
+          python -B -m unittest discover -s tools/test -p test_release_feed.py -v
+          python -B -m unittest discover -s tools/test -p test_import_worker_gaps.py -v
 
   windows-rust-workspace:
     runs-on: windows-latest
@@ -68,6 +79,7 @@ jobs:
             $env:PERL_BADLANG = '0'
             $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
           }
+          New-Item -ItemType Directory -Force apps/windows/dist | Out-Null
           cargo metadata --locked --no-deps --format-version 1 | Out-Null
           cargo check --locked --workspace --tests
           $pkgs = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.name | Where-Object { $_ -ne 'memoweave-app-runtime' } | Sort-Object

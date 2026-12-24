@@ -170,7 +170,7 @@ def _upload_asset_curl(url: str, token: str, asset_path: Path, content_type: str
         '--speed-limit', '10240',
         '--speed-time', '60',
         '--connect-timeout', '30',
-        '--max-time', '1200',
+        '--max-time', '3600',
         '-X', 'POST',
         '-K', '-',
         '-T', str(asset_path),
@@ -208,7 +208,7 @@ def _upload_asset(
     size_bytes = asset_path.stat().st_size
     use_curl = size_bytes >= 10 * 1024 * 1024 and bool(shutil.which('curl.exe') or shutil.which('curl'))
     last_err: Exception | None = None
-    for attempt in range(1, 4):
+    for attempt in range(1, 6):
         if attempt > 1 and api_base and tag:
             _delete_asset_by_name(api_base, tag, token, asset_name)
         try:
@@ -231,8 +231,8 @@ def _upload_asset(
                     return json.loads(resp.read().decode('utf-8', errors='replace'))
         except Exception as exc:
             last_err = exc
-            print(f'[retry] {asset_name} attempt {attempt}/3 failed: {exc}', flush=True)
-            if attempt < 3:
+            print(f'[retry] {asset_name} attempt {attempt}/5 failed: {exc}', flush=True)
+            if attempt < 5:
                 import time
                 time.sleep(3 * attempt)
     assert last_err is not None
