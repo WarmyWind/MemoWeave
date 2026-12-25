@@ -2381,13 +2381,18 @@ class NextGenPlatformTests(unittest.TestCase):
                     })
                     return
                 if act == 'get_daily_digest':
+                    req_days = int(args.get('days') or 1)
                     self._reply(200, {
                         'ok': True,
                         'result': {
                             'current_date': '2026-12-25',
-                            'date_from': '2026-12-25',
+                            'date_from': '2026-12-19' if req_days >= 7 else '2026-12-25',
                             'date_to': '2026-12-25',
+                            'days': req_days,
                             'stats': {'timeline_count': 3, 'active_node_count': 2, 'open_commitment_count': 1, 'voice_bookmark_count': 1},
+                            'project_rollups': [
+                                {'project_id': 'proj-star', 'project_title': '星桥三期', 'timeline_count': 3, 'open_commitment_count': 1, 'overdue_commitment_count': 1, 'voice_bookmark_count': 1},
+                            ],
                         },
                         'error': None,
                         'approval_required': False,
@@ -2402,7 +2407,7 @@ class NextGenPlatformTests(unittest.TestCase):
         t.start()
         try:
             with mock.patch.dict(os.environ, {'MEMOWEAVE_RETRIEVAL_URL': url, 'MEMOWEAVE_RETRIEVAL_TOKEN': _RichBridgeHandler.token}):
-                # 1. initialize advertises resources capability & resources/list exposes 4 URIs
+                # 1. initialize advertises resources capability & resources/list exposes 5 URIs
                 init_r = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05'}})
                 self.assertIn('resources', init_r['result']['capabilities'])
                 r_list = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 2, 'method': 'resources/list'})
@@ -2412,9 +2417,10 @@ class NextGenPlatformTests(unittest.TestCase):
                     'memoweave://kb/health',
                     'memoweave://kb/open-commitments',
                     'memoweave://kb/daily-digest',
+                    'memoweave://kb/weekly-briefing',
                 ])
 
-                # 2. resources/read bridge health & open commitments & daily digest
+                # 2. resources/read bridge health, open commitments & weekly briefing (days=7)
                 r_health = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 3, 'method': 'resources/read', 'params': {'uri': 'memoweave://status/bridge'}})
                 h_body = json.loads(r_health['result']['contents'][0]['text'])
                 self.assertTrue(h_body['ok'])
@@ -2424,10 +2430,15 @@ class NextGenPlatformTests(unittest.TestCase):
                 c_body = json.loads(r_comm['result']['contents'][0]['text'])
                 self.assertEqual(c_body['result']['overdue_count'], 1)
 
+                r_week = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 41, 'method': 'resources/read', 'params': {'uri': 'memoweave://kb/weekly-briefing'}})
+                w_body = json.loads(r_week['result']['contents'][0]['text'])
+                self.assertEqual(w_body['result']['days'], 7)
+                self.assertEqual(w_body['result']['project_rollups'][0]['project_title'], '星桥三期')
+
                 r_unknown = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 5, 'method': 'resources/read', 'params': {'uri': 'memoweave://unknown/x'}})
                 self.assertEqual(r_unknown['error']['code'], -32002)
 
-                # 3. Temporal text block enriches commitments & daily digest
+                # 3. Temporal text block enriches commitments & daily digest (including project_rollups)
                 r_call_comm = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 6, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'list_open_commitments'}}})
                 self.assertEqual(len(r_call_comm['result']['content']), 2)
                 self.assertIn('交付方案终稿', r_call_comm['result']['content'][1]['text'])
@@ -2435,6 +2446,8 @@ class NextGenPlatformTests(unittest.TestCase):
 
                 r_call_dig = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'get_daily_digest'}}})
                 self.assertIn('工作摘要（2026-12-25~2026-12-25）', r_call_dig['result']['content'][1]['text'])
+                self.assertIn('按项目汇总：', r_call_dig['result']['content'][1]['text'])
+                self.assertIn('星桥三期', r_call_dig['result']['content'][1]['text'])
 
                 # 4. Graceful /v1/health 404 fallback
                 _RichBridgeHandler.mode = 'no_health'
@@ -2494,22 +2507,22 @@ class NextGenPlatformTests(unittest.TestCase):
             t.join(timeout=2)
 
     def test_mcp_prompts_list_get_validation_and_regression_gate_timeout_guard(self):
-        # 1. initialize advertises prompts capability & v2.2.0
+        # 1. initialize advertises prompts capability & v2.3.0
         r_init = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05'}})
         self.assertIn('prompts', r_init['result']['capabilities'])
-        self.assertEqual(r_init['result']['serverInfo']['version'], '2.2.0')
+        self.assertEqual(r_init['result']['serverInfo']['version'], '2.3.0')
 
-        # 2. prompts/list returns all 4 curated Second Brain workflows
+        # 2. prompts/list returns all 5 curated Second Brain workflows
         r_list = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 2, 'method': 'prompts/list'})
         names = [p['name'] for p in r_list['result']['prompts']]
-        self.assertEqual(names, ['daily_review', 'commitment_audit', 'decision_evolution', 'project_briefing'])
+        self.assertEqual(names, ['daily_review', 'commitment_audit', 'decision_evolution', 'project_briefing', 'meeting_prep'])
 
-        # 3. prompts/get renders structured prompts with sanitized args
-        r_dr = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 3, 'method': 'prompts/get', 'params': {'name': 'daily_review', 'arguments': {'date': '2026-12-25', 'days': 3}}})
+        # 3. prompts/get renders structured prompts with sanitized args (incl. 14-day daily_review & meeting_prep)
+        r_dr = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 3, 'method': 'prompts/get', 'params': {'name': 'daily_review', 'arguments': {'date': '2026-12-25', 'days': 14}}})
         self.assertEqual(r_dr['result']['messages'][0]['role'], 'user')
         dr_text = r_dr['result']['messages'][0]['content']['text']
         self.assertIn('get_daily_digest', dr_text)
-        self.assertIn('days=3', dr_text)
+        self.assertIn('days=14', dr_text)
 
         r_ca = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 4, 'method': 'prompts/get', 'params': {'name': 'commitment_audit', 'arguments': {'project_id': 'proj-1', 'status': 'open'}}})
         self.assertIn('list_open_commitments', r_ca['result']['messages'][0]['content']['text'])
@@ -2521,9 +2534,18 @@ class NextGenPlatformTests(unittest.TestCase):
         r_pb = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 6, 'method': 'prompts/get', 'params': {'name': 'project_briefing', 'arguments': {'project': '灯塔计划', 'hops': 2}}})
         self.assertIn('get_node_neighborhood', r_pb['result']['messages'][0]['content']['text'])
 
+        r_mp = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 61, 'method': 'prompts/get', 'params': {'name': 'meeting_prep', 'arguments': {'subject': '林知微', 'days': 14}}})
+        mp_text = r_mp['result']['messages'][0]['content']['text']
+        self.assertIn('林知微', mp_text)
+        self.assertIn('days=14', mp_text)
+        self.assertIn('get_node_neighborhood', mp_text)
+        self.assertIn('list_open_commitments', mp_text)
+
         # 4. Missing required argument & unknown prompt return JSON-RPC -32602
         r_miss = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 7, 'method': 'prompts/get', 'params': {'name': 'decision_evolution', 'arguments': {}}})
         self.assertEqual(r_miss['error']['code'], -32602)
+        r_miss_mp = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 71, 'method': 'prompts/get', 'params': {'name': 'meeting_prep', 'arguments': {}}})
+        self.assertEqual(r_miss_mp['error']['code'], -32602)
         r_unk = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 8, 'method': 'prompts/get', 'params': {'name': 'nonexistent', 'arguments': {}}})
         self.assertEqual(r_unk['error']['code'], -32602)
 
@@ -2541,6 +2563,119 @@ class NextGenPlatformTests(unittest.TestCase):
         self.assertFalse(timeout_res['passed'])
         self.assertEqual(timeout_res['returncode'], 124)
         self.assertIn('timed out', timeout_res['tail'])
+
+    def test_mcp_doctor_print_config_and_phase3_regression_gate_plan(self):
+        # 1. --print-config across all 4 clients emits -B & PYTHONDONTWRITEBYTECODE=1 with valid formats
+        disc_sample = r'C:\Users\demo\AppData\Local\MemoWeave\profiles\default\local-mcp-bridge.json'
+        py_sample = r'C:\Users\demo\AppData\Local\MemoWeave\runtimes\local-runtime\python\python.exe'
+        sc_sample = r'C:\Users\demo\AppData\Local\MemoWeave\runtimes\local-runtime\workers\execution\memoweave_mcp.py'
+
+        cfg_json = json.loads(
+            memoweave_mcp.render_client_config(
+                'json', discovery_file=disc_sample, python_exe=py_sample, script_path=sc_sample
+            )
+        )
+        mw_entry = cfg_json['mcpServers']['memoweave']
+        self.assertEqual(mw_entry['command'], py_sample)
+        self.assertEqual(mw_entry['args'][0], '-B')
+        self.assertEqual(mw_entry['args'][1], sc_sample)
+        self.assertIn('--local-instance', mw_entry['args'])
+        self.assertEqual(mw_entry['env']['PYTHONDONTWRITEBYTECODE'], '1')
+
+        cfg_codex = memoweave_mcp.render_client_config(
+            'codex', discovery_file=disc_sample, python_exe=py_sample, script_path=sc_sample
+        )
+        self.assertIn('[mcp_servers.memoweave]', cfg_codex)
+        self.assertIn('"-B"', cfg_codex)
+        self.assertIn('PYTHONDONTWRITEBYTECODE = "1"', cfg_codex)
+
+        cfg_cc = memoweave_mcp.render_client_config(
+            'claude-code', discovery_file=disc_sample, python_exe=py_sample, script_path=sc_sample
+        )
+        self.assertIn('claude mcp add -e PYTHONDONTWRITEBYTECODE=1 memoweave --', cfg_cc)
+        self.assertIn(' -B ', cfg_cc)
+
+        cfg_hermes = memoweave_mcp.render_client_config(
+            'hermes', discovery_file=disc_sample, python_exe=py_sample, script_path=sc_sample
+        )
+        self.assertIn('mcp_servers:', cfg_hermes)
+        self.assertIn('- "-B"', cfg_hermes)
+        self.assertIn('PYTHONDONTWRITEBYTECODE: "1"', cfg_hermes)
+
+        # 2. --doctor against missing discovery file returns ok=False, code=1, remediation hints
+        with tempfile.TemporaryDirectory() as td:
+            missing_disc = Path(td) / 'missing-bridge.json'
+            rep_off, rc_off = memoweave_mcp.run_doctor(local_instance=True, discovery_file=str(missing_disc))
+            self.assertEqual(rc_off, 1)
+            self.assertFalse(rep_off['ok'])
+            self.assertEqual(rep_off['error_code'], 'local_mcp_not_running')
+            self.assertTrue(rep_off.get('remediation'))
+
+            # 3. --doctor against live loopback server returns ok=True, tool_count, 4 resources, 4 prompts, ZERO token leak
+            secret_tok = '9f' * 32
+            with _UnifiedLoopbackMock(token=secret_tok, tag='DOC_OK') as srv:
+                live_disc = Path(td) / 'local-mcp-bridge.json'
+                live_disc.write_text(
+                    json.dumps({'url': srv.url, 'token': secret_tok, 'pid': 12345}),
+                    encoding='utf8',
+                )
+                rep_on, rc_on = memoweave_mcp.run_doctor(local_instance=True, discovery_file=str(live_disc))
+                self.assertEqual(rc_on, 0, f'doctor failed: {rep_on}')
+                self.assertTrue(rep_on['ok'])
+                self.assertEqual(rep_on['server_version'], '2.3.0')
+                self.assertEqual(rep_on['tool_count'], 4)
+                self.assertEqual(rep_on['resource_count'], 5)
+                self.assertEqual(rep_on['prompt_count'], 5)
+                serialized = json.dumps(rep_on, ensure_ascii=False)
+                self.assertNotIn(secret_tok, serialized, 'raw Bearer token must NEVER appear in --doctor output')
+
+        # 4. regression_gate.py Phase 3 plan, metrics parsing, and compliance guard
+        import importlib.util
+        gate_path = ROOT / 'tools' / 'test' / 'regression_gate.py'
+        spec = importlib.util.spec_from_file_location('mw_regression_gate_p3', str(gate_path))
+        gate_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate_mod)
+
+        full_names = [name for name, _ in gate_mod.build_plan(True)]
+        self.assertIn('rust_app_runtime_arch_perception_and_storage', full_names)
+        self.assertIn('rust_app_runtime_kg_evo_bench', full_names)
+        self.assertIn('rust_kb_eval_hard_v2', full_names)
+        self.assertIn('rust_kb_scale_bench', full_names)
+        self.assertNotIn('rust_app_runtime_kg_recall_ablation_bench', full_names)
+
+        ood_names = [name for name, _ in gate_mod.build_plan(True, ood_bench=True)]
+        self.assertIn('rust_app_runtime_kg_recall_ablation_bench', ood_names)
+
+        quick_names = [name for name, _ in gate_mod.build_plan(False)]
+        self.assertIn('rust_desktop_api', quick_names)
+        self.assertIn('rust_app_runtime_arch_perception_and_storage', quick_names)
+
+        # Verify EVAL_HARD_V2_METRICS, KB_SCALE_BENCH, KG_EVO_*, and OOD_BENCH_RESULT structured parsing
+        parsed_res = gate_mod._run_cmd(
+            'synthetic_metrics',
+            [
+                sys.executable, '-B', '-c',
+                'print("EVAL_HARD_V2_METRICS dims=32 answerable=28 traps=16 recall_at_5=1.0000 mrr=1.0000 fp_rate=0.0000 p95_ms=19.00");'
+                'print("KB_SCALE_BENCH nodes=1200 edges=2400 recall@5=1.000 mrr=0.900 fp_rate=0.000 median_ms=11.47 p95_ms=26.81");'
+                'print("KG_EVO_ER_BENCH pairs=68 pos=32 neg=36 tp=32 fp=0 fn=0 precision=1.0000 recall=1.0000 f1=1.0000 false_merge_rate=0.0000 p50_ms=54.53 p95_ms=59.49");'
+                'print("KG_EVO_HUB_BENCH nodes=120 edges=240 hubs=14 active_domains=6/6 coverage=1.000 modularity_q=0.487 cohesion=1.000 latency_ms=0.47");'
+                'print("OOD_BENCH_RESULT R@1=0.9838 R@3=0.9892 R@5=0.9892 MRR=0.9865 nDCG@5=0.9810 AuxPass=0.9896 FP=0.0000 p50=18.20ms p95=31.40ms p99=42.10ms")',
+            ],
+        )
+        self.assertTrue(parsed_res['passed'])
+        self.assertEqual(parsed_res['eval_hard_v2_metrics']['dims'], 32)
+        self.assertAlmostEqual(parsed_res['eval_hard_v2_metrics']['mrr'], 1.0000)
+        self.assertEqual(parsed_res['kb_scale_metrics']['nodes'], 1200)
+        self.assertAlmostEqual(parsed_res['kb_scale_metrics']['p95_ms'], 26.81)
+        self.assertEqual(parsed_res['kg_evo_er_metrics']['pairs'], 68)
+        self.assertAlmostEqual(parsed_res['kg_evo_er_metrics']['f1'], 1.0000)
+        self.assertAlmostEqual(parsed_res['kg_evo_er_metrics']['false_merge_rate'], 0.0000)
+        self.assertEqual(parsed_res['kg_evo_hub_metrics']['active_domains_hit'], 6)
+        self.assertAlmostEqual(parsed_res['ood_bench_metrics']['recall_at_5'], 0.9892)
+        self.assertAlmostEqual(parsed_res['ood_bench_metrics']['fp_rate'], 0.0000)
+
+        sec_res = gate_mod._check_security_and_compliance(check_staging=False)
+        self.assertTrue(sec_res['passed'], f'security guard failed: {sec_res["tail"]}')
 
 
 if __name__ == '__main__':

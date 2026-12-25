@@ -26,7 +26,13 @@ class CaptureService: Service() {
     @Volatile private var sessionTag:String?=null
     @Volatile private var lastManualMicroClipDiscarded=false
     @Volatile private var scheduleDecision=ScheduleDecision(active = true, reason = ScheduleReason.DISABLED)
+    @Volatile private var bookmarkNoticeText:String?=null
+    @Volatile private var bookmarkNoticeUntilElapsedMs:Long=0L
     private val scheduleWaitLock=Object()
+    private val wakeLockGate=Any()
+    private var cpuWakeLock:PowerManager.WakeLock?=null
+    @Volatile private var wakeLockLastRenewElapsedMs:Long=0L
+    private val silentRouteDetector=SilentRouteDisconnectDetector()
     private val ioGate=java.util.concurrent.locks.ReentrantLock()
     private val controlHandler = Handler(Looper.getMainLooper())
     private val controlCheck = object : Runnable {
@@ -60,6 +66,60 @@ class CaptureService: Service() {
     }
     private fun routeName(device: AudioDeviceInfo?): String =
         AudioInputRouterRepository.get(this).formatRoutedDevice(device)
+
+    private fun acquireOrRenewWakeLock(nowElapsedMs: Long = SystemClock.elapsedRealtime(), force: Boolean = false) {
+        if (!force && !CaptureWakeLockPolicy.shouldRenewWakeLock(wakeLockLastRenewElapsedMs, nowElapsedMs)) return
+        synchronized(wakeLockGate) {
+            if (!running.get()) return
+            val wl = cpuWakeLock ?: run {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                    setReferenceCounted(false)
+                }.also { cpuWakeLock = it }
+            }
+            runCatching {
+                wl.acquire(CaptureWakeLockPolicy.WAKE_LOCK_TIMEOUT_MS)
+                wakeLockLastRenewElapsedMs = nowElapsedMs
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        synchronized(wakeLockGate) {
+            wakeLockLastRenewElapsedMs = 0L
+            val wl = cpuWakeLock
+            if (wl != null && wl.isHeld) {
+                runCatching { wl.release() }
+            }
+        }
+    }
+
+    private fun handleNotificationBookmarkAction() {
+        if (!running.get() || !allowed()) return
+        if (proactiveMode && !scheduleDecision.active) return
+        val statusSnapshot = CaptureState.state.value
+        val offsetMs = memoweave.ui.computeLiveBookmarkOffsetMs(statusSnapshot)
+        val offsetLabel = formatBookmarkOffset(offsetMs)
+        val confirmText = "已标记重点 $offsetLabel · 已加入同步队列"
+        bookmarkNoticeText = confirmText
+        bookmarkNoticeUntilElapsedMs = SystemClock.elapsedRealtime() + BOOKMARK_NOTICE_DURATION_MS
+        runCatching {
+            getSystemService(NotificationManager::class.java).notify(
+                NOTIFICATION,
+                notification(confirmText, speakingOverride = vadSpeechActive),
+            )
+        }
+        val appCtx = applicationContext
+        dispatchAsyncFailureStop {
+            runCatching {
+                VoiceBookmarkRepository.addAndSync(
+                    context = appCtx,
+                    offsetMs = offsetMs,
+                    category = VoiceBookmarkCategory.HIGHLIGHT.key,
+                )
+            }
+        }
+    }
 
     private fun notifyExternalSurfaces() {
         memoweave.ui.QuickRecordWidgetProvider.refreshAll(applicationContext)
@@ -98,6 +158,13 @@ class CaptureService: Service() {
             RESUME_SNOOZE -> if (running.get() && proactiveMode) {
                 PerceptionScheduleRepository.get(this).clearSnooze()
                 evaluateAndApplySchedule()
+            }
+            BOOKMARK_HIGHLIGHT -> {
+                if (running.get()) {
+                    handleNotificationBookmarkAction()
+                } else {
+                    stopSelf(startId)
+                }
             }
             STOP -> {CaptureState.setProactiveEnabled(this, false);stopCapture(CapturePhase.Stopped,"已停止收音");stopSelf(startId)}
             else -> {
@@ -162,6 +229,11 @@ class CaptureService: Service() {
         val brandBlue = 0xFF1D6FD8.toInt()
         val bodyText = if (sleepState == SCHEDULE_STATE_SNOOZED) "已暂停至明日，期间不录音" else text
         val stopAct = Notification.Action.Builder(null, "停止", action(STOP, 2)).build()
+        val bookmarkAct = if (running.get() && sleepState == null) {
+            Notification.Action.Builder(null, "标记重点", action(BOOKMARK_HIGHLIGHT, 4)).build()
+        } else {
+            null
+        }
         val primaryAct = when (sleepState) {
             SCHEDULE_STATE_SNOOZED -> Notification.Action.Builder(null, "恢复", action(RESUME_SNOOZE, 3)).build()
             SCHEDULE_STATE_SLEEPING -> null
@@ -172,7 +244,11 @@ class CaptureService: Service() {
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat_memoweave_mic).setColor(brandBlue).setContentTitle(title).setContentText(bodyText)
             .setContentIntent(open).setOngoing(running.get()).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(pub)
-            .apply { if (primaryAct != null) addAction(primaryAct); addAction(stopAct) }.build()
+            .apply {
+                if (bookmarkAct != null) addAction(bookmarkAct)
+                if (primaryAct != null) addAction(primaryAct)
+                addAction(stopAct)
+            }.build()
     }
     private fun denialReason(onStart: Boolean): String? = when {
         !CapturePermissions.ready(this) -> if (onStart) "需要麦克风权限和可见通知" else "收音权限或通知条件已失效"
@@ -268,14 +344,16 @@ class CaptureService: Service() {
                     }
                     SyncCoordinator.pushCaptureStatusNow(applicationContext)
                     notifyExternalSurfaces()
-                    runCatching {
-                        getSystemService(NotificationManager::class.java).notify(
-                            NOTIFICATION,
-                            notification(
-                                if (speaking) "检测到人声 · 正在自动录制，停顿后自动保存同步" else "监听待机中 · 说话自动开始，静音不存空片",
-                                speakingOverride = speaking,
-                            ),
-                        )
+                    if (SystemClock.elapsedRealtime() >= bookmarkNoticeUntilElapsedMs) {
+                        runCatching {
+                            getSystemService(NotificationManager::class.java).notify(
+                                NOTIFICATION,
+                                notification(
+                                    if (speaking) "检测到人声 · 正在自动录制，停顿后自动保存同步" else "监听待机中 · 说话自动开始，静音不存空片",
+                                    speakingOverride = speaking,
+                                ),
+                            )
+                        }
                     }
                 },
             ) { error ->
@@ -305,13 +383,20 @@ class CaptureService: Service() {
             if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)throw SecurityException("microphone permission revoked")
             val audio=createAudioRecord(min)
             require(audio.state==AudioRecord.STATE_INITIALIZED);recorder=audio
+            silentRouteDetector.reset()
             val audioRouter = AudioInputRouterRepository.get(this)
             val routeSnapshot = audioRouter.activateForCapture(audio) { updatedRoute ->
+                if (updatedRoute.externalDisconnected) {
+                    silentRouteDetector.armOnExternalDisconnect(SystemClock.elapsedRealtime())
+                }
                 CaptureState.update { it.copy(route = updatedRoute.shortRouteLabel) }
                 notifyExternalSurfaces()
             }
             if (!startsSleeping) {
+                acquireOrRenewWakeLock(force = true)
                 audio.startRecording();require(audio.recordingState==AudioRecord.RECORDSTATE_RECORDING)
+            } else {
+                releaseWakeLock()
             }
             CaptureState.captureOpen.set(true)
             getSharedPreferences("capture-control",MODE_PRIVATE).edit().putBoolean("was-running",true).commit()
@@ -391,6 +476,7 @@ class CaptureService: Service() {
                             }
                         }
                         clearCurrentSegment()
+                        releaseWakeLock()
                         micStarted = false
                     }
                     vadSpeechActive = false;currentSpeechFrames = 0L;smoothAmp = 0f
@@ -429,6 +515,7 @@ class CaptureService: Service() {
                         if (!running.get() || recorder !== audio) {
                             false
                         } else {
+                            acquireOrRenewWakeLock(force = true)
                             audio.startRecording()
                             require(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                             true
@@ -486,13 +573,36 @@ class CaptureService: Service() {
                 if(postReadDenied != null){samples.fill(0);stopCapture(CapturePhase.Unavailable,postReadDenied);stopSelf();break}
                 if(proactive && !scheduleDecision.active){samples.fill(0);continue}
                 sessionFrames+=read;val now=SystemClock.elapsedRealtime()
+                acquireOrRenewWakeLock(now)
                 if (!proactive) {
                     updateCurrentSegmentSampleFrames(sessionFrames)
                 }
                 var peak=0;for(i in 0 until read)peak=maxOf(peak,abs(samples[i].toInt()))
+                val silenced=audio.activeRecordingConfiguration?.isClientSilenced==true
+                if (!silenced && silentRouteDetector.observeFrame(peak, read, now)) {
+                    if (recoveryTracker.requestExternalRouteRecovery(now) == AudioReadFailureAction.RECOVER_HOT_SWAP) {
+                        samples.fill(0)
+                        when (val swap = attemptHotSwapAudioRecord(audio, pipeline, proactive)) {
+                            is HotSwapResult.Recovered -> {
+                                audio = swap.audio
+                                audioReleased = false
+                                lastNotifiedPhase = null
+                                lastNotifiedText = null
+                                continue
+                            }
+                            is HotSwapResult.Failed -> {
+                                if (swap.oldReleased) audioReleased = true
+                                if (running.get()) {
+                                    stopCapture(CapturePhase.Unavailable, "麦克风线路切换后未恢复，请手动重新开始")
+                                    stopSelf()
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
                 val norm=(peak / 12000f).coerceIn(0f, 1f)
                 smoothAmp = smoothAmp * 0.65f + norm * 0.35f
-                val silenced=audio.activeRecordingConfiguration?.isClientSilenced==true
                 pipeline.accept(samples,read,!silenced)
                 val speakingNow = proactive && vadSpeechActive && !silenced
                 if (speakingNow) {
@@ -552,7 +662,8 @@ class CaptureService: Service() {
                     }
                 }
                 samples.fill(0)
-                if(phase != lastNotifiedPhase || now-lastNotify>1200){
+                val activeBookmarkNotice = bookmarkNoticeText?.takeIf { now < bookmarkNoticeUntilElapsedMs }
+                if(activeBookmarkNotice == null && (phase != lastNotifiedPhase || now-lastNotify>1200)){
                     val notifyText = when (phase) {
                         CapturePhase.Unavailable -> if (silenced) "通话或外部应用占用麦克风，结束后自动恢复" else "麦克风暂时不可用，请检查"
                         CapturePhase.AutoRecording -> "检测到人声 · 正在自动录制，停顿后自动保存同步"
@@ -595,8 +706,10 @@ class CaptureService: Service() {
     /**
      * Seamlessly rebuilds `AudioRecord` onto the fallback/next active audio input route when a
      * Bluetooth SCO / BLE headset disconnects mid-capture and tears down the active audio HAL handle.
-     * Clears `recorder` under `ioGate` before releasing the old handle so `stopCapture()` can never
-     * touch a released `AudioRecord` and `readLoop`'s `finally` never double-releases.
+     * - Detaches `oldAudio` from `AudioInputRouter` BEFORE calling `release()` so concurrent
+     *   `AudioDeviceCallback` notifications on `mainHandler` never touch a released `AudioRecord`.
+     * - Preserves all buffered PCM and active VAD utterance state via `pipeline.bridgeRouteHandoffGap(...)`
+     *   so <0.9s opening syllables are never dropped and mid-sentence speech stays intact.
      */
     private fun attemptHotSwapAudioRecord(
         oldAudio: AudioRecord,
@@ -606,8 +719,8 @@ class CaptureService: Service() {
         if (!running.get() || denialReason(onStart = false) != null) {
             return HotSwapResult.Failed(oldReleased = false)
         }
-        val silenceGap = ShortArray(512)
-        runCatching { pipeline.accept(silenceGap, silenceGap.size, available = false) }
+        val swapStartedElapsedMs = SystemClock.elapsedRealtime()
+        silentRouteDetector.reset()
         val detachedOld = ioGate.withLock {
             if (!running.get() || recorder !== oldAudio) {
                 false
@@ -618,6 +731,8 @@ class CaptureService: Service() {
         }
         if (!detachedOld) return HotSwapResult.Failed(oldReleased = false)
 
+        val router = AudioInputRouterRepository.get(this)
+        router.detachRecorder(oldAudio)
         runCatching {
             if (oldAudio.recordingState == AudioRecord.RECORDSTATE_RECORDING) oldAudio.stop()
         }
@@ -636,9 +751,11 @@ class CaptureService: Service() {
         val rebuilt = ioGate.withLock {
             if (!running.get() || recorder != null) return@withLock null
             val fresh = runCatching { createAudioRecord(min) }.getOrNull() ?: return@withLock null
-            val router = AudioInputRouterRepository.get(this)
             val routeSnapshot = runCatching {
                 router.activateForCapture(fresh) { updatedRoute ->
+                    if (updatedRoute.externalDisconnected) {
+                        silentRouteDetector.armOnExternalDisconnect(SystemClock.elapsedRealtime())
+                    }
                     CaptureState.update { it.copy(route = updatedRoute.shortRouteLabel) }
                     notifyExternalSurfaces()
                 }
@@ -648,14 +765,20 @@ class CaptureService: Service() {
                 fresh.recordingState == AudioRecord.RECORDSTATE_RECORDING
             }.getOrDefault(false)
             if (!startedOk) {
+                router.detachRecorder(fresh)
                 runCatching { fresh.release() }
                 return@withLock null
             }
             recorder = fresh
             val resolvedRoute = fresh.routedDevice?.let { routeName(it) } ?: routeSnapshot?.shortRouteLabel ?: "手机内置麦克风"
+            val preservedPhase = when {
+                proactive && vadSpeechActive -> CapturePhase.AutoRecording
+                proactive -> CapturePhase.Standby
+                else -> CapturePhase.Recording
+            }
             CaptureState.update {
                 it.copy(
-                    phase = if (proactive) CapturePhase.Standby else CapturePhase.Recording,
+                    phase = preservedPhase,
                     reason = "已自动切换至 $resolvedRoute 继续收音",
                     route = resolvedRoute,
                 )
@@ -664,6 +787,8 @@ class CaptureService: Service() {
             fresh
         }
         return if (rebuilt != null) {
+            val elapsedGapMs = (SystemClock.elapsedRealtime() - swapStartedElapsedMs).coerceAtLeast(32L)
+            runCatching { pipeline.bridgeRouteHandoffGap(elapsedGapMs) }
             HotSwapResult.Recovered(rebuilt)
         } else {
             HotSwapResult.Failed(oldReleased = true)
@@ -715,6 +840,10 @@ class CaptureService: Service() {
             AudioPipeline.awaitDrain(STOP_DRAIN_TIMEOUT_MS)
         }
         runCatching { AudioInputRouterRepository.get(this).deactivateAfterCapture() }
+        silentRouteDetector.reset()
+        bookmarkNoticeText = null
+        bookmarkNoticeUntilElapsedMs = 0L
+        releaseWakeLock()
         LiveAudioMeter.resetToIdle()
         getSharedPreferences("capture-control",MODE_PRIVATE).edit().putBoolean("was-running",false).commit()
         val effectiveReason = if (phase == CapturePhase.Stopped && lastManualMicroClipDiscarded) {
@@ -745,7 +874,10 @@ class CaptureService: Service() {
     override fun onDestroy(){
         controlHandler.removeCallbacks(controlCheck)
         controlHandler.removeCallbacks(scheduleCheck)
-        if(running.get())stopCapture(CapturePhase.Interrupted,"收音服务已中断，请手动开始") else runCatching { AudioInputRouterRepository.get(this).deactivateAfterCapture() }
+        if(running.get())stopCapture(CapturePhase.Interrupted,"收音服务已中断，请手动开始") else {
+            runCatching { AudioInputRouterRepository.get(this).deactivateAfterCapture() }
+            releaseWakeLock()
+        }
         memoweave.sync.LanReconnectMonitor.release()
         if(instance?.get()===this)instance=null
         super.onDestroy()
@@ -865,8 +997,26 @@ class CaptureService: Service() {
             }
         }
         const val SCHEDULE_CHECK_INTERVAL_MS = 15_000L
-        const val START="memoweave.capture.START";const val START_PROACTIVE="memoweave.capture.START_PROACTIVE";const val PAUSE="memoweave.capture.PAUSE";const val RESUME_SNOOZE="memoweave.capture.RESUME_SNOOZE";const val STOP="memoweave.capture.STOP";const val CHANNEL="capture-status";const val NOTIFICATION=10
+        private const val WAKE_LOCK_TAG = "memoweave:capture-cpu"
+        private const val BOOKMARK_NOTICE_DURATION_MS = 3_500L
+        const val START="memoweave.capture.START";const val START_PROACTIVE="memoweave.capture.START_PROACTIVE";const val PAUSE="memoweave.capture.PAUSE";const val RESUME_SNOOZE="memoweave.capture.RESUME_SNOOZE";const val BOOKMARK_HIGHLIGHT="memoweave.capture.BOOKMARK_HIGHLIGHT";const val STOP="memoweave.capture.STOP";const val CHANNEL="capture-status";const val NOTIFICATION=10
     }
+}
+
+/**
+ * Pure-JVM testable CPU WakeLock policy for Doze / screen-off recording continuity.
+ * Holds a bounded `PARTIAL_WAKE_LOCK` ONLY during active audio capture/listening and immediately
+ * releases it during schedule sleep or stop so pocket recording never drops while sleep costs 0%.
+ */
+internal object CaptureWakeLockPolicy {
+    const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
+    const val WAKE_LOCK_RENEW_INTERVAL_MS = 5L * 60L * 1000L
+
+    fun shouldHoldWakeLock(running: Boolean, proactive: Boolean, scheduleActive: Boolean): Boolean =
+        running && (!proactive || scheduleActive)
+
+    fun shouldRenewWakeLock(lastRenewElapsedMs: Long, nowElapsedMs: Long): Boolean =
+        lastRenewElapsedMs <= 0L || (nowElapsedMs - lastRenewElapsedMs) >= WAKE_LOCK_RENEW_INTERVAL_MS
 }
 object StartGrant {
     internal const val MAX_TOKENS = 16

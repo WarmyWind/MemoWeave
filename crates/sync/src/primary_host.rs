@@ -8,11 +8,12 @@ use crate::{
 };
 use memoweave_domain::RunId;
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -21,15 +22,33 @@ use std::{
 const WORKERS: usize = 2;
 const MAX_SESSION_FRAMES: u32 = 2000;
 const MAX_LAN_RELAY_CONNS: usize = 8;
+const MAX_LAN_RELAY_CONNS_PER_IP: usize = 2;
 const RELAY_IO_POLL: Duration = Duration::from_millis(80);
+const RELAY_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub type PhoneControlObserver = Arc<dyn Fn(AppliedPhoneControl) + Send + Sync>;
 type PeerFilter = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct RelayTimeouts {
+    first_byte: Duration,
+    idle: Duration,
+}
+
+impl Default for RelayTimeouts {
+    fn default() -> Self {
+        Self {
+            first_byte: RELAY_FIRST_BYTE_TIMEOUT,
+            idle: RELAY_IDLE_TIMEOUT,
+        }
+    }
+}
 
 pub struct PrimaryHost {
     address: SocketAddr,
     endpoint: Arc<EnabledEndpoint>,
     wildcard_listener: Arc<Mutex<Option<TcpListener>>>,
-    active_relays: Arc<AtomicUsize>,
+    relay_slots: Arc<RelaySlotPool>,
     identity: Arc<HostIdentity>,
     pairing: Arc<PairingWindow>,
     approvals: Arc<HostPairApprovals>,
@@ -39,27 +58,78 @@ pub struct PrimaryHost {
     workers: Vec<JoinHandle<()>>,
 }
 
-struct RelaySlotGuard(Arc<AtomicUsize>);
-impl Drop for RelaySlotGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+#[derive(Default)]
+struct RelaySlotState {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
 }
 
-fn try_acquire_relay_slot(counter: &Arc<AtomicUsize>) -> Option<RelaySlotGuard> {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_LAN_RELAY_CONNS {
+struct RelaySlotPool {
+    max_total: usize,
+    max_per_ip: usize,
+    state: Mutex<RelaySlotState>,
+}
+
+impl RelaySlotPool {
+    fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_total,
+            max_per_ip,
+            state: Mutex::new(RelaySlotState::default()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<RelaySlotGuard> {
+        let norm_ip = normalize_peer_ip(peer_ip);
+        let mut state = self.state.lock().ok()?;
+        let peer_active = state.per_ip.get(&norm_ip).copied().unwrap_or(0);
+        if state.total >= self.max_total || peer_active >= self.max_per_ip {
             return None;
         }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(RelaySlotGuard(counter.clone())),
-            Err(actual) => cur = actual,
+        state.total += 1;
+        state.per_ip.insert(norm_ip, peer_active + 1);
+        Some(RelaySlotGuard {
+            pool: self.clone(),
+            peer_ip: norm_ip,
+        })
+    }
+
+    fn release(&self, peer_ip: IpAddr) {
+        if let Ok(mut state) = self.state.lock() {
+            state.total = state.total.saturating_sub(1);
+            if let Some(count) = state.per_ip.get_mut(&peer_ip) {
+                if *count <= 1 {
+                    state.per_ip.remove(&peer_ip);
+                } else {
+                    *count -= 1;
+                }
+            }
         }
+    }
+
+    fn active_total(&self) -> usize {
+        self.state.lock().map(|s| s.total).unwrap_or(0)
     }
 }
 
-fn local_address(address: IpAddr) -> bool {
+struct RelaySlotGuard {
+    pool: Arc<RelaySlotPool>,
+    peer_ip: IpAddr,
+}
+impl Drop for RelaySlotGuard {
+    fn drop(&mut self) {
+        self.pool.release(self.peer_ip);
+    }
+}
+
+pub(crate) fn normalize_peer_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(address),
+        IpAddr::V4(_) => address,
+    }
+}
+
+pub(crate) fn local_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
         IpAddr::V6(ip) => {
@@ -80,15 +150,86 @@ fn configure_relay_socket(stream: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+struct RelayActivity {
+    started_at: Instant,
+    last_activity_ms: AtomicU64,
+}
+
+impl RelayActivity {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms.fetch_max(elapsed, Ordering::AcqRel);
+    }
+
+    fn idle_exceeded(&self, timeout: Duration) -> bool {
+        let now_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last)) >= timeout
+    }
+}
+
+fn write_all_bounded(
+    dst: &mut TcpStream,
+    data: &[u8],
+    gate: &EnableGate,
+    closed: &AtomicBool,
+    activity: &RelayActivity,
+    idle_timeout: Duration,
+) -> bool {
+    let mut written = 0;
+    while written < data.len() {
+        if !gate() || closed.load(Ordering::Acquire) || activity.idle_exceeded(idle_timeout) {
+            return false;
+        }
+        match dst.write(&data[written..]) {
+            Ok(0) => return false,
+            Ok(w) => {
+                written += w;
+                activity.touch();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if activity.idle_exceeded(idle_timeout) {
+                    return false;
+                }
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn relay_one_way(
     mut src: TcpStream,
     mut dst: TcpStream,
     gate: EnableGate,
     closed: Arc<AtomicBool>,
+    activity: Arc<RelayActivity>,
+    idle_timeout: Duration,
     close_both_on_eof: bool,
 ) {
     let mut buf = [0u8; 16 * 1024];
     while gate() && !closed.load(Ordering::Acquire) {
+        if activity.idle_exceeded(idle_timeout) {
+            closed.store(true, Ordering::Release);
+            let _ = dst.shutdown(Shutdown::Both);
+            let _ = src.shutdown(Shutdown::Both);
+            return;
+        }
         match src.read(&mut buf) {
             Ok(0) => {
                 if close_both_on_eof {
@@ -101,39 +242,19 @@ fn relay_one_way(
                 return;
             }
             Ok(n) => {
-                let mut written = 0;
-                while written < n {
-                    if !gate() || closed.load(Ordering::Acquire) {
-                        closed.store(true, Ordering::Release);
-                        let _ = dst.shutdown(Shutdown::Both);
-                        let _ = src.shutdown(Shutdown::Both);
-                        return;
-                    }
-                    match dst.write(&buf[written..n]) {
-                        Ok(0) => {
-                            closed.store(true, Ordering::Release);
-                            let _ = dst.shutdown(Shutdown::Both);
-                            let _ = src.shutdown(Shutdown::Both);
-                            return;
-                        }
-                        Ok(w) => written += w,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(_) => {
-                            closed.store(true, Ordering::Release);
-                            let _ = dst.shutdown(Shutdown::Both);
-                            let _ = src.shutdown(Shutdown::Both);
-                            return;
-                        }
-                    }
+                activity.touch();
+                if !write_all_bounded(
+                    &mut dst,
+                    &buf[..n],
+                    &gate,
+                    &closed,
+                    &activity,
+                    idle_timeout,
+                ) {
+                    closed.store(true, Ordering::Release);
+                    let _ = dst.shutdown(Shutdown::Both);
+                    let _ = src.shutdown(Shutdown::Both);
+                    return;
                 }
             }
             Err(e)
@@ -144,6 +265,12 @@ fn relay_one_way(
                         | io::ErrorKind::Interrupted
                 ) =>
             {
+                if activity.idle_exceeded(idle_timeout) {
+                    closed.store(true, Ordering::Release);
+                    let _ = dst.shutdown(Shutdown::Both);
+                    let _ = src.shutdown(Shutdown::Both);
+                    return;
+                }
                 continue;
             }
             Err(_) => {
@@ -159,11 +286,45 @@ fn relay_one_way(
     let _ = src.shutdown(Shutdown::Both);
 }
 
+fn read_first_client_chunk(
+    client: &mut TcpStream,
+    buf: &mut [u8],
+    gate: &EnableGate,
+    first_byte_timeout: Duration,
+) -> Option<usize> {
+    let deadline = Instant::now() + first_byte_timeout;
+    while gate() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match client.read(buf) {
+            Ok(0) => return None,
+            Ok(n) => return Some(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn spawn_lan_relay(
-    client: TcpStream,
+    mut client: TcpStream,
     backend_addr: SocketAddr,
     gate: EnableGate,
     slot: RelaySlotGuard,
+    timeouts: RelayTimeouts,
 ) {
     let _ = std::thread::Builder::new()
         .name("phone-sync-lan-relay".into())
@@ -173,12 +334,37 @@ fn spawn_lan_relay(
                 let _ = client.shutdown(Shutdown::Both);
                 return;
             }
-            let Ok(backend) = TcpStream::connect_timeout(&backend_addr, Duration::from_secs(2))
+            // Enforce first-byte deadline BEFORE connecting to the loopback TLS backend
+            // so idle slowloris TCP connections cannot pin TLS worker threads.
+            let mut initial_buf = [0u8; 16 * 1024];
+            let Some(initial_len) =
+                read_first_client_chunk(&mut client, &mut initial_buf, &gate, timeouts.first_byte)
+            else {
+                let _ = client.shutdown(Shutdown::Both);
+                return;
+            };
+            let Ok(mut backend) =
+                TcpStream::connect_timeout(&backend_addr, Duration::from_secs(2))
             else {
                 let _ = client.shutdown(Shutdown::Both);
                 return;
             };
             if configure_relay_socket(&backend).is_err() {
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = backend.shutdown(Shutdown::Both);
+                return;
+            }
+            let closed = Arc::new(AtomicBool::new(false));
+            let activity = Arc::new(RelayActivity::new());
+            activity.touch();
+            if !write_all_bounded(
+                &mut backend,
+                &initial_buf[..initial_len],
+                &gate,
+                &closed,
+                &activity,
+                timeouts.idle,
+            ) {
                 let _ = client.shutdown(Shutdown::Both);
                 let _ = backend.shutdown(Shutdown::Both);
                 return;
@@ -193,15 +379,34 @@ fn spawn_lan_relay(
                 let _ = backend.shutdown(Shutdown::Both);
                 return;
             };
-            let closed = Arc::new(AtomicBool::new(false));
             let c2b_gate = gate.clone();
             let c2b_closed = closed.clone();
+            let c2b_activity = activity.clone();
+            let c2b_idle = timeouts.idle;
             let c2b = std::thread::Builder::new()
                 .name("phone-sync-lan-c2b".into())
-                .spawn(move || relay_one_way(client, backend, c2b_gate, c2b_closed, false));
+                .spawn(move || {
+                    relay_one_way(
+                        client,
+                        backend,
+                        c2b_gate,
+                        c2b_closed,
+                        c2b_activity,
+                        c2b_idle,
+                        false,
+                    )
+                });
             match c2b {
                 Ok(handle) => {
-                    relay_one_way(backend_reader, client_writer, gate, closed, true);
+                    relay_one_way(
+                        backend_reader,
+                        client_writer,
+                        gate,
+                        closed,
+                        activity,
+                        timeouts.idle,
+                        true,
+                    );
                     let _ = handle.join();
                 }
                 Err(_) => {
@@ -232,6 +437,7 @@ impl PrimaryHost {
             false,
             None,
             Arc::new(local_address),
+            RelayTimeouts::default(),
         )
     }
 
@@ -255,6 +461,7 @@ impl PrimaryHost {
             false,
             on_paired,
             Arc::new(local_address),
+            RelayTimeouts::default(),
         )
     }
 
@@ -279,6 +486,7 @@ impl PrimaryHost {
             true,
             None,
             Arc::new(local_address),
+            RelayTimeouts::default(),
         )
     }
 
@@ -304,6 +512,7 @@ impl PrimaryHost {
             true,
             on_paired,
             Arc::new(local_address),
+            RelayTimeouts::default(),
         )
     }
 
@@ -319,6 +528,7 @@ impl PrimaryHost {
         allow_wildcard: bool,
         on_paired: Option<OnPairedHook>,
         peer_filter: PeerFilter,
+        relay_timeouts: RelayTimeouts,
     ) -> Result<Self> {
         let is_ipv4_wildcard = address.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         let addr_ok = local_address(address.ip()) || (allow_wildcard && is_ipv4_wildcard);
@@ -365,12 +575,15 @@ impl PrimaryHost {
             Some((listener, pub_addr)) => (pub_addr, Arc::new(Mutex::new(Some(listener)))),
             None => (backend_addr, Arc::new(Mutex::new(None))),
         };
-        let active_relays = Arc::new(AtomicUsize::new(0));
+        let relay_slots = Arc::new(RelaySlotPool::new(
+            MAX_LAN_RELAY_CONNS,
+            MAX_LAN_RELAY_CONNS_PER_IP,
+        ));
         let mut host = Self {
             address,
             endpoint,
             wildcard_listener: wildcard_listener.clone(),
-            active_relays: active_relays.clone(),
+            relay_slots: relay_slots.clone(),
             identity,
             pairing,
             approvals,
@@ -401,8 +614,14 @@ impl PrimaryHost {
                                     drop(stream);
                                     continue;
                                 }
-                                if let Some(slot) = try_acquire_relay_slot(&active_relays) {
-                                    spawn_lan_relay(stream, backend_addr, gate.clone(), slot);
+                                if let Some(slot) = relay_slots.try_acquire(peer.ip()) {
+                                    spawn_lan_relay(
+                                        stream,
+                                        backend_addr,
+                                        gate.clone(),
+                                        slot,
+                                        relay_timeouts,
+                                    );
                                 } else {
                                     let _ = stream.shutdown(Shutdown::Both);
                                     drop(stream);
@@ -506,7 +725,7 @@ impl Drop for PrimaryHost {
             let _ = worker.join();
         }
         let deadline = Instant::now() + Duration::from_millis(500);
-        while self.active_relays.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        while self.relay_slots.active_total() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -666,6 +885,7 @@ mod tests {
             true,
             None,
             Arc::new(|_| false),
+            RelayTimeouts::default(),
         )
         .unwrap();
         let rej_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rejected_host.address().port());
@@ -684,5 +904,181 @@ mod tests {
             "non-LAN peer rejected by peer_filter must be closed before TLS handshake"
         );
         drop(rejected_host);
+    }
+
+    #[test]
+    fn relay_slot_pool_enforces_per_ip_and_global_caps_and_releases_on_drop() {
+        let pool = Arc::new(RelaySlotPool::new(
+            MAX_LAN_RELAY_CONNS,
+            MAX_LAN_RELAY_CONNS_PER_IP,
+        ));
+        let ip1: IpAddr = "192.168.10.11".parse().unwrap();
+        let ip1_mapped: IpAddr = "::ffff:192.168.10.11".parse().unwrap();
+        let ip2: IpAddr = "192.168.10.12".parse().unwrap();
+        let ip3: IpAddr = "192.168.10.13".parse().unwrap();
+        let ip4: IpAddr = "192.168.10.14".parse().unwrap();
+        let ip5: IpAddr = "192.168.10.15".parse().unwrap();
+
+        // Single IP is capped at MAX_LAN_RELAY_CONNS_PER_IP (2), including IPv4-mapped IPv6 form.
+        let g1a = pool.try_acquire(ip1).expect("slot 1 for ip1");
+        let g1b = pool
+            .try_acquire(ip1_mapped)
+            .expect("slot 2 for ip1 via mapped v6");
+        assert!(
+            pool.try_acquire(ip1).is_none(),
+            "3rd slot for same peer IP must be rejected"
+        );
+        assert!(
+            pool.try_acquire(ip1_mapped).is_none(),
+            "mapped IPv6 must share the exact same per-IP quota as IPv4"
+        );
+
+        // Other LAN peers still have independent quotas up to MAX_LAN_RELAY_CONNS (8).
+        let g2a = pool.try_acquire(ip2).unwrap();
+        let g2b = pool.try_acquire(ip2).unwrap();
+        let g3a = pool.try_acquire(ip3).unwrap();
+        let g3b = pool.try_acquire(ip3).unwrap();
+        let g4a = pool.try_acquire(ip4).unwrap();
+        let g4b = pool.try_acquire(ip4).unwrap();
+        assert_eq!(pool.active_total(), MAX_LAN_RELAY_CONNS);
+        assert!(
+            pool.try_acquire(ip5).is_none(),
+            "global MAX_LAN_RELAY_CONNS cap must hold across all peers"
+        );
+
+        // Dropping one slot frees both global and per-IP capacity cleanly.
+        drop(g1a);
+        assert_eq!(pool.active_total(), MAX_LAN_RELAY_CONNS - 1);
+        let g5a = pool
+            .try_acquire(ip5)
+            .expect("new peer must acquire freed global slot");
+        drop((g1b, g2a, g2b, g3a, g3b, g4a, g4b, g5a));
+        assert_eq!(pool.active_total(), 0);
+        assert!(pool.state.lock().unwrap().per_ip.is_empty());
+    }
+
+    #[test]
+    fn lan_wildcard_relay_enforces_first_byte_idle_deadlines_and_per_ip_cap() {
+        let (_dir, identity, trust, session) = test_host_deps();
+        let host = PrimaryHost::start_inner(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            identity.clone(),
+            trust,
+            session,
+            Arc::new(|| true),
+            Arc::new(|_| ()),
+            true,
+            true,
+            None,
+            Arc::new(local_address),
+            RelayTimeouts {
+                first_byte: Duration::from_millis(240),
+                idle: Duration::from_millis(320),
+            },
+        )
+        .unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.address().port());
+
+        // 1. Open 2 silent slowloris connections from 127.0.0.1 (fills per-IP cap = 2).
+        let mut silent1 = TcpStream::connect(addr).unwrap();
+        let mut silent2 = TcpStream::connect(addr).unwrap();
+        silent1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        silent2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let wait_two = Instant::now() + Duration::from_secs(1);
+        while host.relay_slots.active_total() < 2 && Instant::now() < wait_two {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.relay_slots.active_total(), 2);
+
+        // 2. A 3rd concurrent connection from the same IP is immediately closed by per-IP cap.
+        let mut blocked = TcpStream::connect(addr).unwrap();
+        blocked
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut probe = [0u8; 16];
+        let third_closed = matches!(blocked.read(&mut probe), Ok(0) | Err(_));
+        assert!(
+            third_closed,
+            "3rd connection from same peer IP must be rejected immediately"
+        );
+
+        // 3. The 2 silent connections MUST be reaped automatically by first_byte timeout
+        //    (without ever stalling TLS workers) and release all relay slots back to 0.
+        assert!(matches!(silent1.read(&mut probe), Ok(0) | Err(_)));
+        assert!(matches!(silent2.read(&mut probe), Ok(0) | Err(_)));
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while host.relay_slots.active_total() > 0 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            host.relay_slots.active_total(),
+            0,
+            "first_byte timeout must reclaim all silent slowloris relay slots"
+        );
+
+        // 4. Verify bidirectional idle timeout closes a silent relayed stream even when
+        //    the backend never closes on its own.
+        let idle_backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let idle_backend_addr = idle_backend.local_addr().unwrap();
+        let backend_thread = std::thread::spawn(move || {
+            let (mut srv, _) = idle_backend.accept().unwrap();
+            let mut b = [0u8; 16];
+            let _ = srv.read(&mut b);
+            // Hold backend open silently until relay closes it via idle timeout.
+            srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = srv.read(&mut b);
+        });
+        let relay_pool = Arc::new(RelaySlotPool::new(2, 2));
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let mut client_idle = TcpStream::connect(relay_addr).unwrap();
+        let (accepted_client, peer) = relay_listener.accept().unwrap();
+        let slot = relay_pool.try_acquire(peer.ip()).unwrap();
+        spawn_lan_relay(
+            accepted_client,
+            idle_backend_addr,
+            Arc::new(|| true),
+            slot,
+            RelayTimeouts {
+                first_byte: Duration::from_millis(300),
+                idle: Duration::from_millis(240),
+            },
+        );
+        client_idle.write_all(b"hello").unwrap();
+        client_idle
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let t0 = Instant::now();
+        assert!(matches!(client_idle.read(&mut probe), Ok(0) | Err(_)));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "idle relay must close promptly after idle timeout"
+        );
+        let idle_drain = Instant::now() + Duration::from_secs(1);
+        while relay_pool.active_total() > 0 && Instant::now() < idle_drain {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(relay_pool.active_total(), 0);
+        let _ = backend_thread.join();
+
+        // 5. After slowloris reaping, a legitimate TLS phone connects cleanly.
+        let qr = host.issue_pairing_for_endpoint(addr.to_string()).unwrap();
+        let phone = PhoneIdentity::generate(DeviceId::new());
+        let ch = PhoneChannel::connect(
+            addr,
+            identity.certificate(),
+            &identity.fingerprint(),
+            &phone,
+            Some(&qr.token),
+        )
+        .expect("legitimate phone must connect cleanly after slowloris connections are reaped");
+        assert_eq!(ch.generation, 1);
+        drop(ch);
+        drop(host);
     }
 }

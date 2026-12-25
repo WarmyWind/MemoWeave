@@ -1273,8 +1273,8 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     use crate::kb_store::StoredTimelineEntry;
     use chrono::TimeZone;
     use memoweave_desktop::{
-        ChatHistoryTurn, DesktopAction, DesktopCore, DesktopView, IpcRequest, KbArchiveMode,
-        KbCreateNodeInput, KbGraphEdge, KbGraphNode, KbGraphQuery,
+        ChatHistoryTurn, DesktopAction, DesktopCore, DesktopView, IpcRequest, KbCreateNodeInput,
+        KbGraphEdge, KbGraphNode,
     };
     use memoweave_domain::{EntityId, RunId};
 
@@ -1561,7 +1561,339 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         recent_2d,
     ));
 
+    // --- Dim 26: 15,000-Char Multi-Needle Architecture Spec & Deep-Offset Decision Evolution ---
+    let mut d26_v1_body = String::with_capacity(18_000);
+    d26_v1_body.push_str("【盘古实时数仓技术白皮书初版】文档编号 PG-ARCH-001，汇总常规运维排班与巡检说明。\n");
+    for i in 0..115 {
+        d26_v1_body.push_str(&format!(
+            "【常规巡检附录-{i:03}】机房温度湿度例行巡查正常，会议室预约与行政物资登记按周归档处理，无特殊事项。\n"
+        ));
+    }
+    d26_v1_body.push_str("关键SLA指标：盘古实时数仓峰值吞吐9.6万QPS，熔断阈值严格控制在45ms以内。\n");
+    for i in 115..285 {
+        d26_v1_body.push_str(&format!(
+            "【常规日志流水-{i:03}】例行磁盘配额检查与常规备份窗口确认，按标准行政审批模板留档处理。\n"
+        ));
+    }
+    d26_v1_body.push_str("最终预算核定为310万元，盘古实时数仓数据层采用ClickHouse分片集群方案。\n");
+    for i in 285..355 {
+        d26_v1_body.push_str(&format!(
+            "【尾部备忘-{i:03}】每周二下午同步例行巡检清单，投影设备与工牌权限由行政统一维护留档。\n"
+        ));
+    }
+    assert!(d26_v1_body.chars().count() >= 15_000);
+
+    let mut d26_v2_body = String::with_capacity(18_000);
+    d26_v2_body.push_str("【盘古实时数仓技术白皮书修订版】文档编号 PG-ARCH-002，汇总最新架构评审说明。\n");
+    for i in 0..115 {
+        d26_v2_body.push_str(&format!(
+            "【常规巡检附录-{i:03}】例行办公区资产盘点与常规文档编号核对，无变更审批事项按周归档。\n"
+        ));
+    }
+    d26_v2_body.push_str("关键SLA指标：盘古实时数仓峰值吞吐提升至12.8万QPS，熔断阈值收紧至30ms。\n");
+    for i in 115..285 {
+        d26_v2_body.push_str(&format!(
+            "【常规日志流水-{i:03}】日常权限巡检与常规归档检查，按内部运营手册标准流程留档执行。\n"
+        ));
+    }
+    d26_v2_body.push_str("最终决议：盘古实时数仓预算调整为360万元，架构改为StarRocks存算分离方案。\n");
+    for i in 285..355 {
+        d26_v2_body.push_str(&format!(
+            "【尾部备忘-{i:03}】例行文档分发与归档签收编号 PG-END-2026，常规行政资料留存归档。\n"
+        ));
+    }
+    assert!(d26_v2_body.chars().count() >= 15_000);
+    nodes.push(mk_node(
+        "d26-spec-v1",
+        "decision",
+        "盘古实时数仓架构白皮书初版",
+        &d26_v1_body,
+        old_160d,
+    ));
+    nodes.push(mk_node(
+        "d26-spec-v2",
+        "decision",
+        "盘古实时数仓架构白皮书终版",
+        &d26_v2_body,
+        recent_2d,
+    ));
+
+    // --- Dim 27: Person -> Open-Commitment Multi-Hop (`"张伟答应了哪些还没完成的事"`) ---
+    nodes.push(mk_node("d27-zhangwei", "person", "张伟", "安全架构工程师，负责苍穹安全加固专项。", recent_4d));
+    nodes.push(mk_node("d27-liming", "person", "李明", "前端研发工程师，参与苍穹安全加固。", recent_4d));
+    nodes.push(mk_node("d27-proj", "project", "苍穹安全加固", "核心生产安全基线与密钥治理专项。", recent_4d));
+    nodes.push(mk_node(
+        "d27-task-open",
+        "task",
+        "补齐密钥轮换方案",
+        "张伟负责下周五前补齐苍穹安全加固密钥轮换方案并评审。",
+        recent_2d,
+    ));
+    edges.push(mk_edge("d27-e1", "d27-zhangwei", "d27-proj", "owner", "负责"));
+    edges.push(mk_edge("d27-e2", "d27-zhangwei", "d27-task-open", "assigned_to", "指派"));
+    edges.push(mk_edge("d27-e3", "d27-liming", "d27-proj", "participant", "参与"));
+
+    // --- Dim 28: 3-Modality Voice + Screen OCR Slide + Document Contradiction ---
+    nodes.push(mk_node(
+        "d28-xuanniao",
+        "project",
+        "玄鸟结算平台",
+        "玄鸟结算平台初版规格：核心数据库采用PostgreSQL，目标预算180万元。",
+        recent_4d,
+    ));
+
+    // --- Dim 30: Weekly Executive Synthesis & Broad Office Recall (this week vs 3-week-old) ---
+    let recent_1d = now - 1 * 86_400_000;
+    let older_22d = now - 22 * 86_400_000;
+    nodes.push(mk_node(
+        "d30-proj-week",
+        "project",
+        "神舟风控大脑",
+        "本周核心推进的实时反欺诈推理中枢项目，已完成灰度接入。",
+        recent_1d,
+    ));
+    nodes.push(mk_node(
+        "d30-dec-week",
+        "decision",
+        "神舟风控大脑模型切换决议",
+        "本周拍板关键决策：神舟风控大脑特征推理引擎改用ONNX量化模型。",
+        recent_1d + 3_600_000,
+    ));
+    nodes.push(mk_node(
+        "d30-proj-3w",
+        "project",
+        "旧季度报表迁移",
+        "三周前推进的例行报表迁移归档任务。",
+        older_22d,
+    ));
+
+    // --- Dim 31: Recurring Multi-Day Blockers & Resolved-Blocker Suppression ---
+    nodes.push(mk_node(
+        "d31-proj",
+        "project",
+        "星澜跨境清结算",
+        "东南亚跨境清结算通道灰度上线专项。",
+        recent_2d,
+    ));
+
+    // --- Dim 32: Multi-Speaker Decision Attribution & Proposal-vs-Resolution Precedence ---
+    nodes.push(mk_node(
+        "d32-proj",
+        "project",
+        "灵犀账务引擎",
+        "灵犀账务引擎核心分布式账务底座。",
+        recent_4d,
+    ));
+    nodes.push(mk_node(
+        "d32-dec-old",
+        "decision",
+        "灵犀账务引擎初版选型",
+        "[张伟] 灵犀账务引擎初版采用MySQL分库分表，预算180万元。",
+        now - 10 * 86_400_000,
+    ));
+
     kb.bulk_upsert_nodes_and_edges(&nodes, &edges).unwrap();
+
+    // Seed Dim 31 Multi-Day Recurring Blocker Timeline (Day 1, Day 3, Day 5 + resolved Redis blocker)
+    let d31_day1_ms = now - 5 * 86_400_000;
+    let d31_day3_ms = now - 3 * 86_400_000;
+    let d31_day5_ms = now - 1 * 86_400_000;
+    let (_, _, _, d31_d1, _) = crate::folder_organizer::shanghai_ymd_hm(d31_day1_ms).unwrap();
+    let (_, _, _, d31_d3, _) = crate::folder_organizer::shanghai_ymd_hm(d31_day3_ms).unwrap();
+    let (_, _, _, d31_d5, _) = crate::folder_organizer::shanghai_ymd_hm(d31_day5_ms).unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "meeting".into(),
+        source_type: "audio".into(),
+        title: "星澜跨境晨会 Day1".into(),
+        body: "张伟反馈：跨境合规资质审批仍被法务卡住，阻塞星澜跨境清结算灰度上线。\nRedis连接池超时告警阻塞联调测试。".into(),
+        occurred_date: d31_d1,
+        occurred_time: "09:30".into(),
+        occurred_ms: d31_day1_ms,
+        tags: vec!["语音".into()],
+        project_id: Some("d31-proj".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("晨会录音".into()),
+        dedupe_key: Some("eval-d31-day1".into()),
+        created_ms: d31_day1_ms,
+        updated_ms: d31_day1_ms,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "screen".into(),
+        source_type: "screen".into(),
+        title: "星澜风险看板 Day3".into(),
+        body: "风险同步：跨境合规资质审批阻塞尚未解除，继续影响星澜跨境清结算发布。\nRedis连接池超时告警已解决，联调测试恢复正常。".into(),
+        occurred_date: d31_d3,
+        occurred_time: "14:00".into(),
+        occurred_ms: d31_day3_ms,
+        tags: vec!["屏幕OCR".into()],
+        project_id: Some("d31-proj".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("屏幕感知 · 风险看板".into()),
+        dedupe_key: Some("eval-d31-day3".into()),
+        created_ms: d31_day3_ms,
+        updated_ms: d31_day3_ms,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "manual_note".into(),
+        source_type: "manual".into(),
+        title: "星澜周会跟进 Day5".into(),
+        body: "周会进展：跨境合规资质审批仍在卡点等待法务批复，星澜跨境清结算上线持续阻塞。".into(),
+        occurred_date: d31_d5.clone(),
+        occurred_time: "16:30".into(),
+        occurred_ms: d31_day5_ms,
+        tags: vec![],
+        project_id: Some("d31-proj".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("手动记录".into()),
+        dedupe_key: Some("eval-d31-day5".into()),
+        created_ms: d31_day5_ms,
+        updated_ms: d31_day5_ms,
+        deleted: false,
+    })
+    .unwrap();
+
+    // Seed Dim 32 Multi-Speaker Meeting Transcript (Tentative Line-1 proposal vs Binding Line-3 decision!)
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "meeting".into(),
+        source_type: "audio".into(),
+        title: "灵犀账务引擎架构评审会录音".into(),
+        body: "[张伟] 我建议先采用MySQL分库分表，预算控制在190万元以内。\n\
+               [李明] 但跨境账务需要强一致事务，MySQL分库分表难以支撑。\n\
+               [王总] 最终拍板：灵犀账务引擎核心存储改为TiDB分布式集群，预算核定为260万元。".into(),
+        occurred_date: d31_d5,
+        occurred_time: "15:00".into(),
+        occurred_ms: d31_day5_ms + 1_800_000,
+        tags: vec!["语音".into(), "会议".into()],
+        project_id: Some("d32-proj".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("会议录音".into()),
+        dedupe_key: Some("eval-d32-voice".into()),
+        created_ms: d31_day5_ms + 1_800_000,
+        updated_ms: d31_day5_ms + 1_800_000,
+        deleted: false,
+    })
+    .unwrap();
+
+    // Seed Dim 27 Timeline Entries (ASR speaker prefix + mixed open/closed clause + cross-record
+    // closure + different-owner decoy closure)
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "meeting".into(),
+        source_type: "audio".into(),
+        title: "苍穹安全加固周会录音".into(),
+        body: "[张伟] 我答应下周三前把渗透测试报告发给法务，另外安全扫描脚本我已经发完了。\n\
+               周会上张伟答应下周五前补齐密钥轮换方案。\n\
+               李明负责本周五前提交前端埋点清单。".into(),
+        occurred_date: "2026-12-10".into(),
+        occurred_time: "10:00".into(),
+        occurred_ms: recent_4d - 86_400_000,
+        tags: vec!["语音".into(), "会议".into()],
+        project_id: Some("d27-proj".into()),
+        person_ids: vec!["d27-zhangwei".into(), "d27-liming".into()],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("会议录音".into()),
+        dedupe_key: Some("eval-d27-voice".into()),
+        created_ms: recent_4d - 86_400_000,
+        updated_ms: recent_4d - 86_400_000,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "manual_note".into(),
+        source_type: "manual".into(),
+        title: "苍穹安全回执更新".into(),
+        body: "张伟已经完成并提交渗透测试报告给法务。\n李明已完成密钥轮换方案初稿整理。".into(),
+        occurred_date: "2026-12-12".into(),
+        occurred_time: "18:00".into(),
+        occurred_ms: recent_2d,
+        tags: vec![],
+        project_id: Some("d27-proj".into()),
+        person_ids: vec!["d27-zhangwei".into()],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("手动记录".into()),
+        dedupe_key: Some("eval-d27-closure".into()),
+        created_ms: recent_2d,
+        updated_ms: recent_2d,
+        deleted: false,
+    })
+    .unwrap();
+
+    // Seed Dim 28 Cross-Modal Voice + Screen OCR Slide Contradiction (5 min apart in same meeting)
+    let d28_screen_ms = recent_2d + 5 * 60_000;
+    let d28_voice_ms = d28_screen_ms + 5 * 60_000;
+    let (_, _, _, d28_date, d28_scr_time) =
+        crate::folder_organizer::shanghai_ymd_hm(d28_screen_ms).unwrap();
+    let (_, _, _, _, d28_voc_time) =
+        crate::folder_organizer::shanghai_ymd_hm(d28_voice_ms).unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "screen".into(),
+        source_type: "screen".into(),
+        title: "飞书会议 - 架构评审PPT".into(),
+        body: "PPT第5页 玄鸟结算评审：目标预算240万元，核心存储：TiDB".into(),
+        occurred_date: d28_date.clone(),
+        occurred_time: d28_scr_time,
+        occurred_ms: d28_screen_ms,
+        tags: vec!["屏幕OCR".into()],
+        project_id: None,
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("屏幕感知 · 飞书会议".into()),
+        dedupe_key: Some("eval-d28-screen".into()),
+        created_ms: d28_screen_ms,
+        updated_ms: d28_screen_ms,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "meeting".into(),
+        source_type: "audio".into(),
+        title: "玄鸟结算评审会录音".into(),
+        body: "最新进展同步一下。\n主持人说预算还是先按200万元报批，但存储大家一致同意切换到TiDB。".into(),
+        occurred_date: d28_date,
+        occurred_time: d28_voc_time,
+        occurred_ms: d28_voice_ms,
+        tags: vec!["语音".into(), "会议".into()],
+        project_id: Some("d28-xuanniao".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("飞书会议录音".into()),
+        dedupe_key: Some("eval-d28-voice".into()),
+        created_ms: d28_voice_ms,
+        updated_ms: d28_voice_ms,
+        deleted: false,
+    })
+    .unwrap();
 
     // Seed Dim 9 Cross-Modal Timeline Entries (Document + Voice + Screen OCR + Audio Bookmark)
     let voice_tl_id = EntityId::new();
@@ -1730,6 +2062,14 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         ("Dim19-EvolutionComp", "星桥架构之前和现在有哪些变化？", "d2-recent-dec"),
         ("Dim21-CompConcise", "对比星河支付和青鸾风控的架构与预算差异", "d21-qingluan"),
         ("Dim23-3StageEvo", "天穹消息总线架构方案现在采用什么方案？", "d23-mq-v3"),
+        ("Dim25-ASRFillerFuzzyProj", "嗯那个就是新桥迁移工程好像之前说过的回滚演练怎么安排的", "d14-starbridge"),
+        ("Dim25-ASRFuzzyPersonDistract", "呃那个林资微负责的预算与核心架构治理", "d14-lin"),
+        ("Dim26-15kDualNeedle", "盘古实时数仓峰值吞吐熔断阈值和最终预算架构方案是什么？", "d26-spec-v2"),
+        ("Dim27-PersonOpenCommit", "张伟答应了哪些还没完成的事", "d27-task-open"),
+        ("Dim28-CrossModalContra", "玄鸟结算平台的预算和存储选型是否存在冲突？", "d28-xuanniao"),
+        ("Dim30-WeeklyExecProj", "本周我推进了哪些核心项目和关键决策", "d30-proj-week"),
+        ("Dim31-MultiDayBlocker", "星澜跨境清结算本周有哪些持续阻塞的风险卡点？", "d31-proj"),
+        ("Dim32-MultiSpeakerDec", "灵犀账务引擎的最新存储选型和预算由谁拍板？之前有什么变化？", "d32-proj"),
     ];
     let hard_traps: [&str; 14] = [
         "星桥数据库迁移的GPU采购清单",
@@ -2023,7 +2363,261 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         "Dim 5 self-contained topic switch must NOT be polluted by previous turn's March 2026 date"
     );
 
-    // 7. Dim 16 & 17: Bilingual & Co-Occurrence Entity Resolution + Zero Transitive False Merges
+    // --- Dim 25: Noisy ASR Fillers + Mandarin Fuzzy-Pinyin Rescue under Distractor Collision ---
+    let d25_proj = query_kb_context_with_embedder(
+        &kb,
+        "嗯那个就是新桥迁移工程好像之前说过的回滚演练怎么安排的",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert_eq!(
+        d25_proj.nodes.first().map(|n| n.id.as_str()),
+        Some("d14-starbridge"),
+        "Dim 25 noisy filler + fuzzy-pinyin (新桥/星桥) must rank #1, got {:?}",
+        d25_proj.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+    let d25_person = query_kb_context_with_embedder(
+        &kb,
+        "呃那个林资微负责的预算与核心架构治理",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert_eq!(
+        d25_person.nodes.first().map(|n| n.id.as_str()),
+        Some("d14-lin"),
+        "Dim 25 fuzzy-pinyin person (林资微/林知微) must rank #1 even with budget distractors, got {:?}",
+        d25_person.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+
+    // --- Dim 26: 15,000-Char Multi-Needle Summary + Deep-Offset Decision Evolution (> char 8000) ---
+    let d26_sub = query_kb_context_with_embedder(
+        &kb,
+        "盘古实时数仓峰值吞吐熔断阈值和最终预算架构方案之前和现在有哪些变化？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d26_v2 = d26_sub
+        .nodes
+        .iter()
+        .find(|n| n.id == "d26-spec-v2")
+        .expect("Dim 26 15k-char v2 spec missing");
+    assert!(
+        d26_v2.summary.contains("12.8万QPS") && d26_v2.summary.contains("StarRocks"),
+        "Dim 26 dual-needle query_centered_summary must preserve BOTH distant needles (~4.5k and ~10.5k), got: {}",
+        d26_v2.summary
+    );
+    assert!(
+        d26_sub.decision_evolutions.iter().any(|e| {
+            e.dimension == "预算金额"
+                && e.previous.value.contains("310")
+                && e.latest.value.contains("360")
+        }),
+        "Dim 26 must detect deep-offset budget evolution (310万 -> 360万) past char 8,000: {:?}",
+        d26_sub.decision_evolutions
+    );
+    assert!(
+        d26_sub.decision_evolutions.iter().any(|e| {
+            e.dimension == "方案选型"
+                && e.previous.value.contains("ClickHouse")
+                && e.latest.value.contains("StarRocks")
+        }),
+        "Dim 26 must detect deep-offset choice evolution (ClickHouse -> StarRocks) past char 8,000: {:?}",
+        d26_sub.decision_evolutions
+    );
+
+    // --- Dim 27: Person -> Open-Commitment Multi-Hop (`"张伟答应了哪些还没完成的事"`) ---
+    let d27_sub = query_kb_context_with_embedder(
+        &kb,
+        "张伟答应了哪些还没完成的事",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d27_top2: Vec<&str> = d27_sub.nodes.iter().take(2).map(|n| n.id.as_str()).collect();
+    assert!(
+        d27_top2.contains(&"d27-task-open") && d27_top2.contains(&"d27-zhangwei"),
+        "Dim 27 person->open-commitment query must surface open task & 张伟 in Top-2, got {d27_top2:?}"
+    );
+    assert!(
+        d27_sub.open_commitments.iter().any(|c| {
+            c.text.contains("密钥轮换方案")
+                && c.owner.as_deref() == Some("张伟")
+                && c.due_hint.as_deref() == Some("下周五前")
+        }),
+        "Dim 27 must surface 张伟's open 密钥轮换方案 commitment (immune to 李明's decoy closure!): {:?}",
+        d27_sub.open_commitments
+    );
+    for forbidden in ["渗透测试报告", "安全扫描脚本", "前端埋点清单"] {
+        assert!(
+            !d27_sub.open_commitments.iter().any(|c| c.text.contains(forbidden)),
+            "Dim 27 leaked closed/other-person item '{forbidden}': {:?}",
+            d27_sub.open_commitments
+        );
+    }
+
+    // --- Dim 28: 3-Modality Voice + Screen OCR Slide + Document Contradiction ---
+    let d28_sub = query_kb_context_with_embedder(
+        &kb,
+        "玄鸟结算平台的预算和存储选型是否存在冲突？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d28_mods: BTreeSet<&str> = d28_sub
+        .cross_modal_evidence
+        .iter()
+        .map(|c| c.modality.as_str())
+        .collect();
+    assert!(
+        d28_mods.contains("voice") && d28_mods.contains("screen"),
+        "Dim 28 must fuse voice + screen OCR slide, got {d28_mods:?}"
+    );
+    assert!(
+        !d28_sub.cross_modal_links.is_empty(),
+        "Dim 28 must emit CrossModalLink correlating voice <-> screen 5 min apart"
+    );
+    assert!(
+        d28_sub.decision_evolutions.iter().any(|e| {
+            e.dimension == "预算金额"
+                && e.status == "contradiction"
+                && e.previous.modality != e.latest.modality
+                && ((e.previous.value.contains("240") && e.latest.value.contains("200"))
+                    || (e.previous.value.contains("200") && e.latest.value.contains("240")))
+        }),
+        "Dim 28 must detect live Voice-vs-Screen budget contradiction (240万 vs 200万) even with '最新进展' on line 1: {:?}",
+        d28_sub.decision_evolutions
+    );
+    assert!(
+        d28_sub.decision_evolutions.iter().any(|e| {
+            e.dimension == "方案选型"
+                && e.status == "superseded"
+                && e.previous.value.contains("PostgreSQL")
+                && e.latest.value.contains("TiDB")
+        }),
+        "Dim 28 must detect Doc(PostgreSQL) -> Screen/Voice(TiDB) cross-modal choice evolution: {:?}",
+        d28_sub.decision_evolutions
+    );
+
+    // --- Dim 30: Weekly Executive Synthesis & Broad Office Recall ---
+    assert!(
+        is_broad_recency_work_query("本周我推进了哪些核心项目和关键决策"),
+        "Dim 30 weekly executive query must be recognized as broad recency work query"
+    );
+    assert!(
+        query_has_weekly_scope("本周我推进了哪些核心项目和关键决策"),
+        "Dim 30 query must carry weekly scope"
+    );
+    let d30_sub = query_kb_context_with_embedder(
+        &kb,
+        "本周我推进了哪些核心项目和关键决策",
+        1,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d30_ids: Vec<&str> = d30_sub.nodes.iter().map(|n| n.id.as_str()).collect();
+    let pos_week_proj = d30_ids
+        .iter()
+        .position(|&id| id == "d30-proj-week")
+        .expect("Dim 30 must include this week's project 神舟风控大脑");
+    let pos_week_dec = d30_ids
+        .iter()
+        .position(|&id| id == "d30-dec-week")
+        .expect("Dim 30 must include this week's key decision 神舟风控大脑模型切换决议");
+    assert!(
+        pos_week_proj < 4 && pos_week_dec < 4,
+        "Dim 30 weekly executive query must surface BOTH this week's project & key decision in Top-4, got {d30_ids:?}"
+    );
+    assert!(
+        !d30_ids.contains(&"d2-hist-mar") && !d30_ids.contains(&"d30-proj-3w"),
+        "Dim 30 weekly executive query must prioritize this week ahead of 22d-old / historical nodes, got {d30_ids:?}"
+    );
+
+    // --- Dim 31: Recurring Multi-Day Blockers & Resolved-Blocker Suppression ---
+    let d31_sub = query_kb_context_with_embedder(
+        &kb,
+        "星澜跨境清结算本周有哪些持续阻塞的风险卡点？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d31_blockers: Vec<&OpenCommitment> = d31_sub
+        .open_commitments
+        .iter()
+        .filter(|c| c.text.contains("跨境合规资质审批"))
+        .collect();
+    assert_eq!(
+        d31_blockers.len(),
+        1,
+        "Dim 31 must deduplicate 3 multi-day mentions of 跨境合规资质审批 into 1 escalated blocker: {:?}",
+        d31_sub.open_commitments
+    );
+    assert!(
+        d31_blockers[0].confidence >= 0.93
+            && d31_blockers[0].text.contains("持续卡点")
+            && d31_blockers[0].text.contains("跨3天"),
+        "Dim 31 recurring blocker must carry multi-day escalation metadata: {:?}",
+        d31_blockers[0]
+    );
+    assert!(
+        !d31_sub
+            .open_commitments
+            .iter()
+            .any(|c| c.text.contains("Redis连接池")),
+        "Dim 31 resolved Redis blocker MUST NOT leak into open_commitments: {:?}",
+        d31_sub.open_commitments
+    );
+
+    // --- Dim 32: Multi-Speaker Decision Attribution & Proposal-vs-Resolution Precedence ---
+    let d32_sub = query_kb_context_with_embedder(
+        &kb,
+        "灵犀账务引擎的最新存储选型和预算由谁拍板？之前有什么变化？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert!(
+        d32_sub.decision_evolutions.iter().any(|e| {
+            e.dimension == "方案选型"
+                && e.latest.value.contains("TiDB")
+                && e.previous.value.contains("MySQL")
+                && e.summary.contains("王总")
+        }),
+        "Dim 32 must choose 王总's binding TiDB resolution over 张伟's Line-1 MySQL proposal and attribute 王总: evos={:?} nodes={:?} cm={:?}",
+        d32_sub.decision_evolutions,
+        d32_sub.nodes.iter().map(|n| (&n.id, &n.title, &n.work_date)).collect::<Vec<_>>(),
+        d32_sub.cross_modal_evidence.iter().map(|c| (&c.id, &c.title, &c.linked_node_ids, &c.occurred_date)).collect::<Vec<_>>()
+    );
+    assert!(
+        d32_sub.decision_evolutions.iter().any(|e| {
+            e.dimension == "预算金额"
+                && e.latest.value.contains("260")
+                && e.previous.value.contains("180")
+                && e.summary.contains("王总")
+        }),
+        "Dim 32 must choose 王总's binding 260万元 budget over 张伟's Line-1 190万元 suggestion and attribute 王总: {:?}",
+        d32_sub.decision_evolutions
+    );
+
+    // 7. Dim 16, 17 & 29: Bilingual & Co-Occurrence Entity Resolution + Zero Transitive/Env False Merges
     let mk_gnode = |id: &str, kind: &str, label: &str, aliases: &[&str], identity: Option<&str>| KbGraphNode {
         id: id.into(),
         kind: kind.into(),
@@ -2068,6 +2662,11 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         mk_gnode("er-sb-2", "project", "星桥数据库迁移", &[], None),
         mk_gnode("er-nbr-1", "person", "何志远", &[], None),
         mk_gnode("er-nbr-2", "topic", "玄武冷备集群", &[], None),
+        // Positive 3 (Dim 29): Corroborated same-surname & project fuzzy-pinyin typos
+        mk_gnode("er-fz-p1", "person", "陈明轩", &[], None),
+        mk_gnode("er-fz-p2", "person", "陈民轩", &[], None),
+        mk_gnode("er-fz-pr1", "project", "玄武清结算中心", &[], None),
+        mk_gnode("er-fz-pr2", "project", "玄武清结散中心", &[], None),
         // Negative 1: Chinese ambiguous bridge trap
         mk_gnode("er-xm-1", "person", "王小明", &[], None),
         mk_gnode("er-xm-2", "person", "小明", &[], None),
@@ -2079,17 +2678,28 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         mk_gnode("er-ch-fin", "person", "陈总监（财务部 FIN-101）", &["陈总监"], Some("财务部 FIN-101")),
         mk_gnode("er-ch-mid", "person", "陈总监", &["陈总监（财务部 FIN-101）", "陈总监（研发部 RD-202）"], None),
         mk_gnode("er-ch-rd", "person", "陈总监（研发部 RD-202）", &["陈总监"], Some("研发部 RD-202")),
-        // Negative 4: Version/phase/region variants
+        // Negative 4: Version/phase/region/environment variants (even with >=2 shared neighbors!)
         mk_gnode("er-v1", "project", "平台v1.0", &[], None),
         mk_gnode("er-v2", "project", "平台v2.0", &[], None),
         mk_gnode("er-p0", "project", "极光检索", &[], None),
         mk_gnode("er-p2", "project", "极光检索二期", &[], None),
+        mk_gnode("er-env-prod", "topic", "星桥生产集群", &[], None),
+        mk_gnode("er-env-test", "topic", "星桥测试集群", &[], None),
+        mk_gnode("er-env-base", "topic", "星桥集群", &[], None),
+        // Negative 5 (Dim 29): Differing surnames (林知微 vs 凌知微) MUST NEVER merge
+        mk_gnode("er-ling", "person", "凌知微", &[], None),
     ];
     let er_edges = vec![
         mk_gedge("ee-1", "er-sb-1", "er-nbr-1"),
         mk_gedge("ee-2", "er-sb-1", "er-nbr-2"),
         mk_gedge("ee-3", "er-sb-2", "er-nbr-1"),
         mk_gedge("ee-4", "er-sb-2", "er-nbr-2"),
+        mk_gedge("ee-5", "er-env-prod", "er-nbr-1"),
+        mk_gedge("ee-6", "er-env-prod", "er-nbr-2"),
+        mk_gedge("ee-7", "er-env-test", "er-nbr-1"),
+        mk_gedge("ee-8", "er-env-test", "er-nbr-2"),
+        mk_gedge("ee-9", "er-env-base", "er-nbr-1"),
+        mk_gedge("ee-10", "er-env-base", "er-nbr-2"),
     ];
     let clusters = resolve_entity_clusters(&er_nodes, &er_edges, &BTreeMap::new());
     let in_same_cluster = |a: &str, b: &str| -> bool {
@@ -2101,6 +2711,8 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     };
     assert!(in_same_cluster("er-lin-1", "er-lin-2"), "Dim 16 bilingual Alice Lin must merge: {clusters:?}");
     assert!(in_same_cluster("er-sb-1", "er-sb-2"), "Dim 16 co-occurring 星桥迁移/星桥数据库迁移 must merge: {clusters:?}");
+    assert!(in_same_cluster("er-fz-p1", "er-fz-p2"), "Dim 29 same-surname fuzzy-pinyin 陈明轩/陈民轩 must merge: {clusters:?}");
+    assert!(!in_same_cluster("er-lin-1", "er-ling"), "Dim 29 differing surnames 林知微/凌知微 MUST NOT merge");
     assert!(!in_same_cluster("er-xm-1", "er-xm-3"), "Dim 17 王小明/李小明 MUST NOT merge");
     assert!(!in_same_cluster("er-xm-1", "er-xm-2") && !in_same_cluster("er-xm-3", "er-xm-2"), "Dim 17 ambiguous 小明 MUST NOT merge");
     assert!(!in_same_cluster("er-lin-1", "er-al-w"), "Dim 17 Alice Lin vs Alice Wang MUST NOT merge");
@@ -2112,8 +2724,14 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     );
     assert!(!in_same_cluster("er-v1", "er-v2"), "Dim 17 平台v1.0/v2.0 MUST NOT merge");
     assert!(!in_same_cluster("er-p0", "er-p2"), "Dim 17 极光检索/极光检索二期 MUST NOT merge");
+    assert!(
+        !in_same_cluster("er-env-prod", "er-env-test")
+            && !in_same_cluster("er-env-prod", "er-env-base")
+            && !in_same_cluster("er-env-test", "er-env-base"),
+        "Dim 29 environment variants 生产/测试/基础集群 MUST NOT false-merge even with 2 shared neighbors"
+    );
 
-    // 8. Dim 14b: Audio filing ASR homophone + bilingual alias resilience on DesktopRoot
+    // 8. Dim 14b & Dim 29: Audio filing ASR homophone, specificity bonus & unambiguous person_ids linking
     let dir_root = tempfile::tempdir().unwrap();
     let root = DesktopRoot::open(dir_root.path(), None).unwrap();
     let DesktopView::MemorySettings { settings } =
@@ -2146,18 +2764,104 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     ) else {
         panic!();
     };
+    let DesktopView::KbNodeSaved { node: _lh_base } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "project".into(),
+                title: "灯塔计划".into(),
+                summary: "灯塔计划基础工程".into(),
+                tags: vec!["推进项目".into()],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let DesktopView::KbNodeSaved { node: lh_p2 } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "project".into(),
+                title: "灯塔计划二期".into(),
+                summary: "灯塔计划二期压测与上线专项".into(),
+                tags: vec!["推进项目".into()],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let DesktopView::KbNodeSaved { node: p_lin } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "person".into(),
+                title: "林知微".into(),
+                summary: "核心架构师".into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let _ = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "person".into(),
+                title: "王主任".into(),
+                summary: "财务审批".into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: Some("财务部 FIN-101".into()),
+                evidence_ids: vec![],
+            },
+        },
+    );
+    let _ = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "person".into(),
+                title: "王主任".into(),
+                summary: "研发评审".into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: Some("研发部 RD-202".into()),
+                evidence_ids: vec![],
+            },
+        },
+    );
     let res_homophone = evaluate_and_file_audio(
         root.kb_store_ref(),
         &root.modules_for_test().memory,
         "src-asr-homo",
         None,
-        "今天同步了星乔迁移工程和北极星带号的演练安排",
+        "嗯那个就是今天同步了新桥迁移工程和北极星带号的演练安排",
         now,
     )
     .unwrap();
     assert!(
         matches!(res_homophone, AudioFilingOutcome::AutoLinked { ref project_id, .. } if project_id == &sb_node.id),
-        "Dim 14b ASR homophone voice must auto-link to 星桥迁移工程, got {res_homophone:?}"
+        "Dim 14b/25 noisy ASR fuzzy-pinyin voice must auto-link to 星桥迁移工程, got {res_homophone:?}"
     );
     let res_bilingual = evaluate_and_file_audio(
         root.kb_store_ref(),
@@ -2172,20 +2876,55 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         matches!(res_bilingual, AudioFilingOutcome::AutoLinked { ref project_id, .. } if project_id == &sb_node.id),
         "Dim 14b bilingual English alias must auto-link to 星桥迁移工程, got {res_bilingual:?}"
     );
-
-    // Check Grooming picks up `decision_choice` evolution too
-    let DesktopView::KbGraph { snapshot: _ } = ask(
-        &root,
-        DesktopAction::KbListGraph {
-            query: KbGraphQuery {
-                archive_mode: KbArchiveMode::Active,
-                include_unverified: Some(true),
-                ..Default::default()
-            },
-        },
-    ) else {
-        panic!();
-    };
+    // Dim 29: Longest-specific project title `"灯塔计划二期"` auto-links cleanly over `"灯塔计划"`
+    // AND populates `entry.person_ids` with unambiguous `"林知微"` while skipping ambiguous `"王主任"`!
+    let d29_tl_id = EntityId::new();
+    root.kb_store_ref()
+        .upsert_timeline_entry(&StoredTimelineEntry {
+            id: d29_tl_id,
+            entry_type: "meeting".into(),
+            source_type: "audio".into(),
+            title: "灯塔二期语音同步".into(),
+            body: "今天和林知微、王主任对齐了灯塔计划二期的压测排期。".into(),
+            occurred_date: "2026-12-15".into(),
+            occurred_time: "14:00".into(),
+            occurred_ms: now,
+            tags: vec!["语音".into()],
+            project_id: None,
+            person_ids: vec![],
+            todo_status: None,
+            source_ref: None,
+            extra_source_refs: vec![],
+            source_label: Some("语音同步".into()),
+            dedupe_key: Some("eval-d29-audio".into()),
+            created_ms: now,
+            updated_ms: now,
+            deleted: false,
+        })
+        .unwrap();
+    let res_specific = evaluate_and_file_audio(
+        root.kb_store_ref(),
+        &root.modules_for_test().memory,
+        "src-d29-specific",
+        Some(d29_tl_id),
+        "今天和林知微、王主任对齐了灯塔计划二期的压测排期。",
+        now,
+    )
+    .unwrap();
+    assert!(
+        matches!(res_specific, AudioFilingOutcome::AutoLinked { ref project_id, .. } if project_id == &lh_p2.id),
+        "Dim 29 specific project 灯塔计划二期 must auto-link cleanly over 灯塔计划, got {res_specific:?}"
+    );
+    let filed_entry = root
+        .kb_store_ref()
+        .get_timeline_entry(d29_tl_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        filed_entry.person_ids,
+        vec![p_lin.id.clone()],
+        "Dim 29 audio filing must link unambiguous 林知微 and skip ambiguous homonym 王主任"
+    );
 
     latencies_ms.sort_by(|a, b| a.total_cmp(b));
     let p95_ms = latencies_ms[(latencies_ms.len() * 95) / 100];
@@ -2193,12 +2932,12 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     let mrr = mrr_sum / hard_answerable.len() as f64;
     let fp_rate = fp_count as f64 / hard_traps.len() as f64;
     println!(
-        "EVAL_HARD_V2_METRICS dims=24 answerable={} traps={} recall_at_5={recall_at_5:.4} mrr={mrr:.4} fp_rate={fp_rate:.4} p95_ms={p95_ms:.2}",
+        "EVAL_HARD_V2_METRICS dims=32 answerable={} traps={} recall_at_5={recall_at_5:.4} mrr={mrr:.4} fp_rate={fp_rate:.4} p95_ms={p95_ms:.2}",
         hard_answerable.len(),
         hard_traps.len()
     );
     assert!(recall_at_5 >= 0.99, "EVAL-Hard v2 Recall@5 {recall_at_5:.4} < 0.99");
-    assert!(mrr >= 0.96, "EVAL-Hard v2 MRR {mrr:.4} < 0.96");
+    assert!(mrr >= 0.98, "EVAL-Hard v2 MRR {mrr:.4} < 0.98");
     assert_eq!(fp_count, 0, "EVAL-Hard v2 FP count {fp_count} != 0");
     assert!(p95_ms < 50.0, "EVAL-Hard v2 p95 {p95_ms:.2}ms >= 50ms");
 }

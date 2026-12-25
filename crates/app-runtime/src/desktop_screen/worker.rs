@@ -1,15 +1,42 @@
-//! WGC capture worker loop with multi-signal perceptual deduplication, episode tracking, and adaptive backoff.
+//! WGC capture worker loop with multi-signal perceptual deduplication, episode tracking,
+//! streaming zero-allocation binary integrity checks, and sleep/wake clock anchor rotation.
 use super::*;
+use crate::desktop_audio::{ClockDriftDetector, MAX_CLOCK_ANCHOR_AGE_SECS};
+use std::io::{ErrorKind, Read};
 
 pub(super) struct ScreenGates {
     pub(super) capture: WorkGate,
     pub(super) processing: WorkGate,
 }
+
+/// Verifies `path` SHA-256 against `expected_hex` using a fixed 64 KiB stack buffer
+/// (zero multi-MB heap `Vec<u8>` churn on every captured frame; identical byte integrity).
+pub(super) fn verify_file_sha256_streaming(path: &Path, expected_hex: &str) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    format!("{:x}", hasher.finalize()) == expected_hex
+}
+
+pub(super) fn should_refresh_screen_clock(wake_jump: bool, anchor_age: Duration) -> bool {
+    wake_jump || anchor_age >= Duration::from_secs(MAX_CLOCK_ANCHOR_AGE_SECS)
+}
+
 pub(super) fn run(
     window: Arc<NativeWindowSession>,
     binary: &Path,
     binary_sha: &str,
-    identity: ScreenIdentity,
+    mut identity: ScreenIdentity,
     sink: &ScreenSink,
     stop: &AtomicBool,
     gates: ScreenGates,
@@ -29,7 +56,32 @@ pub(super) fn run(
     let mut watch: Option<NativeWindowWatch> = None;
     let mut permit = None;
     let mut dedup = perceptual::PerceptualDeduplicator::default();
+    // Use 60s suspend-gap threshold for the screen worker loop and re-anchor after blocking
+    // `sink.process()` OCR so slow OCR never falsely flushes screen dedup/sessions while
+    // genuine Windows S3/Modern Standby/S4 sleep always refreshes `identity.clock`.
+    let mut clock_drift = ClockDriftDetector::with_max_tick_gap_ms(60_000);
+    let mut anchor_refreshed_at = Instant::now();
     while !stop.load(Ordering::Acquire) && authority() {
+        let now = start.elapsed().as_millis() as u64;
+        let wake_jump = clock_drift.observe_now();
+        if should_refresh_screen_clock(wake_jump, anchor_refreshed_at.elapsed()) {
+            if let Ok(fresh) = clock_anchor(
+                identity.clock.device_id,
+                identity.clock.boot_id,
+                identity.clock.at.original_timezone.clone(),
+            ) {
+                identity.clock = fresh;
+                anchor_refreshed_at = Instant::now();
+            }
+            if wake_jump {
+                dedup = perceptual::PerceptualDeduplicator::default();
+                coalescer.pause();
+                let _ = coalescer.resume(now);
+                if let Some(c) = &sink.coalescer {
+                    c.flush_screen();
+                }
+            }
+        }
         if window.check_identity().is_err() {
             return if identity.auto_context.is_some() {
                 Ok(())
@@ -52,7 +104,6 @@ pub(super) fn run(
                 continue;
             }
         }
-        let now = start.elapsed().as_millis() as u64;
         if permit.is_none() {
             let p = admission
                 .activate(window.identity().clone(), identity.epochs.clone())
@@ -86,9 +137,7 @@ pub(super) fn run(
         let Some(p) = permit.as_ref() else { continue };
         *sink.progress.state.lock().map_err(|_| failed())? = "observing";
         if coalescer.due(now).map_err(|_| failed())?.is_some() {
-            if !std::fs::read(binary)
-                .is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == binary_sha)
-            {
+            if !verify_file_sha256_streaming(binary, binary_sha) {
                 return Err(failed());
             }
             let live = admission.clone();
@@ -126,7 +175,15 @@ pub(super) fn run(
                         let visual_delta = transition.is_none_or(|tr| tr.is_visual_delta());
                         sequence = sequence.checked_add(1).ok_or_else(failed)?;
                         *sink.progress.state.lock().map_err(|_| failed())? = "processing";
-                        match sink.process(&identity, sequence, &image, processing.clone(), visual_delta) {
+                        let process_result = sink.process(
+                            &identity,
+                            sequence,
+                            &image,
+                            processing.clone(),
+                            visual_delta,
+                        );
+                        clock_drift.reset_baseline();
+                        match process_result {
                             Ok(_) => {
                                 if let Some(sig) = sig_opt {
                                     dedup.commit_accepted(sig, now);

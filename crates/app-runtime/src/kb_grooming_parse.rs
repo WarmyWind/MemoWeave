@@ -103,11 +103,15 @@ pub(super) fn normalize_subject(raw: &str) -> (String, Vec<String>) {
     const LEADING_PARTICLES: &[char] = &['的', '在', '与', '和', '把', '将', '对'];
     s = s.trim().trim_start_matches(LEADING_PARTICLES).trim().to_owned();
     const SUFFIXES: &[&str] = &[
+        "存储选型最新决议", "存储选型初版", "架构选型最新决议", "架构选型初版",
         "预算调整决策", "变更纪要", "变更记录", "变更说明", "对接变更", "架构档案", "调整决策",
-        "方案评审", "变更", "纪要", "更新", "记录", "汇报", "会议", "文档", "决策", "评审",
+        "初版决议", "终审决议", "最新决议", "最新方案", "初版方案", "旧版方案", "新版方案",
+        "存储选型", "架构选型", "模型选型", "方案评审", "第一期", "第二期", "第三期",
+        "一期", "二期", "三期", "修订版", "更新版", "初版", "终版", "旧版", "新版",
+        "变更", "纪要", "更新", "记录", "汇报", "会议", "文档", "决策", "决议", "评审",
         "调整", "档案", "说明", "通告", "通知",
     ];
-    for _ in 0..2 {
+    for _ in 0..3 {
         let mut stripped = false;
         for suf in SUFFIXES {
             if let Some(stem) = s.strip_suffix(suf) {
@@ -162,10 +166,26 @@ impl SubjectIndex {
                 entries.push((kl, ct.to_owned(), node_id));
             }
         }
-        for n in nodes {
-            if !matches!(n.kind.as_str(), "project" | "topic" | "decision") {
-                continue;
-            }
+        // Prioritize canonical primary entities (`project` > `topic` > `decision`, active > archived,
+        // exact label > stripped suffix) so subsidiary decision nodes (`kb-decision:...`) NEVER
+        // hijack a project's canonical subject target_node_id!
+        let mut prioritized_nodes: Vec<&KbGraphNode> = nodes
+            .iter()
+            .filter(|n| matches!(n.kind.as_str(), "project" | "topic" | "decision"))
+            .collect();
+        prioritized_nodes.sort_by(|a, b| {
+            let kind_rank = |k: &str| match k {
+                "project" => 0u8,
+                "topic" => 1u8,
+                _ => 2u8,
+            };
+            kind_rank(&a.kind)
+                .cmp(&kind_rank(&b.kind))
+                .then(a.archived.cmp(&b.archived))
+                .then(a.label.chars().count().cmp(&b.label.chars().count()))
+                .then(a.id.cmp(&b.id))
+        });
+        for n in prioritized_nodes {
             let (norm, codes) = normalize_subject(&n.label);
             let canon = if !is_generic_subject(&norm) { norm.as_str() } else { n.label.trim() };
             add_entry(&mut entries, &mut seen, canon, canon, Some(n.id.clone()));
@@ -350,26 +370,45 @@ fn parse_first_budget(s: &str) -> Option<(String, String)> {
     if rest.starts_with('-') || rest.starts_with('/') || rest.starts_with('年') {
         return None;
     }
-    let unit = if rest.starts_with("万元") {
-        "万元"
-    } else if rest.starts_with('万') {
-        "万"
-    } else if rest.starts_with("亿元") {
-        "亿元"
-    } else if rest.starts_with('亿') {
-        "亿"
-    } else if rest.starts_with('元') {
-        "元"
-    } else if rest.to_ascii_lowercase().starts_with('k') {
-        "k"
-    } else if rest.to_ascii_lowercase().starts_with('m') {
-        "m"
+    // Canonicalize trailing fractional zeros (`180.0` -> `180`) so equivalent budgets never false-conflict.
+    let clean_num = if num.contains('.') {
+        num.trim_end_matches('0').trim_end_matches('.').to_owned()
     } else {
-        ""
+        num
     };
-    let raw = format!("{num}{unit}");
-    let norm = format!("{num}{}", unit.trim_end_matches('元')).to_ascii_lowercase();
-    Some((raw, norm))
+    let (unit, norm) = if rest.starts_with("百万元") {
+        let scaled = clean_num
+            .parse::<f64>()
+            .ok()
+            .map(|v| format!("{}万", (v * 100.0).round() as i64))
+            .unwrap_or_else(|| format!("{clean_num}百万"));
+        ("百万元", scaled)
+    } else if rest.starts_with("百万") {
+        let scaled = clean_num
+            .parse::<f64>()
+            .ok()
+            .map(|v| format!("{}万", (v * 100.0).round() as i64))
+            .unwrap_or_else(|| format!("{clean_num}百万"));
+        ("百万", scaled)
+    } else if rest.starts_with("万元") {
+        ("万元", format!("{clean_num}万"))
+    } else if rest.starts_with('万') {
+        ("万", format!("{clean_num}万"))
+    } else if rest.starts_with("亿元") {
+        ("亿元", format!("{clean_num}亿"))
+    } else if rest.starts_with('亿') {
+        ("亿", format!("{clean_num}亿"))
+    } else if rest.starts_with('元') {
+        ("元", clean_num.clone())
+    } else if rest.to_ascii_lowercase().starts_with('k') {
+        ("k", format!("{clean_num}k"))
+    } else if rest.to_ascii_lowercase().starts_with('m') {
+        ("m", format!("{clean_num}m"))
+    } else {
+        ("", clean_num.clone())
+    };
+    let raw = format!("{clean_num}{unit}");
+    Some((raw, norm.to_ascii_lowercase()))
 }
 
 fn extract_budget_claim(tail: &str) -> Option<((String, String), Option<(String, String)>)> {
@@ -407,14 +446,29 @@ fn parse_person_name_at(tail: &str) -> Option<(String, String)> {
         "周一", "周二", "周三", "周四", "周五", "周六", "周日", "本周", "下周", "暂由",
         "改由", "改为", "交由", "审批", "评审", "开发", "主导", "牵头",
     ];
-    let chars: Vec<char> = trimmed.chars().take(16).collect();
+    let chars: Vec<char> = trimmed.chars().take(28).collect();
+    let starts_ascii = chars.first().is_some_and(|c| c.is_ascii_alphabetic());
     let mut tok = String::new();
+    let mut ascii_spaces = 0usize;
     for i in 0..chars.len() {
         let ch = chars[i];
-        if matches!(ch, '，' | ',' | '。' | ';' | '；' | '、' | ' ' | '\n' | '\r' | '（' | '(' | '负' | '担' | '接') {
+        if matches!(ch, '，' | ',' | '。' | ';' | '；' | '、' | '\n' | '\r' | '（' | '(' | '负' | '担' | '接') {
             break;
         }
-        if tok.chars().count() >= 2 && i + 1 < chars.len() {
+        if ch == ' ' {
+            // Preserve two-word English person names (`Alice Lin`, `David Chen`) while breaking on Chinese prose.
+            let next_ascii = chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic());
+            if starts_ascii && ascii_spaces == 0 && next_ascii && tok.len() >= 2 {
+                ascii_spaces += 1;
+                tok.push(' ');
+                continue;
+            }
+            break;
+        }
+        if starts_ascii && !ch.is_ascii_alphabetic() {
+            break;
+        }
+        if !starts_ascii && tok.chars().count() >= 2 && i + 1 < chars.len() {
             let pair: String = [chars[i], chars[i + 1]].iter().collect();
             if STOP_TWO.contains(&pair.as_str()) {
                 break;
@@ -424,7 +478,12 @@ fn parse_person_name_at(tail: &str) -> Option<(String, String)> {
     }
     let clean = tok.trim();
     let len = clean.chars().count();
-    if (2..=5).contains(&len)
+    let valid_len = if starts_ascii {
+        (2..=24).contains(&len)
+    } else {
+        (2..=5).contains(&len)
+    };
+    if valid_len
         && !matches!(clean, "待定" | "未知" | "暂无" | "确认" | "项目" | "方案" | "负责人" | "对接人")
     {
         Some((clean.to_owned(), clean.to_lowercase()))
@@ -452,11 +511,11 @@ fn extract_owner_claim(tail: &str) -> Option<((String, String), Option<(String, 
     first.map(|v| (v, None))
 }
 
-fn parse_any_date(s: &str) -> Option<(String, String)> {
+pub(super) fn parse_any_date(s: &str) -> Option<(String, String)> {
     if let Some(d) = find_iso_date_at(s, false) {
         return Some((d.clone(), d));
     }
-    if let Some(m_pos) = s.find('月') {
+    for (m_pos, _) in s.match_indices('月') {
         let m: String = s[..m_pos]
             .chars()
             .rev()
@@ -467,7 +526,13 @@ fn parse_any_date(s: &str) -> Option<(String, String)> {
             .collect();
         let after = &s[m_pos + '月'.len_utf8()..];
         let d: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !m.is_empty() && !d.is_empty() && (after.contains('日') || after.contains('号')) {
+        if !m.is_empty()
+            && !d.is_empty()
+            && d.len() <= 2
+            && after[d.len()..].starts_with(['日', '号'])
+            && m.parse::<u32>().is_ok_and(|mv| (1..=12).contains(&mv))
+            && d.parse::<u32>().is_ok_and(|dv| (1..=31).contains(&dv))
+        {
             let raw = format!("{m}月{d}日");
             return Some((raw.clone(), raw));
         }
@@ -570,7 +635,14 @@ pub(super) fn extract_claims_from_text(
         ("owner", &["对接人", "负责人", "牵头人", "主责人", "联络人", "owner"]),
         ("deadline", &["延期至", "推迟至", "顺延至", "上线评审", "上线日期", "交付时间", "交付日期", "截止", "到期", "有效期"]),
         ("status", &["状态", "当前进展"]),
-        ("decision_choice", &["改为采用", "改为使用", "改用", "切换为", "选型为", "方案定为", "采用", "改为"]),
+        (
+            "decision_choice",
+            &[
+                "调整为改用", "调整为采用", "改为采用", "改为使用", "改用", "切换为", "选型为",
+                "方案定为", "核心存储：", "核心存储:", "数据库：", "数据库:", "消息队列：",
+                "消息队列:", "技术选型：", "技术选型:", "采用", "改为",
+            ],
+        ),
     ];
     for raw_line in text.lines() {
         let line = raw_line.trim();

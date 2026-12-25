@@ -6,15 +6,19 @@
 
 .local-mcp-details {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding: 14px 16px;
   border-top: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 64%, var(--paper));
+  min-width: 0;
 }
 
 .local-mcp-meta-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
+  min-width: 0;
 }
 
 .local-mcp-meta-row {
@@ -107,6 +111,8 @@
 
 .local-mcp-disclosure {
   margin-top: 2px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .local-mcp-snippet {
@@ -119,6 +125,87 @@
   font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 11.5px;
   line-height: 1.5;
+  max-width: 100%;
+  box-sizing: border-box;
   overflow-x: auto;
   user-select: text;
+}
+
+.local-mcp-cap-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.local-mcp-cap-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+
+.local-mcp-cap-pill.is-accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: color-mix(in srgb, var(--accent) 9%, var(--paper));
+}
+
+.local-mcp-client-bar {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.local-mcp-client-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+}
+
+.local-mcp-client-tab {
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.local-mcp-client-tab:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+}
+
+.local-mcp-client-tab.is-active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--paper));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
+  font-weight: 600;
+}
+
+.local-mcp-client-tab:focus-visible,
+.local-mcp-mini-copy:focus-visible,
+.local-mcp-copy-btn:focus-visible {
+  outline: 2px solid var(--accent-fill);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .local-mcp-client-tab {
+    transition: none;
+  }
 }

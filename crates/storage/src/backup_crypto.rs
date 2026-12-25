@@ -43,6 +43,14 @@ pub struct BackupArchiveHeader {
     pub ciphertext_sha256: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FastManifestVerification {
+    pub header: BackupArchiveHeader,
+    pub archive_bytes: u64,
+    pub archive_sha256: String,
+    pub ciphertext_verified: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct BundleFile {
     pub rel_path: String,
@@ -363,4 +371,160 @@ pub fn open_encrypted_archive(
         return Err(StorageError::Authentication);
     }
     Ok((header, files))
+}
+
+fn is_valid_hex_len(s: &str, expected_bytes: usize) -> bool {
+    s.len() == expected_bytes * 2 && s.as_bytes().iter().all(|b| hex_nibble(*b).is_some())
+}
+
+/// O(1)-RAM streaming manifest & ciphertext SHA-256 verification for `.mwbackup` archives.
+/// Streams the archive in a fixed 64 KiB stack buffer without PBKDF2 derivation or full-file
+/// heap allocation, rejecting truncated, bit-rotted, or structurally malformed archives in
+/// milliseconds so background backup rotation never stalls interactive UI.
+pub fn verify_archive_fast_manifest(path: &Path) -> Result<FastManifestVerification> {
+    let mut file = fs::File::open(path)?;
+    let mut prefix = [0u8; 12];
+    if let Err(err) = file.read_exact(&mut prefix) {
+        return if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            Err(StorageError::Authentication)
+        } else {
+            Err(err.into())
+        };
+    }
+    if &prefix[..8] != BACKUP_MAGIC_BYTES {
+        return Err(StorageError::Authentication);
+    }
+    let hdr_len = u32::from_be_bytes(prefix[8..12].try_into().unwrap()) as usize;
+    if hdr_len == 0 || hdr_len > MAX_HEADER_BYTES {
+        return Err(StorageError::Authentication);
+    }
+    let mut hdr_buf = vec![0u8; hdr_len];
+    if let Err(err) = file.read_exact(&mut hdr_buf) {
+        return if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            Err(StorageError::Authentication)
+        } else {
+            Err(err.into())
+        };
+    }
+    let header: BackupArchiveHeader =
+        serde_json::from_slice(&hdr_buf).map_err(|_| StorageError::Authentication)?;
+    if header.magic != BACKUP_FORMAT_TAG
+        || header.schema_version != 1
+        || header.backup_id.trim().is_empty()
+        || header.file_count == 0
+        || header.ciphertext_bytes < 16
+        || header.kdf != "pbkdf2-hmac-sha256"
+        || header.kdf_iterations == 0
+        || header.cipher != "aes-256-gcm"
+        || !is_valid_hex_len(&header.salt_hex, 16)
+        || !is_valid_hex_len(&header.nonce_hex, 12)
+        || !is_valid_hex_len(&header.plaintext_sha256, 32)
+        || !is_valid_hex_len(&header.ciphertext_sha256, 32)
+    {
+        return Err(StorageError::Authentication);
+    }
+
+    let mut archive_hasher = Sha256::new();
+    archive_hasher.update(prefix);
+    archive_hasher.update(&hdr_buf);
+    let mut cipher_hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut cipher_bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        cipher_bytes = cipher_bytes.saturating_add(n as u64);
+        if cipher_bytes > header.ciphertext_bytes {
+            return Err(StorageError::Authentication);
+        }
+        archive_hasher.update(&buf[..n]);
+        cipher_hasher.update(&buf[..n]);
+    }
+    if cipher_bytes != header.ciphertext_bytes {
+        return Err(StorageError::Authentication);
+    }
+    let actual_cipher_sha = hex_encode(&cipher_hasher.finalize());
+    if !actual_cipher_sha.eq_ignore_ascii_case(&header.ciphertext_sha256) {
+        return Err(StorageError::Authentication);
+    }
+    let archive_sha256 = hex_encode(&archive_hasher.finalize());
+    let archive_bytes = 12u64
+        .saturating_add(hdr_len as u64)
+        .saturating_add(cipher_bytes);
+    Ok(FastManifestVerification {
+        header,
+        archive_bytes,
+        archive_sha256,
+        ciphertext_verified: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_manifest_verifies_valid_archive_and_rejects_bitrot_truncation_and_trailing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("sample.mwbackup");
+        let payload = vec![0x5Au8; 200 * 1024]; // spans multiple 64 KiB streaming chunks
+        let files = vec![
+            BundleFile {
+                rel_path: "_meta/backup-manifest.json".into(),
+                bytes: br#"{"schema_version":1}"#.to_vec(),
+            },
+            BundleFile {
+                rel_path: "main.db".into(),
+                bytes: payload,
+            },
+        ];
+        let key = generate_recovery_key();
+        let (written_hdr, written_bytes, written_sha) = write_encrypted_archive(
+            &archive_path,
+            "bk-fast-manifest-test",
+            1_766_600_000_000,
+            "0.2.0",
+            &key,
+            &files,
+        )
+        .unwrap();
+
+        let fast = verify_archive_fast_manifest(&archive_path).unwrap();
+        assert!(fast.ciphertext_verified);
+        assert_eq!(fast.header.backup_id, written_hdr.backup_id);
+        assert_eq!(fast.header.file_count, 2);
+        assert_eq!(fast.archive_bytes, written_bytes);
+        assert_eq!(fast.archive_sha256, written_sha);
+
+        let raw = fs::read(&archive_path).unwrap();
+
+        // 1-byte ciphertext bit-rot
+        let bitrot = dir.path().join("bitrot.mwbackup");
+        let mut bad = raw.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        fs::write(&bitrot, &bad).unwrap();
+        assert!(verify_archive_fast_manifest(&bitrot).is_err());
+
+        // Truncated by 1 byte
+        let truncated = dir.path().join("truncated.mwbackup");
+        fs::write(&truncated, &raw[..raw.len() - 1]).unwrap();
+        assert!(verify_archive_fast_manifest(&truncated).is_err());
+
+        // Trailing garbage byte
+        let trailing = dir.path().join("trailing.mwbackup");
+        let mut extra = raw.clone();
+        extra.push(0x00);
+        fs::write(&trailing, &extra).unwrap();
+        assert!(verify_archive_fast_manifest(&trailing).is_err());
+
+        // Bad magic header
+        let bad_magic = dir.path().join("bad-magic.mwbackup");
+        let mut wrong = raw;
+        wrong[0] = b'X';
+        fs::write(&bad_magic, &wrong).unwrap();
+        assert!(verify_archive_fast_manifest(&bad_magic).is_err());
+    }
 }

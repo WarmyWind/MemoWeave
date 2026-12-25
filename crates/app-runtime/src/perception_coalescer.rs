@@ -657,6 +657,14 @@ impl PerceptionCoalescer {
         &self.memory
     }
 
+    #[cfg(test)]
+    pub(crate) fn hotword_cache_snapshot(&self) -> Option<(u64, usize)> {
+        self.hotword_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| (c.kb_gen, c.terms.len())))
+    }
+
     pub fn flush_screen(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.screen = None;
@@ -940,17 +948,18 @@ impl PerceptionCoalescer {
 
     /// Collects validated hotword terms from confirmed KB persons and active projects
     /// (both `kbg_nodes` via `kbg_nodes_kind_active_idx` and canonical `mem_entities`),
-    /// capped at 500 deduplicated entries and cached with instant KB mutation invalidation.
+    /// capped at 500 deduplicated entries and cached using lock-free `storage_memory_seq()`
+    /// so even empty KBs avoid repeated scans while invalidating instantaneously on any
+    /// `KBG` or `MEM` commit.
     pub fn kb_hotword_terms(&self) -> Vec<String> {
         const MAX_TERMS: usize = 500;
         if !self.kb.is_readable() {
             return Vec::new();
         }
-        let kb_gen = self.kb.mutation_generation();
+        let storage_seq = self.kb.storage_memory_seq();
         if let Ok(guard) = self.hotword_cache.lock()
             && let Some(cached) = guard.as_ref()
-            && cached.kb_gen == kb_gen
-            && !cached.terms.is_empty()
+            && cached.kb_gen == storage_seq
             && cached.fetched_at.elapsed() < HOTWORD_CACHE_TTL
         {
             return cached.terms.clone();
@@ -1036,7 +1045,7 @@ impl PerceptionCoalescer {
         if let Ok(mut guard) = self.hotword_cache.lock() {
             *guard = Some(CachedHotwords {
                 fetched_at: Instant::now(),
-                kb_gen,
+                kb_gen: storage_seq,
                 terms: out.clone(),
             });
         }

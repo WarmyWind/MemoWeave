@@ -245,10 +245,9 @@ class MainActivity : ComponentActivity() {
         if (data != null && data.startsWith("memoweave://pair/")) {
             incomingPairUri = data
         }
-        val quickAction = intent?.getStringExtra(CaptureQuickActions.EXTRA_QUICK_ACTION)
+        val quickAction = CaptureQuickActions.extractVerifiedQuickAction(this, intent)
         if (!quickAction.isNullOrBlank()) {
             pendingQuickAction = quickAction
-            intent.removeExtra(CaptureQuickActions.EXTRA_QUICK_ACTION)
         }
     }
 
@@ -599,6 +598,10 @@ class MainActivity : ComponentActivity() {
                     } else {
                         workspace = true
                     }
+                }
+
+                BackHandler(enabled = workspace && tab != 0) {
+                    tab = 0
                 }
 
                 if (showQrScanner) {

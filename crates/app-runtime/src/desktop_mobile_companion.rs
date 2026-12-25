@@ -117,6 +117,27 @@ impl RootMobileCompanion {
         self.root.upgrade().ok_or(TransferError::Denied)
     }
 
+    fn mutations_blocked(root: &DesktopRoot) -> bool {
+        root.controls.blocked() || root.startup_cleanup_pending()
+    }
+
+    fn memory_persist_allowed(root: &DesktopRoot) -> bool {
+        root.profile.memory_allowed(Stage::Persist)
+    }
+
+    fn memory_display_allowed(root: &DesktopRoot) -> bool {
+        root.profile.memory_allowed(Stage::QueryDisplay)
+    }
+
+    fn blocked_mutation_reply(root: &DesktopRoot) -> (String, String, Option<String>) {
+        let msg = if root.controls.blocked() {
+            "电脑端当前处于「紧急停止」状态，暂不执行远程修改或新工作操作。请在电脑端界面本地确认并恢复后再试。".into()
+        } else {
+            "电脑端本机资料正在恢复清理，暂不执行远程修改操作，请稍后再试。".into()
+        };
+        (msg, "织记桌面控制".into(), Some("已阻止远程变更".into()))
+    }
+
     fn try_desktop_control(
         &self,
         root: &DesktopRoot,
@@ -170,34 +191,25 @@ impl RootMobileCompanion {
             return None;
         }
 
-        // 2. Resume global work
+        // 2. Resume global work (strictly requires Desktop-local confirmation)
         if trimmed.contains("恢复后台") || trimmed.contains("恢复新工作") || trimmed.contains("解除紧急停止") {
-            if let Ok(DesktopView::GlobalControl { control }) = root.global_control_status() {
-                return match root.resume_global_work(control.version) {
-                    Ok(_) => {
-                        root.notify_control_state_changed();
-                        Some((
-                            "已恢复电脑端后台与新工作许可，可重新按需开启采集。".into(),
-                            "织记桌面控制".into(),
-                            Some("已恢复后台工作".into()),
-                        ))
-                    }
-                    Err(err) => Some((
-                        format!("暂时无法恢复后台工作：{}", err.message),
-                        "织记桌面控制".into(),
-                        None,
-                    )),
-                };
-            }
+            return Some((
+                "为保障本机安全，解除紧急停止或恢复后台工作需要在电脑端织记界面中本地确认操作，暂不支持通过手机远程直接解除。".into(),
+                "织记桌面控制".into(),
+                Some("需在电脑端本地确认".into()),
+            ));
         }
 
         // 3. Pause / Resume all capture
         if trimmed.contains("暂停采集") || trimmed.contains("暂停所有采集") || trimmed.contains("暂停全部采集") {
+            if root.startup_cleanup_pending() {
+                return Some(Self::blocked_mutation_reply(root));
+            }
             return match root.pause_all_capture() {
                 Ok(_) => {
                     root.notify_control_state_changed();
                     Some((
-                        "已统一暂停电脑端与已授权手机采集。需要继续时对我说「恢复采集」即可。".into(),
+                        "已统一暂停电脑端与已授权手机采集。需要继续时请在电脑端界面本地确认恢复采集。".into(),
                         "织记桌面控制".into(),
                         Some("已暂停采集".into()),
                     ))
@@ -210,29 +222,20 @@ impl RootMobileCompanion {
             };
         }
         if trimmed.contains("恢复采集") {
-            if let Ok(DesktopView::CaptureControl { control }) = root.capture_control_status() {
-                return match root.resume_paused_capture(control.version) {
-                    Ok(_) => {
-                        root.notify_control_state_changed();
-                        Some((
-                            "已恢复先前暂停的采集来源。".into(),
-                            "织记桌面控制".into(),
-                            Some("已恢复采集".into()),
-                        ))
-                    }
-                    Err(err) => Some((
-                        format!("恢复采集时返回：{}", err.message),
-                        "织记桌面控制".into(),
-                        None,
-                    )),
-                };
-            }
+            return Some((
+                "为保障隐私与采集边界，恢复已暂停的采集需要在电脑端织记界面中本地确认操作，暂不支持通过手机远程直接恢复。".into(),
+                "织记桌面控制".into(),
+                Some("需在电脑端本地确认".into()),
+            ));
         }
 
         // 4. Desktop theme switch
         if (trimmed.contains("电脑") || trimmed.contains("桌面"))
             && (trimmed.contains("深色") || trimmed.contains("暗色") || trimmed.contains("浅色") || trimmed.contains("跟随系统"))
         {
+            if Self::mutations_blocked(root) {
+                return Some(Self::blocked_mutation_reply(root));
+            }
             let (mode, label) = if trimmed.contains("深色") || trimmed.contains("暗色") {
                 ("dark", "深色模式")
             } else if trimmed.contains("浅色") {
@@ -256,6 +259,9 @@ impl RootMobileCompanion {
             let disable = trimmed.contains("关闭") || trimmed.contains("停止") || trimmed.contains("禁用");
             let enable = !disable && (trimmed.contains("开启") || trimmed.contains("打开") || trimmed.contains("启用"));
             if enable || disable {
+                if Self::mutations_blocked(root) {
+                    return Some(Self::blocked_mutation_reply(root));
+                }
                 let policy = root
                     .profile
                     .policy()
@@ -469,6 +475,9 @@ impl RootMobileCompanion {
             && (trimmed.contains("改成") || trimmed.contains("设为") || trimmed.contains("叫"))
         {
             if let Some(new_name) = extract_name_after(trimmed, &["改成", "设为", "设置为", "改名为", "叫做", "叫"]) {
+                if Self::mutations_blocked(root) {
+                    return Some(Self::blocked_mutation_reply(root));
+                }
                 if let Ok(DesktopView::OwnerProfile { profile }) = root.owner_profile() {
                     return match root.set_owner_profile(
                         &new_name,
@@ -490,21 +499,14 @@ impl RootMobileCompanion {
             }
         }
 
-        // 9. Audio retention days update
+        // 9. Audio retention days update (strictly requires Desktop-local confirmation)
         if trimmed.contains("音频") && trimmed.contains("保留") && trimmed.contains("天") {
-            if let Some(days) = extract_digits(trimmed) {
-                return match root.set_retention_days(Some(days), None, None, None) {
-                    Ok(_) => Some((
-                        format!("已将电脑端音频原音保留期限更新为 {days} 天并持久化保存。"),
-                        "织记桌面控制".into(),
-                        Some(format!("音频保留 -> {days}天")),
-                    )),
-                    Err(err) => Some((
-                        format!("修改音频保留期限失败：{}", err.message),
-                        "织记桌面控制".into(),
-                        None,
-                    )),
-                };
+            if extract_digits(trimmed).is_some() {
+                return Some((
+                    "修改数据保留期限属于敏感数据策略变更，请在电脑端「设置 → 记忆与数据」中本地确认修改，暂不支持通过手机远程直接更改。".into(),
+                    "织记桌面控制".into(),
+                    Some("需在电脑端本地确认".into()),
+                ));
             }
         }
 
@@ -514,6 +516,13 @@ impl RootMobileCompanion {
             || trimmed.starts_with("记忆里关于")
             || trimmed.contains("搜索本机记忆")
         {
+            if !Self::memory_display_allowed(root) {
+                return Some((
+                    "电脑端尚未开启工作记忆，暂无法检索本机记忆。".into(),
+                    "织记记忆检索".into(),
+                    Some("工作记忆未开启".into()),
+                ));
+            }
             let query = trimmed
                 .trim_start_matches("搜索本机记忆")
                 .trim_start_matches("搜索记忆里关于")
@@ -762,6 +771,9 @@ impl RootMobileCompanion {
         answer: &str,
         provider: &str,
     ) {
+        if Self::mutations_blocked(root) || !Self::memory_persist_allowed(root) {
+            return;
+        }
         let full_id = if session_id.starts_with("mobile-") {
             session_id.to_owned()
         } else {
@@ -832,6 +844,17 @@ impl RootMobileCompanion {
         query: Option<&str>,
         archive_mode: Option<&str>,
     ) -> Result<MobileKbSnapshotData, TransferError> {
+        if !Self::memory_display_allowed(root) {
+            return Ok(MobileKbSnapshotData {
+                profile_id: root.profile.identity().profile.to_string(),
+                active_dates: vec![],
+                nodes: vec![],
+                edges: vec![],
+                timeline_entries: vec![],
+                archived_count: 0,
+                duplicate_suggestions_count: 0,
+            });
+        }
         let mode = match archive_mode {
             Some("archived") => KbArchiveMode::Archived,
             Some("all") => KbArchiveMode::All,
@@ -970,6 +993,11 @@ impl MobileCompanionProvider for RootMobileCompanion {
             return Ok((reply, provider, summary));
         }
 
+        // Enforce Emergency Stop / Startup Cleanup Iron Rule before invoking any LLM or write path.
+        if Self::mutations_blocked(&root) {
+            return Ok(Self::blocked_mutation_reply(&root));
+        }
+
         // 2. Relay to Desktop's currently active enabled provider first (External Agent OR Built-in Pi)
         let prefers_builtin = root
             .agent_choice
@@ -989,7 +1017,7 @@ impl MobileCompanionProvider for RootMobileCompanion {
         }
 
         // 4. Fallback: search local working memory on Desktop so user gets real grounded info even without an active LLM
-        if root.profile.memory_allowed(Stage::QueryDisplay) {
+        if Self::memory_display_allowed(&root) {
             if let Ok(DesktopView::QuickSearchResults { results }) = root.quick_search(trimmed, 4) {
                 if !results.evidence.is_empty() || !results.tasks.is_empty() {
                     let mut lines = Vec::new();
@@ -1010,6 +1038,10 @@ impl MobileCompanionProvider for RootMobileCompanion {
             }
         }
 
+        if !Self::memory_persist_allowed(&root) {
+            let fallback = "电脑端当前未开启工作记忆或对话模型，本次消息未写入电脑端记录。请在电脑端「设置」中开启后再试。".to_owned();
+            return Ok((fallback, "织记同步信箱".into(), Some("未开启工作记忆".into())));
+        }
         let fallback = "电脑端织记已收到你的消息并同步到电脑端「历史会话」，但电脑端尚未启用可用的对话模型（或外部代理未开启）。你可以在电脑端「设置 → 模型与对话」中启用后继续对话。".to_owned();
         self.persist_mobile_turn(&root, session_id, trimmed, &fallback, "织记同步信箱");
         Ok((fallback, "织记同步信箱".into(), Some("已同步至电脑端".into())))
@@ -1021,6 +1053,11 @@ impl MobileCompanionProvider for RootMobileCompanion {
         drafts: &[MobileDraftItem],
     ) -> Result<(Vec<String>, Vec<MobileChatSessionSummary>), TransferError> {
         let root = self.upgrade()?;
+        if !drafts.is_empty()
+            && (Self::mutations_blocked(&root) || !Self::memory_persist_allowed(&root))
+        {
+            return Err(TransferError::Denied);
+        }
         let mut synced_ids = Vec::with_capacity(drafts.len());
 
         let mut sessions = if !drafts.is_empty() {
@@ -1110,9 +1147,15 @@ impl MobileCompanionProvider for RootMobileCompanion {
             root.notify_agent_state_changed();
             root.notify_control_state_changed();
             updated_sessions
-        } else {
+        } else if Self::memory_display_allowed(&root) {
             root.load_saved_chat_sessions().unwrap_or_default()
+        } else {
+            Vec::new()
         };
+
+        if !Self::memory_display_allowed(&root) {
+            return Ok((synced_ids, Vec::new()));
+        }
 
         sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         let summaries = sessions
@@ -1164,7 +1207,11 @@ impl MobileCompanionProvider for RootMobileCompanion {
         _device: DeviceId,
     ) -> Result<memoweave_sync::mobile_hotwords::MobileHotwordsSnapshotData, TransferError> {
         let root = self.upgrade()?;
-        let kb_term_count = root.perception_coalescer.kb_hotword_terms().len() as u32;
+        let kb_term_count = if Self::memory_display_allowed(&root) {
+            root.perception_coalescer.kb_hotword_terms().len() as u32
+        } else {
+            0
+        };
         Ok(root.perception.mobile_hotwords_snapshot(kb_term_count))
     }
 
@@ -1174,7 +1221,14 @@ impl MobileCompanionProvider for RootMobileCompanion {
         mutation: &memoweave_sync::mobile_hotwords::MobileHotwordsMutation,
     ) -> Result<memoweave_sync::mobile_hotwords::MobileHotwordsSnapshotData, TransferError> {
         let root = self.upgrade()?;
-        let kb_term_count = root.perception_coalescer.kb_hotword_terms().len() as u32;
+        if Self::mutations_blocked(&root) {
+            return Err(TransferError::Denied);
+        }
+        let kb_term_count = if Self::memory_display_allowed(&root) {
+            root.perception_coalescer.kb_hotword_terms().len() as u32
+        } else {
+            0
+        };
         let snap = root
             .perception
             .apply_mobile_hotwords_mutation(mutation, kb_term_count)
@@ -1191,6 +1245,9 @@ impl MobileCompanionProvider for RootMobileCompanion {
         claim: &memoweave_sync::mobile_speaker_claim::MobileSpeakerClaimRequest,
     ) -> Result<memoweave_sync::mobile_speaker_claim::MobileSpeakerClaimAckData, TransferError> {
         let root = self.upgrade()?;
+        if Self::mutations_blocked(&root) || !Self::memory_persist_allowed(&root) {
+            return Err(TransferError::Denied);
+        }
         let raw_id = claim.source_id.trim();
         let resolved_source = if speaker_claim_ops::parse_source_key(raw_id).is_some() {
             raw_id.strip_prefix("source:").unwrap_or(raw_id).to_owned()
@@ -1278,6 +1335,18 @@ impl MobileCompanionProvider for RootMobileCompanion {
         payload_json: &str,
     ) -> Result<(bool, Option<String>, String, Option<MobileKbSnapshotData>), TransferError> {
         let root = self.upgrade()?;
+        if op == "suggest_smart_archive" {
+            if !Self::memory_display_allowed(&root) {
+                return Ok((
+                    false,
+                    None,
+                    "电脑端尚未开启工作记忆，暂无法生成归档建议。".into(),
+                    None,
+                ));
+            }
+        } else if Self::mutations_blocked(&root) || !Self::memory_persist_allowed(&root) {
+            return Err(TransferError::Denied);
+        }
         let val: serde_json::Value = serde_json::from_str(payload_json).unwrap_or_default();
         let (ok, item_id, summary) = match op {
             "create_timeline_entry" => {
@@ -1820,5 +1889,404 @@ mod tests {
             panic!();
         };
         assert_eq!(bms_b_dup.len(), 1);
+    }
+
+    #[test]
+    fn p1_emergency_stop_blocks_all_mobile_companion_mutations_and_remote_unblock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(dir.path(), None).unwrap();
+        let pol = root.profile().policy().snapshot().unwrap().epochs.policy;
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action: DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: pol,
+            },
+        })
+        .unwrap();
+
+        let companion = RootMobileCompanion {
+            root: Arc::downgrade(&root),
+        };
+        let device = DeviceId::new();
+
+        // Seed baseline state while active: 1 KB node + 1 saved mobile chat session + 1 hotword.
+        let (ok_seed, seeded_node_id, _, _) = companion
+            .kb_mutate(
+                device,
+                "create_node",
+                &serde_json::json!({
+                    "kind": "project",
+                    "title": "北极星基线项目",
+                    "summary": "用于验证紧急停止防篡改边界"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(ok_seed);
+        let seeded_node_id = seeded_node_id.expect("seeded node id");
+        let _ = companion
+            .chat(device, "pre-stop-sess", "基线记录：准备上线检查", None)
+            .unwrap();
+        let baseline_sessions = root.load_saved_chat_sessions().unwrap().len();
+        let baseline_timeline = root.kb.list_timeline_entries(false).unwrap().len();
+        let baseline_nodes = root.kb.list_nodes(false).unwrap().len();
+        let baseline_audio_days = root.profile.retention().policy().unwrap().audio_days;
+        let baseline_hotwords = root.perception.hotwords();
+        assert!(baseline_sessions >= 1);
+
+        let mobile_cmds = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let mobile_cmds_cb = mobile_cmds.clone();
+        root.native_mobile_command(Arc::new(move |val| {
+            mobile_cmds_cb.lock().unwrap().push(val);
+        }));
+
+        // 1. Stop-only chat cue ("紧急停止全部采集") MUST succeed even from mobile,
+        //    AND must NOT write a post-stop chat turn or mobile memo!
+        let (stop_reply, _, _) = companion
+            .chat(device, "stop-sess", "紧急停止全部采集", None)
+            .unwrap();
+        assert!(stop_reply.contains("紧急停止"));
+        assert!(root.controls.blocked());
+        assert_eq!(root.load_saved_chat_sessions().unwrap().len(), baseline_sessions);
+        assert_eq!(root.kb.list_timeline_entries(false).unwrap().len(), baseline_timeline);
+
+        // 2. Remote unblock / resume / retention change / theme / owner / proactive / free-form chat
+        //    MUST ALL be blocked while Emergency Stop is active!
+        for blocked_cmd in [
+            "解除紧急停止",
+            "恢复后台",
+            "恢复采集",
+            "把音频保留 1 天",
+            "把电脑切换到深色模式",
+            "把我的称呼改成远程篡改",
+            "开启主动感知",
+            "随便记录一句不应该写入的话",
+        ] {
+            let _ = companion
+                .chat(device, "after-stop-sess", blocked_cmd, None)
+                .unwrap();
+            assert!(
+                root.controls.blocked(),
+                "Emergency Stop must never be lifted remotely by `{blocked_cmd}`"
+            );
+        }
+        assert!(
+            mobile_cmds.lock().unwrap().is_empty(),
+            "theme command must not fire during Emergency Stop"
+        );
+        assert_eq!(
+            root.profile.retention().policy().unwrap().audio_days,
+            baseline_audio_days,
+            "retention days must not change remotely"
+        );
+        assert_eq!(
+            root.load_saved_chat_sessions().unwrap().len(),
+            baseline_sessions,
+            "chat turns must not persist during Emergency Stop"
+        );
+        assert_eq!(
+            root.kb.list_timeline_entries(false).unwrap().len(),
+            baseline_timeline,
+            "mobile memos must not write during Emergency Stop"
+        );
+
+        // 3. All mutating KB / draft / hotword / speaker-claim RPCs MUST fail closed with Denied!
+        assert!(matches!(
+            companion.kb_mutate(
+                device,
+                "create_timeline_entry",
+                &serde_json::json!({
+                    "entry_type": "note",
+                    "title": "急停期间非法写入",
+                    "body": "should fail",
+                    "occurred_date": "2026-12-25",
+                    "occurred_time": "10:00"
+                })
+                .to_string(),
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.kb_mutate(
+                device,
+                "delete_node",
+                &serde_json::json!({ "node_id": seeded_node_id }).to_string(),
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.kb_mutate(
+                device,
+                "add_voice_bookmark",
+                &serde_json::json!({
+                    "client_bookmark_id": "bm-blocked",
+                    "created_at_ms": 1_766_500_000_000i64,
+                    "offset_ms": 1000,
+                    "label": "不应写入"
+                })
+                .to_string(),
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.hotwords_mutate(
+                device,
+                &memoweave_sync::mobile_hotwords::MobileHotwordsMutation {
+                    hotword_correction_enabled: true,
+                    hotword_use_kb_names: true,
+                    hotword_fuzzy_pinyin: true,
+                    hotwords: vec!["非法热词".into()],
+                    client_updated_at_ms: 1_766_500_000_000,
+                },
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.speaker_claim(
+                device,
+                &memoweave_sync::mobile_speaker_claim::MobileSpeakerClaimRequest {
+                    source_id: "source:nonexistent".into(),
+                    unit_index: Some(0),
+                    speaker_cluster_id: Some("spk-0".into()),
+                    person_name: "非法认领".into(),
+                    enroll_voiceprint: Some(false),
+                    claimed_at_ms: 1_766_500_000_000,
+                },
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.sync_drafts(
+                device,
+                &[MobileDraftItem {
+                    id: "draft-blocked".into(),
+                    text: "急停期间不应写入草稿".into(),
+                    reference_date: None,
+                    updated_at: "2026-12-25T10:00:00Z".into(),
+                }],
+            ),
+            Err(TransferError::Denied)
+        ));
+
+        // Verify ZERO mutations occurred across KB, chat sessions, and hotwords.
+        assert_eq!(root.kb.list_nodes(false).unwrap().len(), baseline_nodes);
+        assert!(root.kb.get_node(&seeded_node_id).unwrap().is_some());
+        assert_eq!(root.kb.list_timeline_entries(false).unwrap().len(), baseline_timeline);
+        assert_eq!(root.load_saved_chat_sessions().unwrap().len(), baseline_sessions);
+        assert_eq!(root.perception.hotwords(), baseline_hotwords);
+
+        // 4. Strictly read-only endpoints (`suggest_smart_archive` + empty `sync_drafts` poll)
+        //    remain available while stopped when memory display is enabled.
+        let (ok_preview, _, _, preview_snap) = companion
+            .kb_mutate(device, "suggest_smart_archive", "{}")
+            .unwrap();
+        assert!(ok_preview);
+        assert!(preview_snap.is_none());
+        let (synced_ids, recent) = companion.sync_drafts(device, &[]).unwrap();
+        assert!(synced_ids.is_empty());
+        assert!(!recent.is_empty());
+    }
+
+    #[test]
+    fn p1_p2_memory_disabled_blocks_mobile_writes_and_redacts_recent_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(dir.path(), None).unwrap();
+        let pol = root.profile().policy().snapshot().unwrap().epochs.policy;
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action: DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: pol,
+            },
+        })
+        .unwrap();
+
+        let companion = RootMobileCompanion {
+            root: Arc::downgrade(&root),
+        };
+        let device = DeviceId::new();
+
+        // Seed a saved chat session + KB node while memory is ON.
+        let _ = companion
+            .chat(device, "secret-sess", "机密并购方案讨论纪要", None)
+            .unwrap();
+        let (ok_node, node_id, _, _) = companion
+            .kb_mutate(
+                device,
+                "create_node",
+                &serde_json::json!({
+                    "kind": "project",
+                    "title": "机密项目A",
+                    "summary": "关闭记忆后不可读写"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(ok_node);
+        let node_id = node_id.unwrap();
+        let baseline_sessions = root.load_saved_chat_sessions().unwrap().len();
+        let baseline_timeline = root.kb.list_timeline_entries(false).unwrap().len();
+        assert!(baseline_sessions >= 1);
+
+        // Now disable Desktop working memory!
+        let pol2 = root.profile().policy().snapshot().unwrap().epochs.policy;
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action: DesktopAction::SetMemorySettings {
+                enabled: false,
+                expected_policy: pol2,
+            },
+        })
+        .unwrap();
+
+        // P2 #2: Empty `sync_drafts` poll MUST return ZERO saved chat sessions when memory is OFF!
+        let (synced_ids, recent_sessions) = companion.sync_drafts(device, &[]).unwrap();
+        assert!(synced_ids.is_empty());
+        assert!(
+            recent_sessions.is_empty(),
+            "recent_sessions must be empty when memory display is disabled, got {recent_sessions:?}"
+        );
+
+        // `kb_query` and `suggest_smart_archive` must expose ZERO data when memory is OFF.
+        let kb_snap = companion.kb_query(device, None, None, None, Some("all")).unwrap();
+        assert!(kb_snap.nodes.is_empty());
+        assert!(kb_snap.timeline_entries.is_empty());
+        let (ok_sug, _, _, _) = companion
+            .kb_mutate(device, "suggest_smart_archive", "{}")
+            .unwrap();
+        assert!(!ok_sug);
+
+        // P1 #1: All writes MUST fail closed when Stage::Persist is disabled!
+        assert!(matches!(
+            companion.sync_drafts(
+                device,
+                &[MobileDraftItem {
+                    id: "draft-mem-off".into(),
+                    text: "关闭记忆期间不应写入".into(),
+                    reference_date: None,
+                    updated_at: "2026-12-25T10:00:00Z".into(),
+                }],
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.kb_mutate(
+                device,
+                "create_timeline_entry",
+                &serde_json::json!({
+                    "entry_type": "note",
+                    "title": "关闭记忆不应写入",
+                    "body": "blocked",
+                    "occurred_date": "2026-12-25",
+                    "occurred_time": "11:00"
+                })
+                .to_string(),
+            ),
+            Err(TransferError::Denied)
+        ));
+        assert!(matches!(
+            companion.kb_mutate(
+                device,
+                "delete_node",
+                &serde_json::json!({ "node_id": node_id }).to_string(),
+            ),
+            Err(TransferError::Denied)
+        ));
+        // ASR hotwords live in perception_policy (matching DesktopAction::SavePerceptionPolicy),
+        // so hotwords_query / hotwords_mutate stay usable with memory OFF while redacting kb_term_count to 0
+        // (Emergency Stop blocking for hotwords_mutate is asserted in the Emergency Stop test above).
+        let hw_q = companion.hotwords_query(device).unwrap();
+        assert_eq!(hw_q.kb_term_count, 0);
+        let hw_m = companion
+            .hotwords_mutate(
+                device,
+                &memoweave_sync::mobile_hotwords::MobileHotwordsMutation {
+                    hotword_correction_enabled: true,
+                    hotword_use_kb_names: true,
+                    hotword_fuzzy_pinyin: true,
+                    hotwords: vec!["语音纠错词".into()],
+                    client_updated_at_ms: 1_766_500_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(hw_m.kb_term_count, 0);
+        assert_eq!(hw_m.hotwords, vec!["语音纠错词".to_owned()]);
+        assert!(matches!(
+            companion.speaker_claim(
+                device,
+                &memoweave_sync::mobile_speaker_claim::MobileSpeakerClaimRequest {
+                    source_id: "source:nonexistent".into(),
+                    unit_index: Some(0),
+                    speaker_cluster_id: Some("spk-0".into()),
+                    person_name: "禁用记忆认领".into(),
+                    enroll_voiceprint: Some(false),
+                    claimed_at_ms: 1_766_500_000_000,
+                },
+            ),
+            Err(TransferError::Denied)
+        ));
+
+        // Mobile chat fallback must NOT persist turns or mobile memos when memory is disabled.
+        let (chat_reply, _, _) = companion
+            .chat(device, "mem-off-sess", "关闭记忆时的普通消息", None)
+            .unwrap();
+        assert!(chat_reply.contains("未开启工作记忆"));
+        assert_eq!(root.load_saved_chat_sessions().unwrap().len(), baseline_sessions);
+        assert_eq!(root.kb.list_timeline_entries(false).unwrap().len(), baseline_timeline);
+    }
+
+    #[test]
+    fn p1_remote_capture_resume_and_retention_change_always_require_desktop_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(dir.path(), None).unwrap();
+        let pol = root.profile().policy().snapshot().unwrap().epochs.policy;
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action: DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: pol,
+            },
+        })
+        .unwrap();
+
+        let companion = RootMobileCompanion {
+            root: Arc::downgrade(&root),
+        };
+        let device = DeviceId::new();
+
+        // Pause capture via mobile (defensive stop cue is allowed), then attempt remote resume.
+        let (pause_reply, _, _) = companion
+            .chat(device, "ctrl-sess", "暂停全部采集", None)
+            .unwrap();
+        assert!(pause_reply.contains("暂停"));
+        assert!(root.capture_admission.capture_paused());
+
+        let (resume_reply, _, summary) = companion
+            .chat(device, "ctrl-sess", "恢复采集", None)
+            .unwrap();
+        assert!(resume_reply.contains("本地确认"));
+        assert_eq!(summary.as_deref(), Some("需在电脑端本地确认"));
+        assert!(
+            root.capture_admission.capture_paused(),
+            "capture pause must NEVER be resumed remotely over LAN chat"
+        );
+
+        // Attempt remote retention-days shrink even when NOT stopped -> must be refused!
+        let before_audio_days = root.profile.retention().policy().unwrap().audio_days;
+        let (ret_reply, _, ret_summary) = companion
+            .chat(device, "ctrl-sess", "音频保留 1 天", None)
+            .unwrap();
+        assert!(ret_reply.contains("本地确认"));
+        assert_eq!(ret_summary.as_deref(), Some("需在电脑端本地确认"));
+        assert_eq!(
+            root.profile.retention().policy().unwrap().audio_days,
+            before_audio_days,
+            "retention days must NEVER be altered remotely over LAN chat"
+        );
     }
 }

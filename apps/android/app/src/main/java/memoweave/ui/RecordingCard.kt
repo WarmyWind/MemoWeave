@@ -1166,9 +1166,11 @@ fun ActiveRecordingMiniBar(
     onStop: () -> Unit,
     onSnoozeToday: (() -> Unit)? = null,
     onResumeSnooze: (() -> Unit)? = null,
+    onQuickBookmark: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = MemoWeaveTheme.colors
+    val haptics = LocalHapticFeedback.current
     val isStandby = status.phase == CapturePhase.Standby
     val isSleeping = isStandby && status.isScheduleSleeping
     val isSnoozed = isStandby && status.scheduleState == SCHEDULE_STATE_SNOOZED
@@ -1178,6 +1180,14 @@ fun ActiveRecordingMiniBar(
     val isLive = isActive || isStandby
     val isPaused = status.phase == CapturePhase.Paused
     if (!isLive && !isPaused) return
+
+    var bookmarkConfirm by remember(status.startedElapsedMs) { mutableStateOf<String?>(null) }
+    LaunchedEffect(bookmarkConfirm) {
+        if (bookmarkConfirm != null) {
+            delay(2_500L)
+            bookmarkConfirm = null
+        }
+    }
 
     val bg = when {
         isActive -> colors.liveRedSurface
@@ -1198,11 +1208,11 @@ fun ActiveRecordingMiniBar(
         else -> colors.amber
     }
     val label = when {
-        isAutoRecording -> "检测到人声 · 录制中"
+        isAutoRecording -> "自动录制"
         isSleeping -> memoweave.capture.formatScheduleSleepBadge(status.scheduleState, status.nextScheduleTransitionMs)
-        isStandby -> "主动感知监听中"
-        isManualActive -> "正在收音"
-        status.proactiveEnabled -> "已暂停主动感知"
+        isStandby -> "主动感知"
+        isManualActive -> "收音中"
+        status.proactiveEnabled -> "已暂停感知"
         else -> "已暂停"
     }
     val clockSec = if (isAutoRecording) status.speechFrames / 16000L else status.sampleFrames / 16000L
@@ -1213,78 +1223,154 @@ fun ActiveRecordingMiniBar(
         color = bg,
         border = BorderStroke(1.dp, border),
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            PulsingLiveDot(active = isLive && !isSleeping, color = accent)
-            val showMiniClock = !isStandby && (isActive || clockSec > 0L || !status.proactiveEnabled)
-            if (isSnoozed) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(
-                        "今日已暂停",
-                        style = MaterialTheme.typography.labelLarge.copy(color = colors.indigo, fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
-                    )
-                    Text(
-                        "已暂停至明日，期间不录音",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textMuted,
-                        maxLines = 2,
-                        softWrap = true,
-                    )
-                }
-            } else {
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        color = if (isSleeping) colors.indigo else if (isStandby) colors.brandDark else accent,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    maxLines = if (isSleeping) 2 else 1,
-                    softWrap = isSleeping,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = if (!showMiniClock) Modifier.weight(1f) else Modifier,
-                )
-            }
-            if (showMiniClock) {
-                Text(
-                    formatClockDuration(clockSec),
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontFeatureSettings = "tnum",
-                        fontSize = 13.sp,
-                        color = colors.textPrimary,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            when {
-                isSnoozed -> TextButton(
-                    onClick = { onResumeSnooze?.invoke() ?: onResume() },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    colors = ButtonDefaults.textButtonColors(contentColor = colors.brand),
-                ) { Text("恢复", maxLines = 1) }
-                isSleeping -> if (onSnoozeToday != null) {
-                    TextButton(
-                        onClick = onSnoozeToday,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        colors = ButtonDefaults.textButtonColors(contentColor = accent),
-                    ) { Text("今天暂停", maxLines = 1) }
-                }
-                else -> TextButton(
-                    onClick = if (isLive) onPause else onResume,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    colors = ButtonDefaults.textButtonColors(contentColor = accent),
-                ) { Text(if (isLive) "暂停" else "继续", maxLines = 1) }
-            }
-            TextButton(
-                onClick = onStop,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = colors.liveRed),
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Text("停止", maxLines = 1)
+                PulsingLiveDot(active = isLive && !isSleeping, color = accent)
+                val showMiniClock = !isStandby && (isActive || clockSec > 0L || !status.proactiveEnabled)
+                if (isSnoozed) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            "今日已暂停",
+                            style = MaterialTheme.typography.labelLarge.copy(color = colors.indigo, fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                        )
+                        Text(
+                            "已暂停至明日，期间不录音",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textMuted,
+                            maxLines = 2,
+                            softWrap = true,
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = if (isSleeping) colors.indigo else if (isStandby) colors.brandDark else accent,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            maxLines = if (isSleeping) 2 else 1,
+                            softWrap = isSleeping,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (showMiniClock) {
+                            Text(
+                                formatClockDuration(clockSec),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontFeatureSettings = "tnum",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
+                                ),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+                if (isLive && !isSleeping && onQuickBookmark != null) {
+                    Surface(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val offsetMs = computeLiveBookmarkOffsetMs(status)
+                            onQuickBookmark(offsetMs)
+                            bookmarkConfirm = "已标记重点 ${formatBookmarkOffset(offsetMs)}"
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.amberSurface,
+                        border = BorderStroke(1.dp, colors.amberBorder),
+                        modifier = Modifier.semantics { contentDescription = "一键标记当前语音重点" },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                MemoWeaveIcons.StarFilled,
+                                contentDescription = null,
+                                tint = colors.amber,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                "重点",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = colors.amberText,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+                when {
+                    isSnoozed -> TextButton(
+                        onClick = { onResumeSnooze?.invoke() ?: onResume() },
+                        modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = colors.brand),
+                    ) { Text("恢复", maxLines = 1, softWrap = false) }
+                    isSleeping -> if (onSnoozeToday != null) {
+                        TextButton(
+                            onClick = onSnoozeToday,
+                            modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = accent),
+                        ) { Text("今天暂停", maxLines = 1, softWrap = false) }
+                    }
+                    else -> TextButton(
+                        onClick = if (isLive) onPause else onResume,
+                        modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = accent),
+                    ) { Text(if (isLive) "暂停" else "继续", maxLines = 1, softWrap = false) }
+                }
+                TextButton(
+                    onClick = onStop,
+                    modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = colors.liveRed),
+                ) {
+                    Text("停止", maxLines = 1, softWrap = false)
+                }
+            }
+            AnimatedVisibility(visible = bookmarkConfirm != null) {
+                bookmarkConfirm?.let { msg ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            MemoWeaveIcons.Check,
+                            contentDescription = null,
+                            tint = colors.green,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = colors.green,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }

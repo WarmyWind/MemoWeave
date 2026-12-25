@@ -822,8 +822,8 @@ pub fn dispatch(
             {
                 return Err(error("invalid_request", "日报锚点日期格式无效。"));
             }
-            if days.is_some_and(|d| d == 0 || d > 7) {
-                return Err(error("invalid_request", "日报回看天数需在 1 至 7 天之间。"));
+            if days.is_some_and(|d| d == 0 || d > 14) {
+                return Err(error("invalid_request", "日报回看天数需在 1 至 14 天之间。"));
             }
             if limit.is_some_and(|n| n == 0 || n > 50) {
                 return Err(error("invalid_request", "日报条数上限需在 1 至 50 之间。"));

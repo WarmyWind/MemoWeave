@@ -19,6 +19,7 @@ export const WORKBENCH_SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     items: [
       { keys: ['Ctrl', 'K'], label: '全局命令面板与记忆搜索', hint: '搜记忆、历史对话、图谱实体与快捷指令' },
       { keys: ['Ctrl', 'N'], label: '新建干净对话', hint: '直接进入新会话并聚焦输入框' },
+      { keys: ['Alt', '←'], label: '跨视图快速返回', hint: '一键回到原对话或上一视图（支持鼠标后退侧键）' },
       { keys: ['Ctrl', '/'], label: '打开 / 收起快捷键总览', hint: '非输入状态下也可直接按 ?' },
       { keys: ['Esc'], label: '逐层收起浮层或停止生成', hint: '优先关闭弹窗与抽屉，不误中断编辑' },
     ],

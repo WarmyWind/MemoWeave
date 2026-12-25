@@ -97,6 +97,8 @@ export function BuiltinChatPane({
   memoryQueryAllowed,
   onPreparationTask,
   onModelSettings,
+  returnTrailLabel = null,
+  onReturnTrail,
   onOpenEvent,
   onOpenGraphNode,
   onDataChanged,
@@ -133,6 +135,8 @@ export function BuiltinChatPane({
   memoryQueryAllowed: boolean;
   onPreparationTask: (id: string) => void;
   onModelSettings: () => void;
+  returnTrailLabel?: string | null;
+  onReturnTrail?: () => void;
   onOpenEvent?: (eventId: string) => void;
   onOpenGraphNode?: (nodeId: string) => void;
   onDataChanged?: () => void;
@@ -1226,6 +1230,8 @@ export function BuiltinChatPane({
       onDrop={e => void handleHtmlDrop(e)}
     >
       <ChatToolbarHeader
+        returnTrailLabel={returnTrailLabel}
+        onReturnTrail={onReturnTrail}
         connectionSlot={
           <ConversationConnection
             route="内置助手"

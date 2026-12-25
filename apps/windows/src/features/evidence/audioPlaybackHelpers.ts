@@ -86,3 +86,82 @@ export function findCorrelatedUnitForBookmark(
   }
   return nearestId;
 }
+
+export interface SearchableTranscriptUnit extends TimedTranscriptUnit {
+  text: string;
+}
+
+export interface TranscriptSearchMatch {
+  unitId: string;
+  unitIndex: number;
+  start_ms: number | null;
+  matchCount: number;
+}
+
+export function findMatchingTranscriptUnits(
+  units: readonly SearchableTranscriptUnit[],
+  query: string,
+): TranscriptSearchMatch[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const matches: TranscriptSearchMatch[] = [];
+  for (let i = 0; i < units.length; i += 1) {
+    const unit = units[i];
+    const haystack = (unit.text || '').toLowerCase();
+    if (!haystack) continue;
+    let count = 0;
+    let pos = 0;
+    while (pos < haystack.length) {
+      const idx = haystack.indexOf(needle, pos);
+      if (idx === -1) break;
+      count += 1;
+      pos = idx + needle.length;
+    }
+    if (count > 0) {
+      matches.push({
+        unitId: unit.id,
+        unitIndex: i,
+        start_ms: unit.start_ms,
+        matchCount: count,
+      });
+    }
+  }
+  return matches;
+}
+
+export function stepSearchMatchIndex(
+  currentIndex: number,
+  totalMatches: number,
+  direction: 'next' | 'prev',
+): number {
+  if (totalMatches <= 0) return 0;
+  const safeCur = Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < totalMatches ? currentIndex : 0;
+  if (direction === 'prev') {
+    return (safeCur - 1 + totalMatches) % totalMatches;
+  }
+  return (safeCur + 1) % totalMatches;
+}
+
+export function splitTextForHighlight(
+  text: string,
+  query: string,
+): Array<{ text: string; hit: boolean }> {
+  const needle = query.trim().toLowerCase();
+  if (!needle || !text) return [{ text, hit: false }];
+  const lower = text.toLowerCase();
+  const out: Array<{ text: string; hit: boolean }> = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = lower.indexOf(needle, cursor);
+    if (idx === -1) {
+      out.push({ text: text.slice(cursor), hit: false });
+      break;
+    }
+    if (idx > cursor) {
+      out.push({ text: text.slice(cursor, idx), hit: false });
+    }
+    out.push({ text: text.slice(idx, idx + needle.length), hit: true });
+    cursor = idx + needle.length;
+  }
+  return out.length ? out : [{ text, hit: false }];
+}

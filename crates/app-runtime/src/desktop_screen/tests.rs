@@ -413,3 +413,92 @@
         let arch = crate::perception_coalescer::run_auto_archive_at(kb, 30, now_ts).unwrap();
         assert_eq!(arch.archived_count, 1, "only the 45-day-old entry must be archived");
     }
+
+    #[test]
+    fn phase3_streaming_sha256_clock_anchor_rotation_empty_hotword_cache_and_condvar_shutdown() {
+        // 1. Streaming 64 KiB SHA-256 verification (multi-chunk > 200 KiB, zero Vec<u8> alloc).
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_path = tmp.path().join("fake-worker.exe");
+        let mut payload = vec![0x5Au8; 200_000];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        payload[199_999] = 0xA5;
+        std::fs::write(&bin_path, &payload).unwrap();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        assert!(verify_file_sha256_streaming(&bin_path, &expected_sha));
+        assert!(!verify_file_sha256_streaming(&bin_path, &"0".repeat(64)));
+        // Mutate 1 byte at tail -> streaming hash must reject immediately!
+        payload[199_999] ^= 0x01;
+        std::fs::write(&bin_path, &payload).unwrap();
+        assert!(!verify_file_sha256_streaming(&bin_path, &expected_sha));
+        assert!(!verify_file_sha256_streaming(
+            &tmp.path().join("missing.exe"),
+            &expected_sha
+        ));
+
+        // 2. ClockAnchor 12h rotation & wake-jump policy.
+        assert!(!should_refresh_screen_clock(false, Duration::from_secs(3600)));
+        assert!(!should_refresh_screen_clock(false, Duration::from_secs(11 * 3600 + 3599)));
+        assert!(should_refresh_screen_clock(false, Duration::from_secs(12 * 3600)));
+        assert!(should_refresh_screen_clock(true, Duration::from_secs(5)));
+
+        // 3. Empty-KB hotword cache hits cleanly on lock-free `storage_memory_seq()`, and
+        //    invalidates immediately when a project is added. Also verifies Condvar shutdown speed!
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(profile_dir.path(), None).unwrap();
+        let snap = root.profile().policy().snapshot().unwrap();
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action: DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: snap.epochs.policy,
+            },
+        })
+        .unwrap();
+
+        let coalescer = root.perception_coalescer_for_test();
+        let kb = root.kb_store_for_test();
+        let seq_empty = kb.storage_memory_seq();
+        let empty_terms = coalescer.kb_hotword_terms();
+        assert!(empty_terms.is_empty());
+        assert_eq!(
+            coalescer.hotword_cache_snapshot(),
+            Some((seq_empty, 0)),
+            "empty KB must populate hotword cache keyed by storage_memory_seq()"
+        );
+
+        let now_ts = crate::kb_store::now_ms();
+        kb.upsert_node(&crate::kb_store::StoredKbNode {
+            id: "proj-phase3-hotword".into(),
+            kind: "project".into(),
+            title: "零拷贝高可靠引擎".into(),
+            summary: String::new(),
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            project_id: Some("proj-phase3-hotword".into()),
+            role: None,
+            identity: None,
+            verified: true,
+            origin: "manual".into(),
+            evidence_ids: Vec::new(),
+            created_ms: now_ts,
+            updated_ms: now_ts,
+            deleted: false,
+        })
+        .unwrap();
+        let seq_after = kb.storage_memory_seq();
+        assert!(seq_after > seq_empty);
+        let refreshed = coalescer.kb_hotword_terms();
+        assert!(refreshed.iter().any(|t| t == "零拷贝高可靠引擎"));
+        assert_eq!(coalescer.hotword_cache_snapshot(), Some((seq_after, 1)));
+
+        // Drop DesktopRoot -> Condvar-driven `ordinary-frame-expiry` thread exits immediately.
+        let drop_start = Instant::now();
+        drop(root);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(3),
+            "Condvar-driven screen cleanup thread must shut down promptly without 15s wait"
+        );
+    }

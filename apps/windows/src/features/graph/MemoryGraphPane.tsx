@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
+  Copy,
   Download,
   FolderPlus,
   LayoutGrid,
@@ -44,6 +46,11 @@ import { subscribeStateChange } from '../../lib/useEventSync';
 import { useSlidingIndicator } from '../../lib/useSlidingIndicator';
 import type { AppearanceTokens } from '../appearance/appearance';
 import { GraphBatchDeleteDialog, GraphReorganizeModal } from './GraphBatchModals';
+import {
+  buildSubgraphBriefMarkdown,
+  countNodesByQuickKind,
+  GRAPH_QUICK_KIND_PILLS,
+} from './graphBriefExportHelpers';
 import { applyCollapsedClusters } from './graphClusterCollapse';
 import { computeClusterHulls } from './graphClusterHulls';
 import { formatUndoRedoToast, resolveGraphFloatingBarMode } from './graphEdgeCaseHelpers';
@@ -134,6 +141,8 @@ interface Props {
   peopleNonce?: number;
   refreshRevision: number;
   colors: AppearanceTokens;
+  returnTrailLabel?: string | null;
+  onReturnTrail?: () => void;
   onEvent: (id: string) => void;
   onObservation: (id: string) => void;
   onClear: () => void;
@@ -152,6 +161,8 @@ export function MemoryGraphPane({
   peopleNonce = 0,
   refreshRevision,
   colors,
+  returnTrailLabel = null,
+  onReturnTrail,
   onEvent,
   onObservation,
   onClear,
@@ -197,6 +208,9 @@ export function MemoryGraphPane({
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [copiedBrief, setCopiedBrief] = useState(false);
+  const copiedBriefTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copiedBriefTimerRef.current), []);
   const [zoom, setZoom] = useState(1);
   const [canvasAspect, setCanvasAspect] = useState(1.6);
   const [personNode, setPersonNode] = useState<string | null>(null);
@@ -1096,6 +1110,48 @@ export function MemoryGraphPane({
     handleExpandFromNode(nodeId, { resetTrail: true });
   }
 
+  const quickKindCounts = useMemo(() => {
+    if (activeFocusSeeds && activeFocusSeeds.length > 0) {
+      const expanded = expandEgoNeighborhood(legacyNodes, legacyEdges, activeFocusSeeds, focusHops);
+      return countNodesByQuickKind(expanded.nodes);
+    }
+    return countNodesByQuickKind(kbNodes);
+  }, [activeFocusSeeds, legacyNodes, legacyEdges, focusHops, kbNodes]);
+
+  const handleCopySubgraphBrief = useCallback(async () => {
+    if (!nodes.length) {
+      toast.info('当前画布暂无可复制的知识节点');
+      return;
+    }
+    const focusLabel =
+      validFocusTrail.length > 0
+        ? `以「${kbNodeMap.get(validFocusTrail[validFocusTrail.length - 1])?.label || '核心节点'}」为中心展开`
+        : activeFocusSeeds?.length
+          ? `局部展开（${activeFocusSeeds.length} 个核心节点）`
+          : filterKind !== 'all'
+            ? `${kinds[filterKind] || filterKind}视图`
+            : isCoreHubTrimmed
+              ? '核心枢纽视图'
+              : '全量工作脉络';
+    const dateStr = new Date().toLocaleDateString('sv-SE');
+    const md = buildSubgraphBriefMarkdown({
+      nodes,
+      edges,
+      kbNodeMap,
+      scopeLabel: focusLabel,
+      dateStr,
+    });
+    try {
+      await navigator.clipboard.writeText(md);
+      setCopiedBrief(true);
+      window.clearTimeout(copiedBriefTimerRef.current);
+      copiedBriefTimerRef.current = window.setTimeout(() => setCopiedBrief(false), 2200);
+      toast.success(`已复制脉络简报（${nodes.length} 个节点 · ${edges.length} 条关联）`);
+    } catch {
+      toast.warning('未能访问系统剪贴板，请使用右上角「导出知识」保存');
+    }
+  }, [nodes, edges, kbNodeMap, validFocusTrail, activeFocusSeeds, filterKind, isCoreHubTrimmed]);
+
   const graphTabsRef = useRef<HTMLDivElement>(null);
   const graphTabsPillStyle = useSlidingIndicator(
     graphTabsRef,
@@ -1108,6 +1164,18 @@ export function MemoryGraphPane({
     <section className="memory-graph" aria-labelledby="graph-title">
       <div className="graph-heading">
         <div className="graph-heading-left">
+          {returnTrailLabel && onReturnTrail && (
+            <button
+              type="button"
+              className="nav-return-pill"
+              data-testid="nav-return-pill"
+              title={`${returnTrailLabel} (Alt+←)`}
+              onClick={onReturnTrail}
+            >
+              <ArrowLeft size={13} strokeWidth={2.1} aria-hidden="true" />
+              <span>{returnTrailLabel}</span>
+            </button>
+          )}
           <h1 id="graph-title" className="sr-only">记忆知识图谱</h1>
           <div ref={graphTabsRef} className="graph-seg-pill mw-sliding-host" role="tablist" aria-label="图谱主视图">
             <span className="mw-sliding-pill" style={graphTabsPillStyle} aria-hidden="true" />
@@ -1350,6 +1418,47 @@ export function MemoryGraphPane({
           )}
         </div>
       </div>
+
+      {connected && !isPeople && !error && snapshot && totalVisibleOrAvailable > 0 && (
+        <div className="graph-quick-bar" data-testid="graph-quick-bar">
+          <div className="graph-kind-pills" role="group" aria-label="按节点类型快速筛选" data-testid="graph-kind-pills">
+            {GRAPH_QUICK_KIND_PILLS.map(pill => {
+              const count = quickKindCounts[pill.kind];
+              const active = filterKind === pill.kind;
+              return (
+                <button
+                  key={pill.kind}
+                  type="button"
+                  className={`graph-kind-pill${active ? ' is-active' : ''}`}
+                  data-kind={pill.kind}
+                  data-testid={`graph-kind-pill-${pill.kind}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setFilterKind(pill.kind);
+                    setSelected(null);
+                    setSelectedIds(new Set());
+                  }}
+                >
+                  {pill.kind !== 'all' && <span className="graph-kind-pill-dot" aria-hidden="true" />}
+                  <span>{pill.label}</span>
+                  <small>{count}</small>
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            className={`graph-copy-brief-btn${copiedBrief ? ' is-copied' : ''}`}
+            data-testid="graph-copy-brief-btn"
+            disabled={!nodes.length}
+            title="将当前核心枢纽或展开子图导出为结构化中文 Markdown 简报"
+            onClick={() => void handleCopySubgraphBrief()}
+          >
+            {copiedBrief ? <Check size={12.5} strokeWidth={2.2} aria-hidden="true" /> : <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />}
+            <span>{copiedBrief ? '已复制简报' : '复制脉络简报'}</span>
+          </button>
+        </div>
+      )}
 
       {connected && !isPeople && !error && snapshot && totalVisibleOrAvailable > 0 && activeFocusSeeds && (
         <nav className="graph-trail graph-ego-trail" aria-label="核心展开探索路径" data-testid="graph-ego-trail">

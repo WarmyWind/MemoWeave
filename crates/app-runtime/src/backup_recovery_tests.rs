@@ -573,7 +573,7 @@ fn s3_sigv4_head_put_list_get_and_scheduled_backup_roundtrip() {
     let obj_bg = objects.clone();
     let sig_bg = sig_log.clone();
     let srv = thread::spawn(move || {
-        for _ in 0..6 {
+        for _ in 0..8 {
             let Ok((mut s, _)) = listener.accept() else { break };
             let Some((method, target, hdrs, body)) = read_http_request(&mut s) else { continue };
             let auth = hdrs
@@ -1397,4 +1397,390 @@ fn inplace_restore_rollback_restores_original_blobs_and_removes_foreign_blobs() 
             "blobs/ directory recreated by BlobStore::new must contain zero stale files"
         );
     }
+}
+
+#[test]
+fn phase4_fast_manifest_verification_rejects_bitrot_and_truncated_download_without_kdf_stall() {
+    let profile_dir = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+    enable_memory(&root);
+
+    let backup_path = work_dir.path().join("fast-check.mwbackup");
+    let DesktopView::EncryptedBackupCreated { backup } = ask(
+        &root,
+        DesktopAction::CreateEncryptedBackup {
+            output_path: backup_path.to_string_lossy().into_owned(),
+            recovery_key: None,
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+
+    // 1. Streaming manifest check verifies valid archive and matches exact SHA-256 & byte length.
+    let fast = verify_archive_fast_manifest(&backup_path).unwrap();
+    assert!(fast.ciphertext_verified);
+    assert_eq!(fast.header.backup_id, backup.backup_id);
+    assert_eq!(fast.archive_bytes, backup.archive_bytes);
+    assert_eq!(fast.archive_sha256, backup.sha256);
+
+    // 2. Truncated archive fails VerifyEncryptedBackup in milliseconds without running PBKDF2!
+    let raw = fs::read(&backup_path).unwrap();
+    let trunc_path = work_dir.path().join("truncated.mwbackup");
+    fs::write(&trunc_path, &raw[..raw.len() - 7]).unwrap();
+    let t0 = std::time::Instant::now();
+    let DesktopView::EncryptedBackupVerified { verification } = ask(
+        &root,
+        DesktopAction::VerifyEncryptedBackup {
+            path: trunc_path.to_string_lossy().into_owned(),
+            recovery_key: backup.recovery_key.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(!verification.valid);
+    assert_eq!(
+        verification.error.as_deref(),
+        Some("恢复密钥错误或备份文件已损坏")
+    );
+    assert!(
+        elapsed_ms < 500,
+        "fast manifest pre-check must reject truncated archive without PBKDF2 stall (took {elapsed_ms}ms)"
+    );
+
+    // 3. Truncated remote WebDAV download (starts with valid MWBK0001 magic, cut off mid-payload)
+    //    must be rejected BEFORE overwriting the local target path!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let truncated_payload = raw[..raw.len() / 2].to_vec();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = read_http_request(&mut s);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                truncated_payload.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&truncated_payload);
+        }
+    });
+    ask(
+        &root,
+        DesktopAction::SaveRemoteBackupConfig {
+            enabled: true,
+            provider_kind: "webdav".into(),
+            endpoint_url: format!("http://127.0.0.1:{}/dav", addr.port()),
+            username: Some("u".into()),
+            secret: Some("p".into()),
+            clear_secret: None,
+            path_prefix: Some("mw".into()),
+            region: None,
+            bucket: None,
+            backup_passphrase: None,
+            clear_backup_passphrase: None,
+            auto_interval_hours: 0,
+        },
+    )
+    .unwrap();
+    let out_file = work_dir.path().join("must-not-exist.mwbackup");
+    let err = ask(
+        &root,
+        DesktopAction::DownloadRemoteBackup {
+            remote_path: "mw/truncated-remote.mwbackup".into(),
+            output_path: out_file.to_string_lossy().into_owned(),
+        },
+    )
+    .unwrap_err();
+    srv.join().unwrap();
+    assert_eq!(err.code, "backup_invalid");
+    assert!(
+        !out_file.exists(),
+        "truncated remote download must NEVER commit to destination path"
+    );
+}
+
+#[test]
+fn phase4_local_backup_and_rollback_rotation_preserves_newest_and_active_pending_restore() {
+    use memoweave_storage::backup_crypto::generate_recovery_key;
+
+    let backup_dir = tempfile::tempdir().unwrap();
+    let key = generate_recovery_key();
+    let sample_files = vec![
+        BundleFile {
+            rel_path: "_meta/backup-manifest.json".into(),
+            bytes: br#"{"schema_version":1}"#.to_vec(),
+        },
+        BundleFile {
+            rel_path: "main.db".into(),
+            bytes: vec![0x42u8; 48 * 1024],
+        },
+    ];
+
+    // Write 5 valid backups with strictly increasing created_at_ms timestamps.
+    for idx in 1..=5i64 {
+        let p = backup_dir.path().join(format!("snap-{idx}.mwbackup"));
+        write_encrypted_archive(
+            &p,
+            &format!("bk-{idx}"),
+            1_766_600_000_000 + idx * 10_000,
+            "0.2.0",
+            &key,
+            &sample_files,
+        )
+        .unwrap();
+    }
+    // Add 2 corrupt/truncated `.mwbackup` files + 1 stale `.dl-tmp` temp file.
+    fs::write(backup_dir.path().join("corrupt-trunc.mwbackup"), b"MWBK0001\0\0\0\x10bad").unwrap();
+    fs::write(backup_dir.path().join("corrupt-junk.mwbackup"), b"not-a-backup").unwrap();
+    fs::write(backup_dir.path().join(".orphan.dl-tmp"), b"stale-download-temp").unwrap();
+
+    // Rotate keeping newest 3 valid backups with generous byte budget:
+    // corrupt files MUST NOT displace healthy backups!
+    let report = scheduler::rotate_local_backups_with_ages(
+        backup_dir.path(),
+        3,
+        100 * 1024 * 1024,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(report.kept, 3);
+    assert_eq!(report.removed, 2);
+    assert_eq!(report.corrupt_removed, 2);
+    assert_eq!(report.temp_removed, 1);
+    assert!(report.reclaimed_bytes > 0);
+    assert!(!backup_dir.path().join("snap-1.mwbackup").exists());
+    assert!(!backup_dir.path().join("snap-2.mwbackup").exists());
+    assert!(backup_dir.path().join("snap-3.mwbackup").is_file());
+    assert!(backup_dir.path().join("snap-4.mwbackup").is_file());
+    assert!(backup_dir.path().join("snap-5.mwbackup").is_file());
+    assert!(!backup_dir.path().join("corrupt-trunc.mwbackup").exists());
+    assert!(!backup_dir.path().join("corrupt-junk.mwbackup").exists());
+    assert!(!backup_dir.path().join(".orphan.dl-tmp").exists());
+
+    // Even when max_total_bytes = 1 byte, rotation MUST ALWAYS preserve the single newest valid backup!
+    let tiny_budget = scheduler::rotate_local_backups_with_ages(
+        backup_dir.path(),
+        3,
+        1,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(tiny_budget.kept, 1);
+    assert_eq!(tiny_budget.removed, 2);
+    assert!(backup_dir.path().join("snap-5.mwbackup").is_file());
+
+    // Verify rollback snapshot pruning protects `.pending-restore.json`'s active rollback_dir!
+    let profile_dir = tempfile::tempdir().unwrap();
+    for ts in [1000i64, 2000, 3000, 4000, 5000] {
+        let rb = profile_dir.path().join(format!(".pre-restore-{ts}"));
+        fs::create_dir_all(&rb).unwrap();
+        fs::write(rb.join("main.db"), vec![0x11u8; 4096]).unwrap();
+    }
+    fs::write(profile_dir.path().join(".main.db.restore-tmp"), b"orphan-tmp").unwrap();
+    // Mark the OLDEST rollback `.pre-restore-1000` as actively referenced by `.pending-restore.json`.
+    fs::write(
+        profile_dir.path().join(".pending-restore.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "backup_id": "bk-pending",
+            "staged_dir": ".pending-restore-bk-pending",
+            "rollback_dir": ".pre-restore-1000"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rb_report = scheduler::prune_old_rollback_snapshots_with_temp_age(
+        profile_dir.path(),
+        2,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(rb_report.kept, 2);
+    assert_eq!(rb_report.removed, 3);
+    assert_eq!(rb_report.temp_removed, 1);
+    assert!(
+        profile_dir.path().join(".pre-restore-1000").is_dir(),
+        "rollback dir referenced by .pending-restore.json MUST NEVER be pruned"
+    );
+    assert!(
+        profile_dir.path().join(".pre-restore-5000").is_dir(),
+        "newest unprotected rollback dir must be kept"
+    );
+    assert!(!profile_dir.path().join(".pre-restore-2000").exists());
+    assert!(!profile_dir.path().join(".pre-restore-3000").exists());
+    assert!(!profile_dir.path().join(".pre-restore-4000").exists());
+    assert!(!profile_dir.path().join(".main.db.restore-tmp").exists());
+}
+
+#[test]
+fn phase4_scheduled_remote_backup_rotation_prunes_excess_oldest_snapshots_concurrent_with_kb_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = listener.set_nonblocking(true);
+    let addr = listener.local_addr().unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_srv.clone();
+    let store: Arc<Mutex<std::collections::BTreeMap<String, (Vec<u8>, String)>>> =
+        Arc::new(Mutex::new(Default::default()));
+    let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let store_bg = store.clone();
+    let deleted_bg = deleted_paths.clone();
+
+    // Seed 3 pre-existing older remote backups with older HTTP Last-Modified dates.
+    {
+        let mut guard = store.lock().unwrap();
+        guard.insert(
+            "/dav/mw/old-1.mwbackup".into(),
+            (b"MWBK0001old1".to_vec(), "Mon, 14 Dec 2026 10:00:00 GMT".into()),
+        );
+        guard.insert(
+            "/dav/mw/old-2.mwbackup".into(),
+            (b"MWBK0001old2".to_vec(), "Tue, 15 Dec 2026 10:00:00 GMT".into()),
+        );
+        guard.insert(
+            "/dav/mw/old-3.mwbackup".into(),
+            (b"MWBK0001old3".to_vec(), "Wed, 16 Dec 2026 10:00:00 GMT".into()),
+        );
+    }
+
+    let srv = thread::spawn(move || {
+        let mut upload_seq = 0usize;
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let Some((method, target, _hdrs, body)) = read_http_request(&mut s) else {
+                        continue;
+                    };
+                    if method == "PUT" {
+                        upload_seq += 1;
+                        let day = 17 + upload_seq;
+                        let lm = format!("Thu, {day:02} Dec 2026 10:00:00 GMT");
+                        store_bg.lock().unwrap().insert(target, (body, lm));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if method == "PROPFIND" {
+                        let mut xml = String::from(
+                            r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#,
+                        );
+                        for (path, (bytes, lm)) in store_bg.lock().unwrap().iter() {
+                            xml.push_str(&format!(
+                                r#"<d:response><d:href>{path}</d:href><d:propstat><d:prop><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>{lm}</d:getlastmodified><d:getetag>"t"</d:getetag></d:prop></d:propstat></d:response>"#,
+                                bytes.len()
+                            ));
+                        }
+                        xml.push_str("</d:multistatus>");
+                        let resp = format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    } else if method == "DELETE" {
+                        store_bg.lock().unwrap().remove(&target);
+                        deleted_bg.lock().unwrap().push(target);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(DesktopRoot::open(profile_dir.path(), None).unwrap());
+    enable_memory(&root);
+    ask(
+        &root,
+        DesktopAction::SaveRemoteBackupConfig {
+            enabled: true,
+            provider_kind: "webdav".into(),
+            endpoint_url: format!("http://127.0.0.1:{}/dav", addr.port()),
+            username: Some("sync-user".into()),
+            secret: Some("sync-secret".into()),
+            clear_secret: None,
+            path_prefix: Some("mw".into()),
+            region: None,
+            bucket: None,
+            backup_passphrase: Some("Phase4-Rotation-Passphrase-2026!".into()),
+            clear_backup_passphrase: None,
+            auto_interval_hours: 1,
+        },
+    )
+    .unwrap();
+
+    // Concurrently run interactive KB writes & graph queries while the scheduled backup
+    // + remote retention rotation (keep_latest = 2) executes in the background!
+    let root_bg = root.clone();
+    let writer_handle = thread::spawn(move || {
+        let mut max_op_ms = 0u128;
+        for i in 0..8 {
+            let t0 = std::time::Instant::now();
+            ask(
+                &root_bg,
+                DesktopAction::KbCreateNode {
+                    input: KbCreateNodeInput {
+                        kind: "topic".into(),
+                        title: format!("并发交互节点-{i}"),
+                        summary: "验证备份轮转期间不阻塞交互写入".into(),
+                        tags: vec!["并发验证".into()],
+                        aliases: vec![],
+                        project_id: None,
+                        role: None,
+                        identity: None,
+                        evidence_ids: vec![],
+                    },
+                },
+            )
+            .unwrap();
+            let _ = ask(
+                &root_bg,
+                DesktopAction::KbListGraph {
+                    query: KbGraphQuery::default(),
+                },
+            )
+            .unwrap();
+            max_op_ms = max_op_ms.max(t0.elapsed().as_millis());
+        }
+        max_op_ms
+    });
+
+    // Scheduled upload with keep_latest = 2: 3 old + 1 new = 4 -> MUST prune oldest 2!
+    let outcome = root.run_scheduled_remote_backup_with_retention(None, 2);
+    assert_eq!(outcome, ScheduledBackupOutcome::Uploaded);
+    let max_ui_ms = writer_handle.join().unwrap();
+    assert!(
+        max_ui_ms < 5_000,
+        "interactive KB writes must never stall during scheduled backup + rotation (max={max_ui_ms}ms)"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    srv.join().unwrap();
+
+    let remaining = store.lock().unwrap();
+    assert_eq!(
+        remaining.len(),
+        2,
+        "remote retention keep_latest=2 must leave exactly 2 newest snapshots (got {:?})",
+        remaining.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        remaining.contains_key("/dav/mw/old-3.mwbackup"),
+        "newest pre-existing backup old-3 should remain alongside the freshly uploaded backup"
+    );
+    let deleted = deleted_paths.lock().unwrap();
+    assert!(deleted.contains(&"/dav/mw/old-1.mwbackup".to_owned()));
+    assert!(deleted.contains(&"/dav/mw/old-2.mwbackup".to_owned()));
 }

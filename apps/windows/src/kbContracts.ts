@@ -641,6 +641,16 @@ export interface KbDailyDigestCommitmentItem {
   overdue: boolean;
 }
 
+export interface KbDailyDigestProjectRollup {
+  project_id?: string | null;
+  project_title: string;
+  timeline_count: number;
+  open_commitment_count: number;
+  overdue_commitment_count: number;
+  voice_bookmark_count: number;
+  recent_titles?: string[];
+}
+
 export interface KbDailyDigestView {
   current_date: string;
   date_from: string;
@@ -651,6 +661,8 @@ export interface KbDailyDigestView {
   active_nodes: KbDailyDigestNodeItem[];
   open_commitments: KbDailyDigestCommitmentItem[];
   voice_bookmarks: VoiceBookmarkItem[];
+  project_rollups?: KbDailyDigestProjectRollup[];
+  voice_bookmark_rollup?: Record<string, number>;
 }
 
 export interface KbCommitmentItem {

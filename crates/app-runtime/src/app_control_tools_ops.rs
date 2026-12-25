@@ -223,7 +223,9 @@ pub(crate) fn risk_capture_and_perception_with_root(
         "get_status" | "get_policy" | "get_pending_audio_attributions" | "audio_live_level" => {
             RiskTier::ReadOnly
         }
-        "start_audio" | "start_screen" | "resume_all" => RiskTier::ApprovalRequired,
+        "start_audio" | "start_screen" | "resume_all" | "mic_self_check" => {
+            RiskTier::ApprovalRequired
+        }
         "snooze_today" => {
             if args.get("clear").and_then(Value::as_bool) == Some(true) {
                 RiskTier::ApprovalRequired

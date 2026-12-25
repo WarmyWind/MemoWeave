@@ -1,5 +1,5 @@
 import { useRef, type RefObject } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { shiftDay } from '../features/calendar/dates';
 import { useSlidingIndicator } from '../lib/useSlidingIndicator';
 import { AppIcon } from './AppIcon';
@@ -25,6 +25,8 @@ export function TimelineTopBar({
   pending,
   notice,
   dateButtonRef,
+  returnTrailLabel,
+  onReturnTrail,
   onCommitDate,
   onToggleCalendar,
   onSelectTab,
@@ -41,6 +43,8 @@ export function TimelineTopBar({
   pending: boolean;
   notice: number;
   dateButtonRef: RefObject<HTMLButtonElement | null>;
+  returnTrailLabel?: string | null;
+  onReturnTrail?: () => void;
   onCommitDate: (value: string) => void;
   onToggleCalendar: () => void;
   onSelectTab: (tab: 'records' | 'observations' | 'reports') => void;
@@ -55,11 +59,23 @@ export function TimelineTopBar({
   );
   return (
     <header className="top">
+      {!onboardingOpen && returnTrailLabel && onReturnTrail && (
+        <button
+          type="button"
+          className="nav-return-pill"
+          data-testid="nav-return-pill"
+          title={`${returnTrailLabel} (Alt+←)`}
+          onClick={onReturnTrail}
+        >
+          <ArrowLeft size={13} strokeWidth={2.1} aria-hidden="true" />
+          <span>{returnTrailLabel}</span>
+        </button>
+      )}
       {onboardingOpen ? <h1>使用引导</h1>
         : timelineTab === 'records' ? (
           <div className="date-stepper" role="group" aria-label="日期切换">
             <button type="button" className="date-step" aria-label="前一天" disabled={!date || !memoryReady} onClick={() => onCommitDate(shiftDay(date, -1))}>‹</button>
-            <button ref={dateButtonRef} data-calendar-trigger className="date" aria-label={`当前日期 ${date}`} aria-expanded={calendar} aria-controls="work-calendar" title={!memoryReady ? '请先在“设置 → 记忆与资料”中开启工作记忆' : undefined} disabled={!date || !memoryReady} onClick={onToggleCalendar}>
+            <button type="button" ref={dateButtonRef} data-calendar-trigger className="date" aria-label={`当前日期 ${date}`} aria-expanded={calendar} aria-controls="work-calendar" title={!memoryReady ? '请先在“设置 → 记忆与资料”中开启工作记忆' : undefined} disabled={!date || !memoryReady} onClick={onToggleCalendar}>
               <AppIcon name="calendar" />
               <span>{formatDateTrigger(date)}</span>
               {today && date === today && <span className="tl-date-today-badge">今天</span>}

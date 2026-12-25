@@ -1,6 +1,6 @@
 import {Fragment,useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
-import {RotateCcw,RotateCw,Star} from 'lucide-react';
+import {ChevronDown,ChevronUp,Play,RotateCcw,RotateCw,Search,Star,X} from 'lucide-react';
 import {kbListGraph,readSourceMediaChunk,request,type AudioSpeakerClaimResult,type AudioTranscriptUnitUpdatedResult,type DetailAvailability,type DetailSource} from '../../bridge';
 import {AudioRecordEnhancements} from '../events/AudioRecordEnhancements';
 import {VoiceEnrollment, type VoiceContext} from '../events/VoiceEnrollment';
@@ -8,8 +8,11 @@ import {
   clampAudioSeekSeconds,
   findActiveUnitForTimeMs,
   findCorrelatedUnitForBookmark,
+  findMatchingTranscriptUnits,
   formatAudioTimeMmSs,
   nextPlaybackRate,
+  splitTextForHighlight,
+  stepSearchMatchIndex,
   type AudioPlaybackRate,
 } from './audioPlaybackHelpers';
 import {formatSourceTrackPill,isAudioSourceKind,resolveUnitSpeakerBadge} from './speakerBadgeHelpers';
@@ -34,15 +37,19 @@ export function sourceTimeText(value: string) {
  return end ? sourceTimeFormat.formatRange(start, end) : sourceTimeFormat.format(start);
 }
 function timestamp(ms:number){const seconds=Math.floor(ms/1000);return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`}
-function renderInlineMd(text:string):ReactNode{
+function renderHighlightedPlain(text:string,query?:string):ReactNode{
+ if(!query||!query.trim())return text;
+ return splitTextForHighlight(text,query).map((seg,i)=>seg.hit?<mark key={i} className="source-match-mark">{seg.text}</mark>:<Fragment key={i}>{seg.text}</Fragment>);
+}
+function renderInlineMd(text:string,highlightQuery?:string):ReactNode{
  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part,idx)=>{
-  if(part.startsWith('**')&&part.endsWith('**')&&part.length>4)return <strong key={idx}>{part.slice(2,-2)}</strong>;
-  if(part.startsWith('`')&&part.endsWith('`')&&part.length>2)return <code key={idx}>{part.slice(1,-1)}</code>;
-  return <Fragment key={idx}>{part}</Fragment>;
+  if(part.startsWith('**')&&part.endsWith('**')&&part.length>4)return <strong key={idx}>{renderHighlightedPlain(part.slice(2,-2),highlightQuery)}</strong>;
+  if(part.startsWith('`')&&part.endsWith('`')&&part.length>2)return <code key={idx}>{renderHighlightedPlain(part.slice(1,-1),highlightQuery)}</code>;
+  return <Fragment key={idx}>{renderHighlightedPlain(part,highlightQuery)}</Fragment>;
  });
 }
-function FormattedSourceText({text,isMarkdown}:{text:string;isMarkdown:boolean}){
- if(!isMarkdown&&!/^(#{1,6}\s|[-*]\s+\[[ xX]\]\s)/m.test(text))return <p>{text}</p>;
+function FormattedSourceText({text,isMarkdown,highlightQuery}:{text:string;isMarkdown:boolean;highlightQuery?:string}){
+ if(!isMarkdown&&!/^(#{1,6}\s|[-*]\s+\[[ xX]\]\s)/m.test(text))return <p>{renderHighlightedPlain(text,highlightQuery)}</p>;
  const lines=text.split(/\r?\n/);
  const nodes:ReactNode[]=[];
  let listItems:ReactNode[]=[];
@@ -56,22 +63,22 @@ function FormattedSourceText({text,isMarkdown}:{text:string;isMarkdown:boolean})
   if(heading){
    flushList(`ul-${i}`);
    const level=heading[1].length;
-   nodes.push(level<=2?<h4 key={`h-${i}`} style={{margin:'10px 0 4px',fontSize:14,fontWeight:600}}>{renderInlineMd(heading[2])}</h4>:<h5 key={`h-${i}`} style={{margin:'8px 0 4px',fontSize:13,fontWeight:600}}>{renderInlineMd(heading[2])}</h5>);
+   nodes.push(level<=2?<h4 key={`h-${i}`} style={{margin:'10px 0 4px',fontSize:14,fontWeight:600}}>{renderInlineMd(heading[2],highlightQuery)}</h4>:<h5 key={`h-${i}`} style={{margin:'8px 0 4px',fontSize:13,fontWeight:600}}>{renderInlineMd(heading[2],highlightQuery)}</h5>);
    return;
   }
   const checkbox=line.match(/^[-*+]\s+\[([ xX])\]\s+(.+)$/);
   if(checkbox){
    const done=checkbox[1].toLowerCase()==='x';
-   listItems.push(<li key={`cb-${i}`} style={{listStyle:'none',marginLeft:-14,marginBottom:3}}>{done?'☑ ':'☐ '}{renderInlineMd(checkbox[2])}</li>);
+   listItems.push(<li key={`cb-${i}`} style={{listStyle:'none',marginLeft:-14,marginBottom:3}}>{done?'☑ ':'☐ '}{renderInlineMd(checkbox[2],highlightQuery)}</li>);
    return;
   }
   const bullet=line.match(/^[-*+]\s+(.+)$/);
   if(bullet){
-   listItems.push(<li key={`li-${i}`} style={{marginBottom:3}}>{renderInlineMd(bullet[1])}</li>);
+   listItems.push(<li key={`li-${i}`} style={{marginBottom:3}}>{renderInlineMd(bullet[1],highlightQuery)}</li>);
    return;
   }
   flushList(`ul-${i}`);
-  nodes.push(<p key={`p-${i}`} style={{margin:'4px 0'}}>{renderInlineMd(line)}</p>);
+  nodes.push(<p key={`p-${i}`} style={{margin:'4px 0'}}>{renderInlineMd(line,highlightQuery)}</p>);
  });
  flushList('ul-end');
  return <div className="source-unit-markdown">{nodes}</div>;
@@ -90,7 +97,10 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
  const [playbackTimeMs,setPlaybackTimeMs]=useState<number|null>(null);
  const [highlightedUnitId,setHighlightedUnitId]=useState<string|null>(null);
  const [bookmarkAddNonce,setBookmarkAddNonce]=useState(0);
+ const [transcriptQuery,setTranscriptQuery]=useState('');
+ const [activeMatchIdx,setActiveMatchIdx]=useState(0);
  const close=useRef<HTMLButtonElement>(null),audio=useRef<HTMLAudioElement>(null),generation=useRef(0);
+ const transcriptSearchRef=useRef<HTMLInputElement>(null);
  const prevFocusRef=useRef<HTMLElement|null>(null);
  const pendingSeekMsRef=useRef<number|null>(null);
  const unitRefs=useRef<Map<string,HTMLElement>>(new Map());
@@ -110,7 +120,7 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
  useEffect(()=>{
   setMedia(null);setBusy(false);setLoadProgress(null);setFailure('');setZoom(false);
   setClaimingUnitId(null);setEditingUnitId(null);setClaimedMap({});setEditedTextMap({});
-  setPlaybackTimeMs(null);setHighlightedUnitId(null);pendingSeekMsRef.current=null;
+  setPlaybackTimeMs(null);setHighlightedUnitId(null);setTranscriptQuery('');setActiveMatchIdx(0);pendingSeekMsRef.current=null;
   generation.current++;
  },[sourceStableId]);
  useEffect(()=>{setClaimedMap({});setEditedTextMap({});},[source]);
@@ -143,12 +153,14 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
    if(e.key==='Escape'&&!reviewOpen&&!voice&&!claimingUnitId&&!editingUnitId&&!audioInlineOpen){
     e.preventDefault();
     e.stopPropagation();
-    if(zoom)setZoom(false);else handleClose();
+    if(zoom){setZoom(false);return}
+    if(transcriptQuery){setTranscriptQuery('');setActiveMatchIdx(0);return}
+    handleClose();
    }
   };
   document.addEventListener('keydown',key,true);
   return()=>document.removeEventListener('keydown',key,true);
- },[handleClose,zoom,reviewOpen,voice,claimingUnitId,editingUnitId,audioInlineOpen]);
+ },[handleClose,zoom,reviewOpen,voice,claimingUnitId,editingUnitId,audioInlineOpen,transcriptQuery]);
  async function load(){
   if(!source.media_handle||busy)return;
   setBusy(true);setFailure('');setLoadProgress(audioSource?0:null);
@@ -205,6 +217,15 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
   ()=>(audioSource&&playbackTimeMs!==null?findActiveUnitForTimeMs(dedupedUnits,playbackTimeMs):null),
   [audioSource,playbackTimeMs,dedupedUnits],
  );
+ const transcriptMatches=useMemo(
+  ()=>findMatchingTranscriptUnits(
+   dedupedUnits.map(u=>({id:u.id,start_ms:u.start_ms,end_ms:u.end_ms,text:editedTextMap[u.id]??u.text})),
+   transcriptQuery,
+  ),
+  [dedupedUnits,editedTextMap,transcriptQuery],
+ );
+ const safeMatchIdx=transcriptMatches.length>0?Math.min(activeMatchIdx,transcriptMatches.length-1):0;
+ const activeSearchMatch=transcriptMatches[safeMatchIdx]??null;
  const scrollUnitIntoView=useCallback((unitId:string|null)=>{
   if(!unitId)return;
   const el=unitRefs.current.get(unitId);
@@ -212,6 +233,14 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
   const reduced=typeof window!=='undefined'&&window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   el.scrollIntoView({behavior:reduced?'auto':'smooth',block:'nearest'});
  },[]);
+ useEffect(()=>{
+  setActiveMatchIdx(0);
+ },[transcriptQuery]);
+ useEffect(()=>{
+  if(activeSearchMatch?.unitId){
+   scrollUnitIntoView(activeSearchMatch.unitId);
+  }
+ },[activeSearchMatch?.unitId,safeMatchIdx,scrollUnitIntoView]);
  const seekAudioToMs=useCallback((offsetMs:number)=>{
   const matchedId=findCorrelatedUnitForBookmark(dedupedUnits,offsetMs);
   if(matchedId){
@@ -239,6 +268,19 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
   appliedInitialSeekRef.current=key;
   seekAudioToMs(initialSeekMs);
  },[initialSeekMs,audioSource,sourceStableId,seekAudioToMs]);
+ const stepTranscriptMatch=useCallback((direction:'next'|'prev',seekIfAudio=false)=>{
+  if(!transcriptMatches.length)return;
+  const nextIdx=stepSearchMatchIndex(safeMatchIdx,transcriptMatches.length,direction);
+  setActiveMatchIdx(nextIdx);
+  const hit=transcriptMatches[nextIdx];
+  if(hit){
+   setHighlightedUnitId(hit.unitId);
+   scrollUnitIntoView(hit.unitId);
+   if(seekIfAudio&&audioSource&&hit.start_ms!==null){
+    seekAudioToMs(hit.start_ms);
+   }
+  }
+ },[transcriptMatches,safeMatchIdx,scrollUnitIntoView,audioSource,seekAudioToMs]);
  function nudgeAudio(deltaSeconds:number){
   const el=audio.current;
   if(!el)return;
@@ -260,7 +302,7 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
   setEditedTextMap(prev=>({...prev,[unitId]:res.text}));
   await notifyMutated?.();
  }
- return createPortal(<div className="source-drawer-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)handleClose()}}><aside className="source-drawer" aria-label="来源详情"><header><div><div className="source-header-eyebrow-row"><span className="eyebrow">来源依据</span>{trackPill&&<span className="source-track-pill" data-track={trackPill.tone}>{trackPill.text}</span>}</div><h3>{source.label}</h3></div><button type="button" ref={close} onClick={handleClose} aria-label="关闭来源详情">×</button></header>
+ return createPortal(<div className="source-drawer-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)handleClose()}}><aside className="source-drawer" role="dialog" aria-modal="true" aria-label="来源详情"><header><div><div className="source-header-eyebrow-row"><span className="eyebrow">来源依据</span>{trackPill&&<span className="source-track-pill" data-track={trackPill.tone}>{trackPill.text}</span>}</div><h3>{source.label}</h3></div><button type="button" ref={close} onClick={handleClose} aria-label="关闭来源详情">×</button></header>
  <p className="source-time">{sourceTimeText(source.original_time)}</p>
  <dl className="availability-list">{audioSource&&<><dt>原音</dt><dd>{availabilityText(source.availability.raw)}</dd><dt>转录</dt><dd>{availabilityText(source.availability.transcript)}</dd></>}{imageSource&&<><dt>截图</dt><dd>{availabilityText(source.availability.image)}</dd><dt>保留文字</dt><dd>{availabilityText(source.availability.excerpt)}</dd></>}{!audioSource&&!imageSource&&<><dt>原件</dt><dd>{availabilityText(source.availability.raw)}</dd><dt>保留摘录</dt><dd>{availabilityText(source.availability.excerpt)}</dd></>}</dl>
  {source.media_handle&&<button type="button" className="evidence-action" disabled={busy} onClick={load}>{busy?(audioSource?formatAudioLoadLabel(loadProgress):'正在核验来源'):imageSource?'查看截图':'读取原音'}</button>}
@@ -339,6 +381,69 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
  )}
  {media&&imageSource&&<button type="button" className="keyframe" onClick={()=>setZoom(true)} aria-label="放大截图"><img src={media} alt={`${source.label}，已核验的保留截图`}/></button>}
  {hasHotwordInfo&&<details className="source-hotword-box"><summary><span>热词纠偏记录{replacements.length?` · ${replacements.length} 处`:''}</span><small>{source.raw_asr_text?'含原始识别文本':'查看纠偏明细'}</small></summary><div className="source-hotword-body">{replacements.length>0&&<ul className="source-hotword-chips" aria-label="热词替换项">{replacements.map((r,idx)=><li key={`${r.unit_index}-${r.start_char}-${idx}`} className="source-hotword-chip" title={r.reason||undefined}><del>{r.from}</del><span aria-hidden="true">→</span><ins>{r.to}</ins></li>)}</ul>}{source.raw_asr_text&&<div className="source-raw-asr"><span className="source-raw-asr-label">原始识别文本</span><p>{source.raw_asr_text}</p></div>}</div></details>}
+ {dedupedUnits.length>0&&(
+  <div className="source-transcript-search" data-testid="source-transcript-search">
+   <Search size={13} strokeWidth={1.9} className="source-transcript-search-icon" aria-hidden="true"/>
+   <input
+    ref={transcriptSearchRef}
+    type="search"
+    className="source-transcript-search-input"
+    data-testid="source-transcript-search-input"
+    aria-label="在转录与原文中搜索关键词"
+    placeholder={audioSource?'搜索原话关键词… (Enter 跳听下一处)':'搜索原文关键词… (Enter 下一处)'}
+    value={transcriptQuery}
+    onChange={e=>setTranscriptQuery(e.target.value)}
+    onKeyDown={e=>{
+     if(e.nativeEvent.isComposing||e.keyCode===229)return;
+     if(e.key==='Enter'){
+      e.preventDefault();
+      if(transcriptMatches.length===1&&audioSource&&transcriptMatches[0].start_ms!==null){
+       seekAudioToMs(transcriptMatches[0].start_ms);
+      }else{
+       stepTranscriptMatch(e.shiftKey?'prev':'next',audioSource);
+      }
+     }else if(e.key==='Escape'&&transcriptQuery){
+      e.preventDefault();
+      e.stopPropagation();
+      setTranscriptQuery('');
+      setActiveMatchIdx(0);
+     }
+    }}
+   />
+   {transcriptQuery.trim()&&(
+    <div className="source-transcript-search-nav">
+     <span className={`source-transcript-match-count${transcriptMatches.length===0?' is-empty':''}`} data-testid="source-transcript-match-count">
+      {transcriptMatches.length>0?`${safeMatchIdx+1}/${transcriptMatches.length}`:'0 处'}
+     </span>
+     {transcriptMatches.length>1&&(
+      <>
+       <button type="button" className="source-transcript-nav-btn" aria-label="上一处匹配" title="上一处 (Shift+Enter)" onClick={()=>stepTranscriptMatch('prev',false)}>
+        <ChevronUp size={13} strokeWidth={2} aria-hidden="true"/>
+       </button>
+       <button type="button" className="source-transcript-nav-btn" aria-label="下一处匹配" title="下一处 (Enter)" onClick={()=>stepTranscriptMatch('next',false)}>
+        <ChevronDown size={13} strokeWidth={2} aria-hidden="true"/>
+       </button>
+      </>
+     )}
+     {audioSource&&(media||source.media_handle)&&activeSearchMatch&&activeSearchMatch.start_ms!==null&&(
+      <button
+       type="button"
+       className="source-transcript-jump-btn"
+       data-testid="source-transcript-jump-audio-btn"
+       title={`跳至 ${timestamp(activeSearchMatch.start_ms)} 回听当前匹配`}
+       onClick={()=>seekAudioToMs(activeSearchMatch.start_ms!)}
+      >
+       <Play size={10.5} strokeWidth={2.2} aria-hidden="true"/>
+       <span>跳听 {timestamp(activeSearchMatch.start_ms)}</span>
+      </button>
+     )}
+     <button type="button" className="source-transcript-nav-btn" aria-label="清空原话搜索" title="清空 (Esc)" onClick={()=>{setTranscriptQuery('');setActiveMatchIdx(0);transcriptSearchRef.current?.focus()}}>
+      <X size={12.5} strokeWidth={2} aria-hidden="true"/>
+     </button>
+    </div>
+   )}
+  </div>
+ )}
  <div className="source-units">{dedupedUnits.map(u=>{
    const segmentKey=u.speaker_review_key;
    const overrideName=claimedMap[u.id]??(u.speaker_cluster_id?claimedMap[`cluster:${u.speaker_cluster_id}`]:undefined);
@@ -349,9 +454,10 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
    const isEditing=editingUnitId===u.id;
    const isPlayingUnit=activeUnitId===u.id;
    const isBookmarkHit=highlightedUnitId===u.id;
+   const isSearchHit=Boolean(activeSearchMatch&&activeSearchMatch.unitId===u.id);
    const unitText=editedTextMap[u.id]??u.text;
    return <section
-     className={`source-unit${isPlayingUnit?' is-playing':''}${isBookmarkHit?' is-bookmark-hit':''}`}
+     className={`source-unit${isPlayingUnit?' is-playing':''}${isBookmarkHit?' is-bookmark-hit':''}${isSearchHit?' is-search-hit':''}`}
      key={u.id}
      ref={node=>{if(node)unitRefs.current.set(u.id,node);else unitRefs.current.delete(u.id)}}
    >
@@ -379,8 +485,8 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
          onCancel={()=>setEditingUnitId(null)}
          onSaved={res=>handleUnitEdited(u.id,res)}
        />
-       :<FormattedSourceText text={unitText} isMarkdown={isMarkdown}/>}
-     {audioSource&&media&&u.start_ms!==null&&<button type="button" className="evidence-action" onClick={()=>seekAudioToMs(u.start_ms!)}>从此片段回听</button>}
+       :<FormattedSourceText text={unitText} isMarkdown={isMarkdown} highlightQuery={transcriptQuery}/>}
+     {audioSource&&u.start_ms!==null&&(media||source.media_handle)&&<button type="button" className="evidence-action" onClick={()=>seekAudioToMs(u.start_ms!)}>从此片段回听</button>}
      {!canClaim&&segmentKey&&onReviewSpeaker&&<button type="button" className="evidence-action" onClick={()=>{audio.current?.pause();onReviewSpeaker(segmentKey,u.label)}}>{u.speaker?'修改发言人':'确认发言人'}</button>}
      {segmentKey&&voiceContext&&u.identity_status==='user_confirmed'&&source.availability.raw?.state==='available'&&<button type="button" className="evidence-action" onClick={()=>{audio.current?.pause();setVoice({selection:voiceContext,segmentKey})}}>登记这段声音</button>}
    </section>})}{!dedupedUnits.length&&<p className="muted">当前没有可读取的保留文字。</p>}{source.truncated&&<p className="muted">当前显示选定片段的部分文字，请按片段核对完整来源。</p>}</div>

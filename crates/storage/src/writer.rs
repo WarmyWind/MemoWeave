@@ -542,6 +542,9 @@ impl Storage {
         tx.execute("INSERT INTO sto_commands(command_key,owner,input_hash,memory_seq,result_json,policy_epoch,deletion_epoch) VALUES(?1,?2,?3,?4,?5,?6,?7)",rusqlite::params![spec.idempotency_key,owner,spec.input_hash,seq,result.to_string(),spec.epochs.policy as i64,spec.epochs.deletion as i64])?;
         failpoint("before_commit");
         tx.commit()?;
+        self.shared
+            .committed_memory_seq
+            .store(seq.max(0) as u64, Ordering::Release);
         match priority {
             WritePriority::Interactive => {
                 self.shared

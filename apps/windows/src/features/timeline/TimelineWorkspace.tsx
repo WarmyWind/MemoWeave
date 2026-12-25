@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Archive, ArchiveRestore, Calendar, CheckCircle2, CheckSquare, ChevronDown, Clock, Edit3, FileText, Flag,
   FolderKanban, FolderPlus, Image as ImageIcon, MessageSquareQuote, Mic, Monitor, Plus, Scale,
@@ -24,6 +24,11 @@ import {
   type KbTimelineEntry,
   type KbTimelineSnapshot,
 } from '../../bridge';
+import {
+  computeCardScrollTopForIndex,
+  shouldRestoreTimelineScroll,
+  type TimelineViewSnapshot,
+} from '../../app/navigationTrailHelpers';
 import { UiPopover } from '../../components/ui/Popover';
 import { VirtualList } from '../../components/VirtualList';
 import { subscribeStateChange } from '../../lib/useEventSync';
@@ -36,10 +41,12 @@ import { KbTimelineEntryModal } from './KbTimelineEntryModal';
 import { DailyPulseStrip } from './DailyPulseStrip';
 import {
   computeDesktopDailyPulse,
+  computeWeeklyPulseSummary,
   filterEntriesByPulseFocus,
   isLegacyCommitmentIpcFallbackError,
   MODALITY_LABEL_BY_KIND,
   type DailyPulseModalityKind,
+  type DailyPulseWindow,
 } from './dailyPulseHelpers';
 import { PostMeetingSummariesBanner } from './PostMeetingSummariesBanner';
 import {
@@ -185,6 +192,11 @@ function nativeToEntry(item: Item, date: string): KbTimelineEntry {
   };
 }
 
+export interface TimelineFocusRequest {
+  nonce: number;
+  mode: 'commitments' | 'weekly';
+}
+
 export interface TimelineWorkspaceProps {
   date: string;
   today: string;
@@ -196,6 +208,12 @@ export interface TimelineWorkspaceProps {
   nativeNext: string | null;
   nativeCoverage: string;
   targetEventId: string | null;
+  targetEventNonce?: number;
+  targetEventArchived?: boolean;
+  timelineFocusRequest?: TimelineFocusRequest | null;
+  onConsumeFocusRequest?: () => void;
+  initialViewState?: TimelineViewSnapshot | null;
+  onViewStateChange?: (snapshot: TimelineViewSnapshot) => void;
   restrictionRevision: number;
   refreshRevision: number;
   onLoadMoreNative: () => void;
@@ -223,6 +241,12 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     nativeNext,
     nativeCoverage,
     targetEventId,
+    targetEventNonce = 0,
+    targetEventArchived = false,
+    timelineFocusRequest = null,
+    onConsumeFocusRequest,
+    initialViewState = null,
+    onViewStateChange,
     restrictionRevision,
     refreshRevision,
     onLoadMoreNative,
@@ -238,27 +262,58 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     onOpenAudioAttribution,
   } = props;
 
+  const hasFreshTargetOnMount = Boolean(targetEventId && targetEventNonce > 0);
+  const canInitFromSnapshot = Boolean(
+    initialViewState &&
+    !hasFreshTargetOnMount &&
+    !timelineFocusRequest &&
+    (initialViewState.allDatesMode || !date || initialViewState.date === date),
+  );
   const [snapshot, setSnapshot] = useState<KbTimelineSnapshot | null>(null);
   const [digestView, setDigestView] = useState<KbDailyDigestView | null>(null);
+  const [weeklyDigest, setWeeklyDigest] = useState<KbDailyDigestView | null>(null);
+  const [weeklyLoading, setWeeklyLoading] = useState(false);
+  const [pulseWindow, setPulseWindow] = useState<DailyPulseWindow>(() =>
+    timelineFocusRequest?.mode === 'weekly' ? '7d' : '1d',
+  );
   const [globalCommitments, setGlobalCommitments] = useState<KbOpenCommitmentsView | null>(null);
   const [loading, setLoading] = useState(false);
-  const [sourceFilter, setSourceFilter] = useState<string>('all');
-  const [archiveMode, setArchiveMode] = useState<KbArchiveMode>('active');
-  const [projectFilter, setProjectFilter] = useState('');
-  const [personFilter, setPersonFilter] = useState('');
-  const [queryText, setQueryText] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [allDatesMode, setAllDatesMode] = useState(false);
-  const [todoFocusOnly, setTodoFocusOnly] = useState(false);
-  const [modalityFocus, setModalityFocus] = useState<DailyPulseModalityKind | null>(null);
+  const [sourceFilter, setSourceFilter] = useState<string>(() => (canInitFromSnapshot && initialViewState ? initialViewState.sourceFilter : 'all'));
+  const [archiveMode, setArchiveMode] = useState<KbArchiveMode>(() =>
+    hasFreshTargetOnMount
+      ? (targetEventArchived ? 'archived' : 'active')
+      : (canInitFromSnapshot && initialViewState ? initialViewState.archiveMode : 'active'),
+  );
+  const [projectFilter, setProjectFilter] = useState(() => (canInitFromSnapshot && initialViewState ? initialViewState.projectFilter : ''));
+  const [personFilter, setPersonFilter] = useState(() => (canInitFromSnapshot && initialViewState ? initialViewState.personFilter : ''));
+  const [queryText, setQueryText] = useState(() => (canInitFromSnapshot && initialViewState ? initialViewState.queryText : ''));
+  const [debouncedQuery, setDebouncedQuery] = useState(() => (canInitFromSnapshot && initialViewState ? initialViewState.queryText.trim() : ''));
+  const [allDatesMode, setAllDatesMode] = useState(() =>
+    timelineFocusRequest?.mode === 'commitments'
+      ? true
+      : (canInitFromSnapshot && initialViewState ? initialViewState.allDatesMode : false),
+  );
+  const [todoFocusOnly, setTodoFocusOnly] = useState(() =>
+    timelineFocusRequest?.mode === 'commitments'
+      ? true
+      : (canInitFromSnapshot && initialViewState ? initialViewState.todoFocusOnly : false),
+  );
+  const [modalityFocus, setModalityFocus] = useState<DailyPulseModalityKind | null>(() =>
+    canInitFromSnapshot && initialViewState
+      ? (initialViewState.modalityFocus as DailyPulseModalityKind | null)
+      : null,
+  );
   const [pulseCollapsed, setPulseCollapsed] = useState(() => {
+    if (timelineFocusRequest?.mode === 'weekly') return false;
     try {
       return window.sessionStorage.getItem('mw.dailyPulseCollapsed') === '1';
     } catch {
       return false;
     }
   });
-  const [selectedId, setSelectedId] = useState<string | null>(targetEventId);
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    targetEventId ?? (canInitFromSnapshot && initialViewState ? initialViewState.selectedId : null),
+  );
   const [localRev, setLocalRev] = useState(0);
 
   const [entryModalOpen, setEntryModalOpen] = useState(false);
@@ -274,8 +329,18 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   const [quickBusy, setQuickBusy] = useState(false);
 
   const gen = useRef(0);
+  const weeklyGenRef = useRef(0);
+  const lastFocusNonceRef = useRef(0);
   const eventListRef = useRef<HTMLDivElement>(null);
   const quickInputRef = useRef<HTMLInputElement>(null);
+  const scrollRestoredRef = useRef(false);
+  const initialJumpKey = hasFreshTargetOnMount && targetEventId ? `${targetEventId}:${targetEventNonce}:${targetEventArchived ? 1 : 0}` : null;
+  const lastScrolledTargetKeyRef = useRef<string | null>(null);
+  const lastHandledJumpKeyRef = useRef<string | null>(initialJumpKey);
+  const appliedTargetKeyRef = useRef<string | null>(null);
+  const latestScrollTopRef = useRef(canInitFromSnapshot && initialViewState ? initialViewState.scrollTop : 0);
+  const onViewStateChangeRef = useRef(onViewStateChange);
+  onViewStateChangeRef.current = onViewStateChange;
   const triggerReload = useCallback(() => setLocalRev(n => n + 1), []);
 
   useEffect(() => {
@@ -284,8 +349,81 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   }, [queryText]);
 
   useEffect(() => {
-    if (targetEventId) setSelectedId(targetEventId);
-  }, [targetEventId]);
+    if (!timelineFocusRequest || timelineFocusRequest.nonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = timelineFocusRequest.nonce;
+    if (timelineFocusRequest.mode === 'commitments') {
+      setArchiveMode('active');
+      setSourceFilter('all');
+      setProjectFilter('');
+      setPersonFilter('');
+      setQueryText('');
+      setDebouncedQuery('');
+      setModalityFocus(null);
+      setAllDatesMode(true);
+      setTodoFocusOnly(true);
+      setPulseWindow('1d');
+    } else if (timelineFocusRequest.mode === 'weekly') {
+      setArchiveMode('active');
+      setTodoFocusOnly(false);
+      setModalityFocus(null);
+      setPulseWindow('7d');
+      setPulseCollapsed(false);
+      try {
+        window.sessionStorage.setItem('mw.dailyPulseCollapsed', '0');
+      } catch {
+        // non-fatal
+      }
+    }
+    onConsumeFocusRequest?.();
+  }, [timelineFocusRequest, onConsumeFocusRequest]);
+
+  useEffect(() => {
+    if (!memoryReady || pulseWindow !== '7d' || archiveMode === 'archived') {
+      setWeeklyLoading(false);
+      return;
+    }
+    const ticket = ++weeklyGenRef.current;
+    setWeeklyLoading(true);
+    let active = true;
+    void kbGetDailyDigest({ date: date || null, days: 7, limit: 50 })
+      .then(dig => {
+        if (active && ticket === weeklyGenRef.current) {
+          setWeeklyDigest(dig);
+        }
+      })
+      .catch(() => {
+        // Non-fatal fallback: computeWeeklyPulseSummary gracefully degrades using dailyPulse
+        if (active && ticket === weeklyGenRef.current) {
+          setWeeklyDigest(null);
+        }
+      })
+      .finally(() => {
+        if (active && ticket === weeklyGenRef.current) {
+          setWeeklyLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [memoryReady, pulseWindow, archiveMode, date, refreshRevision, localRev]);
+
+  useEffect(() => {
+    if (!targetEventId) return;
+    setSelectedId(targetEventId);
+    const jumpKey = `${targetEventId}:${targetEventNonce}:${targetEventArchived ? 1 : 0}`;
+    if (targetEventNonce > 0 && jumpKey !== lastHandledJumpKeyRef.current) {
+      lastHandledJumpKeyRef.current = jumpKey;
+      setSourceFilter('all');
+      setProjectFilter('');
+      setPersonFilter('');
+      setQueryText('');
+      setDebouncedQuery('');
+      setAllDatesMode(false);
+      setTodoFocusOnly(false);
+      setModalityFocus(null);
+      setArchiveMode(targetEventArchived ? 'archived' : 'active');
+    }
+  }, [targetEventId, targetEventNonce, targetEventArchived]);
 
   useEffect(() => {
     setDeleteDialogEntry(null);
@@ -435,6 +573,21 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     [entries, date, today, effectiveAllDates, archiveMode, personLabelById, digestView, globalCommitments],
   );
 
+  const activePulse = useMemo(
+    () =>
+      pulseWindow === '7d'
+        ? computeWeeklyPulseSummary({
+            weeklyDigest,
+            fallbackPulse: dailyPulse,
+            globalCommitments,
+            archiveMode,
+            date,
+            today,
+          })
+        : dailyPulse,
+    [pulseWindow, weeklyDigest, dailyPulse, globalCommitments, archiveMode, date, today],
+  );
+
   useEffect(() => {
     if (!loading && modalityFocus && entries.length > 0 && !dailyPulse.modalities.some(m => m.kind === modalityFocus)) {
       setModalityFocus(null);
@@ -458,6 +611,38 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     });
   }, []);
 
+  const scrollEntryIntoView = useCallback((entryId: string, smooth: boolean) => {
+    const container = eventListRef.current;
+    if (!container) return;
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const domRow = container.querySelector<HTMLElement>(`[data-event="${CSS.escape(entryId)}"]`);
+    if (domRow) {
+      domRow.scrollIntoView({ behavior: smooth && !reduced ? 'smooth' : 'auto', block: 'nearest' });
+      return;
+    }
+    const idx = visibleEntries.findIndex(e => e.id === entryId);
+    if (idx < 0) return;
+    const track = container.querySelector<HTMLElement>('.tl-stream-track');
+    const listOffsetTop = track
+      ? Math.max(0, track.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop)
+      : 0;
+    const nextTop = computeCardScrollTopForIndex({
+      index: idx,
+      estimatedItemHeight: 108,
+      gap: 6,
+      listOffsetTop,
+      currentScrollTop: container.scrollTop,
+      viewportHeight: container.clientHeight || 600,
+    });
+    if (nextTop !== null) {
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: nextTop, behavior: smooth && !reduced ? 'smooth' : 'auto' });
+      } else {
+        container.scrollTop = nextTop;
+      }
+    }
+  }, [visibleEntries]);
+
   // Smooth keyboard browsing in Timeline: ArrowUp/Down (or J/K) steps records, N focuses quick-capture
   useEffect(() => {
     if (!memoryReady || entryModalOpen || deleteDialogEntry) return;
@@ -475,27 +660,86 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
       if (!visibleEntries.length) return;
       if (e.key === 'ArrowDown' || lower === 'j') {
         e.preventDefault();
-        setSelectedId(cur => stepTimelineSelection(visibleEntries, cur, 'next'));
+        const nextId = stepTimelineSelection(visibleEntries, selectedId, 'next');
+        setSelectedId(nextId);
+        if (nextId) scrollEntryIntoView(nextId, true);
       } else if (e.key === 'ArrowUp' || lower === 'k') {
         e.preventDefault();
-        setSelectedId(cur => stepTimelineSelection(visibleEntries, cur, 'prev'));
+        const nextId = stepTimelineSelection(visibleEntries, selectedId, 'prev');
+        setSelectedId(nextId);
+        if (nextId) scrollEntryIntoView(nextId, true);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [memoryReady, entryModalOpen, deleteDialogEntry, visibleEntries]);
+  }, [memoryReady, entryModalOpen, deleteDialogEntry, visibleEntries, selectedId, scrollEntryIntoView]);
 
   useEffect(() => {
     if (!visibleEntries.length) {
       setSelectedId(null);
       return;
     }
+    const targetKey = targetEventId ? `${targetEventId}:${targetEventNonce}:${targetEventArchived ? 1 : 0}` : null;
+    const hasPendingTarget = Boolean(targetEventId && targetKey && appliedTargetKeyRef.current !== targetKey);
+    if (hasPendingTarget && targetEventId && visibleEntries.some(e => e.id === targetEventId)) {
+      appliedTargetKeyRef.current = targetKey;
+      setSelectedId(targetEventId);
+      return;
+    }
     setSelectedId(prev => {
-      if (targetEventId && visibleEntries.some(e => e.id === targetEventId)) return targetEventId;
       if (prev && visibleEntries.some(e => e.id === prev)) return prev;
       return visibleEntries[0].id;
     });
-  }, [visibleEntries, targetEventId]);
+  }, [visibleEntries, targetEventId, targetEventNonce, targetEventArchived]);
+
+  useLayoutEffect(() => {
+    if (!visibleEntries.length) return;
+    const targetKey = targetEventId && targetEventNonce > 0 ? `${targetEventId}:${targetEventNonce}:${targetEventArchived ? 1 : 0}` : null;
+    if (targetEventId && targetKey && targetKey !== lastScrolledTargetKeyRef.current && visibleEntries.some(e => e.id === targetEventId)) {
+      lastScrolledTargetKeyRef.current = targetKey;
+      scrollRestoredRef.current = true;
+      scrollEntryIntoView(targetEventId, false);
+      return;
+    }
+    if (!scrollRestoredRef.current && shouldRestoreTimelineScroll(initialViewState, date, hasFreshTargetOnMount)) {
+      const container = eventListRef.current;
+      if (container && initialViewState) {
+        container.scrollTop = initialViewState.scrollTop;
+        latestScrollTopRef.current = initialViewState.scrollTop;
+        scrollRestoredRef.current = true;
+      }
+    }
+  }, [visibleEntries, targetEventId, targetEventNonce, targetEventArchived, scrollEntryIntoView, initialViewState, date, hasFreshTargetOnMount]);
+
+  useEffect(() => {
+    const syncState = () => {
+      onViewStateChangeRef.current?.({
+        date,
+        scrollTop: eventListRef.current?.scrollTop ?? latestScrollTopRef.current,
+        selectedId,
+        sourceFilter,
+        archiveMode,
+        projectFilter,
+        personFilter,
+        queryText,
+        allDatesMode,
+        todoFocusOnly,
+        modalityFocus,
+      });
+    };
+    syncState();
+    const container = eventListRef.current;
+    const onScroll = () => {
+      if (!container) return;
+      latestScrollTopRef.current = container.scrollTop;
+      syncState();
+    };
+    container?.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      container?.removeEventListener('scroll', onScroll);
+      syncState();
+    };
+  }, [date, selectedId, sourceFilter, archiveMode, projectFilter, personFilter, queryText, allDatesMode, todoFocusOnly, modalityFocus, visibleEntries.length]);
 
   const selectedEntry = useMemo(
     () => visibleEntries.find(e => e.id === selectedId) ?? null,
@@ -939,11 +1183,22 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
       />
 
       <DailyPulseStrip
-        pulse={dailyPulse}
+        pulse={activePulse}
+        date={date}
+        entries={entries}
         collapsed={pulseCollapsed}
         todoFocusOnly={todoFocusOnly}
         modalityFocus={modalityFocus}
         busy={busy}
+        pulseWindow={pulseWindow}
+        weeklyLoading={weeklyLoading}
+        weeklyDigest={weeklyDigest}
+        onChangePulseWindow={next => {
+          setPulseWindow(next);
+          if (next === '7d') {
+            setPulseCollapsed(false);
+          }
+        }}
         onToggleCollapse={handleTogglePulseCollapse}
         onToggleTodoFocus={() => {
           setModalityFocus(null);
@@ -953,6 +1208,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
           setArchiveMode('active');
           setSourceFilter('all');
           setModalityFocus(null);
+          setPulseWindow('1d');
           setAllDatesMode(true);
           setTodoFocusOnly(true);
         }}

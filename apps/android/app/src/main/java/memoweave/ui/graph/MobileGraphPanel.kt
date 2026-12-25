@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -45,15 +46,19 @@ import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileTimelineItem
 import memoweave.syncwire.TimelineDay
 import memoweave.ui.LocalSearchMatch
+import memoweave.ui.OfflineProjectFilter
+import memoweave.ui.OfflineProjectFilterStrip
 import memoweave.ui.buildHighlightedSearchText
 import memoweave.ui.rankGraphNodesForSearch
 import memoweave.ui.tokenizeLocalSearchQuery
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
+import memoweave.ui.timeline.FormattedSharePayload
 import memoweave.ui.timeline.QuickCaptureDraftRepository
 import memoweave.ui.timeline.TimelineDetailSheet
 import memoweave.ui.timeline.TimelineDetailTarget
 import memoweave.ui.timeline.TimelineEntryEditorSheet
+import memoweave.ui.timeline.launchAndroidShareSheet
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -63,9 +68,11 @@ fun MobileGraphPanel(
     context: Context,
     selectedDate: LocalDate,
     modifier: Modifier = Modifier,
+    scrollToTopTick: Int = 0,
 ) {
     val colors = MemoWeaveTheme.colors
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val kbStore = remember(context) { MobileKbRepository.get(context) }
     val kbState by kbStore.state.collectAsState()
     val sync by PhoneSyncView.state.collectAsState()
@@ -73,6 +80,7 @@ fun MobileGraphPanel(
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedKind by remember { mutableStateOf("all") }
+    var selectedProjectKey by remember { mutableStateOf<String?>(null) }
     var showArchived by remember { mutableStateOf(false) }
     var userPullRefreshing by remember { mutableStateOf(false) }
     var curating by remember { mutableStateOf(false) }
@@ -93,10 +101,24 @@ fun MobileGraphPanel(
         }
     }
 
+    LaunchedEffect(scrollToTopTick) {
+        if (scrollToTopTick > 0) {
+            listState.animateScrollToItem(0)
+        }
+    }
+
     fun showToast(msg: String) {
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+        }
+    }
+
+    fun shareFormattedPayload(payload: FormattedSharePayload) {
+        if (!launchAndroidShareSheet(context, payload)) {
+            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cb?.setPrimaryClip(ClipData.newPlainText(payload.subject, payload.text))
+            showToast("未能打开系统分享，已复制到剪贴板")
         }
     }
 
@@ -205,8 +227,15 @@ fun MobileGraphPanel(
     }
     val searchTokens = remember(searchQuery) { tokenizeLocalSearchQuery(searchQuery) }
     val q = searchQuery.trim().lowercase()
-    val rankedNodes = remember(kbState.nodes, selectedKind, showArchived, searchQuery) {
-        rankGraphNodesForSearch(kbState.nodes, selectedKind, showArchived, searchQuery)
+    val topProjects = remember(kbState.timelineEntries, kbState.nodes) {
+        OfflineProjectFilter.extractTopSyncedProjects(kbState.timelineEntries, kbState.nodes)
+    }
+    val activeProject = remember(topProjects, selectedProjectKey, showArchived) {
+        if (showArchived) null else topProjects.firstOrNull { it.key == selectedProjectKey }
+    }
+    val rankedNodes = remember(kbState.nodes, kbState.edges, selectedKind, showArchived, searchQuery, activeProject) {
+        val base = rankGraphNodesForSearch(kbState.nodes, selectedKind, showArchived, searchQuery)
+        OfflineProjectFilter.filterGraphNodesByProject(base, kbState.nodes, kbState.edges, activeProject)
     }
     val filteredNodes = remember(rankedNodes) { rankedNodes.map { it.first } }
 
@@ -284,6 +313,7 @@ fun MobileGraphPanel(
                 showToast("已复制到剪贴板")
             },
             onAddFollowupNote = { _, _ -> },
+            onSharePayload = ::shareFormattedPayload,
             onDismiss = { activeTimelineDetailItem = null },
             allNodes = kbState.nodes,
             onSelectGraphNode = { nextNode ->
@@ -352,6 +382,7 @@ fun MobileGraphPanel(
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -506,6 +537,16 @@ fun MobileGraphPanel(
                     }
                 }
 
+                if (!showArchived && topProjects.isNotEmpty()) {
+                    item(key = "graph-projects") {
+                        OfflineProjectFilterStrip(
+                            projects = topProjects,
+                            selectedProjectKey = selectedProjectKey,
+                            onSelectProject = { next -> selectedProjectKey = next?.key },
+                        )
+                    }
+                }
+
                 if (!showArchived) {
                     item(key = "graph-actions") {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -600,6 +641,7 @@ fun MobileGraphPanel(
                                     when {
                                         showArchived -> "暂无已归档节点"
                                         q.isNotEmpty() -> "未找到匹配「$searchQuery」的节点"
+                                        activeProject != null -> "项目「${activeProject.label}」暂无匹配节点"
                                         selectedKind != "all" -> "暂无该类型节点"
                                         else -> "知识图谱待同步或新建"
                                     },
@@ -609,6 +651,7 @@ fun MobileGraphPanel(
                                     when {
                                         showArchived -> "归档的历史项目或已结项知识会收纳在此，随时可恢复为活跃节点。"
                                         q.isNotEmpty() -> "换个关键词或别名试试，也可清空搜索浏览全部节点。"
+                                        activeProject != null -> "可切回「全部项目」或切换实体类型浏览更多关联知识。"
                                         selectedKind != "all" -> "可切换至「全部」浏览其他节点，或点击上方「+ 新建节点」添加。"
                                         sync.paired -> "下拉即可从电脑同步项目、人物、决策与关系网络，或点击上方「+ 新建节点」添加。"
                                         else -> "点击上方「+ 新建节点」即可建立项目、人物或决策节点，配对电脑后自动双向同步。"
@@ -619,7 +662,7 @@ fun MobileGraphPanel(
                                 when {
                                     showArchived -> {
                                         OutlinedButton(
-                                            onClick = { showArchived = false; selectedKind = "all"; searchQuery = "" },
+                                            onClick = { showArchived = false; selectedKind = "all"; selectedProjectKey = null; searchQuery = "" },
                                             shape = RoundedCornerShape(10.dp),
                                         ) { Text("查看活跃节点") }
                                     }
@@ -628,6 +671,12 @@ fun MobileGraphPanel(
                                             onClick = { searchQuery = "" },
                                             shape = RoundedCornerShape(10.dp),
                                         ) { Text("清除搜索") }
+                                    }
+                                    activeProject != null -> {
+                                        OutlinedButton(
+                                            onClick = { selectedProjectKey = null },
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("查看全部项目") }
                                     }
                                     selectedKind != "all" -> {
                                         OutlinedButton(

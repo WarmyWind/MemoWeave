@@ -562,10 +562,10 @@ fun QrScannerDialog(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(99.dp),
-                        color = if (invalidQrHint) Color(0xCC991B1B) else Color.Black.copy(alpha = 0.62f),
+                        color = if (invalidQrHint) Color(0xD978350F) else Color.Black.copy(alpha = 0.62f),
                         border = BorderStroke(
                             1.dp,
-                            if (invalidQrHint) Color(0xFFFCA5A5).copy(alpha = 0.6f) else Color.White.copy(alpha = 0.16f),
+                            if (invalidQrHint) Color(0xFFFDE68A).copy(alpha = 0.7f) else Color.White.copy(alpha = 0.16f),
                         ),
                     ) {
                         Text(

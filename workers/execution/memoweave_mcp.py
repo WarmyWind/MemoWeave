@@ -19,6 +19,7 @@ import urllib.request
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _PROTOCOL_VERSION = '2024-11-05'
+_SERVER_VERSION = '2.3.0'
 _MAX_LEGACY_BODY_BYTES = 16384
 _MAX_UNIFIED_BODY_BYTES = 65536
 _MAX_RESPONSE_BYTES = 524288
@@ -55,6 +56,12 @@ MCP_RESOURCES = [
         'description': '只读获取今日时间线动态、活跃知识节点、语音重点标记及未完成待办汇总。',
         'mimeType': 'application/json',
     },
+    {
+        'uri': 'memoweave://kb/weekly-briefing',
+        'name': '织记近 7 日项目与工作周报',
+        'description': '只读获取近 7 日按项目聚合的时间线进展、活跃知识节点、未完成待办与语音重点标记汇总。',
+        'mimeType': 'application/json',
+    },
 ]
 
 MCP_PROMPTS = [
@@ -63,7 +70,7 @@ MCP_PROMPTS = [
         'description': '基于织记工作摘要、活跃知识节点、语音重点标记与待办清单生成结构化复盘。',
         'arguments': [
             {'name': 'date', 'description': '可选锚点日期 YYYY-MM-DD（默认今日）', 'required': False},
-            {'name': 'days', 'description': '可选回看天数 1-7（默认 1）', 'required': False},
+            {'name': 'days', 'description': '可选回看天数 1-14（默认 1）', 'required': False},
         ],
     },
     {
@@ -87,6 +94,14 @@ MCP_PROMPTS = [
         'arguments': [
             {'name': 'project', 'description': '项目名称或知识图谱节点 ID', 'required': True},
             {'name': 'hops', 'description': '知识图谱邻域展开跳数 1-2（默认 2）', 'required': False},
+        ],
+    },
+    {
+        'name': 'meeting_prep',
+        'description': '会前准备简报：整合参会人或项目近 14 日进展、历史决议脉络、未完成承诺与语音重点标记，生成一页式会前背景资料。',
+        'arguments': [
+            {'name': 'subject', 'description': '会议关联的项目、人物或核心议题名称', 'required': True},
+            {'name': 'days', 'description': '可选回看天数 1-14（默认 14）', 'required': False},
         ],
     },
 ]
@@ -522,6 +537,7 @@ def _read_resource(uri, *, local_instance=False, discovery_file=None):
         'memoweave://kb/health': {'action': 'health_report'},
         'memoweave://kb/open-commitments': {'action': 'list_open_commitments', 'status': 'open', 'limit': 30},
         'memoweave://kb/daily-digest': {'action': 'get_daily_digest', 'days': 1, 'limit': 25},
+        'memoweave://kb/weekly-briefing': {'action': 'get_daily_digest', 'days': 7, 'limit': 30},
     }
     if target in kb_map:
         text, _is_err = _call_tool(
@@ -709,6 +725,21 @@ def _build_temporal_text_block(raw_text):
             f'时间线 {stats.get("timeline_count", 0)} 条，活跃节点 {stats.get("active_node_count", 0)} 个，'
             f'未完成待办 {stats.get("open_commitment_count", 0)} 项，语音标记 {stats.get("voice_bookmark_count", 0)} 条'
         )
+    rollups = payload.get('project_rollups')
+    if isinstance(rollups, list) and rollups:
+        r_lines = []
+        for r in rollups[:8]:
+            if not isinstance(r, dict):
+                continue
+            ptitle = str(r.get('project_title') or r.get('project_id') or '未归属项目').strip()
+            r_lines.append(
+                f'- {ptitle}：动态 {r.get("timeline_count", 0)} 条，'
+                f'待办 {r.get("open_commitment_count", 0)} 项（逾期 {r.get("overdue_commitment_count", 0)}），'
+                f'语音重点 {r.get("voice_bookmark_count", 0)} 条'
+            )
+        if r_lines:
+            lines.append('按项目汇总：')
+            lines.extend(r_lines)
     if not lines:
         return None
     return '\n'.join(lines)
@@ -732,14 +763,14 @@ def _get_prompt(name, arguments):
         date_arg = _clean_prompt_arg(args.get('date'), 16)
         raw_days = args.get('days')
         try:
-            days_val = max(1, min(7, int(raw_days))) if raw_days not in (None, '') else 1
+            days_val = max(1, min(14, int(raw_days))) if raw_days not in (None, '') else 1
         except (TypeError, ValueError):
             days_val = 1
         date_hint = f'date="{date_arg}"、' if date_arg else ''
         text = (
             f'请先调用 memoweave_kb_query（action="get_daily_digest"，{date_hint}days={days_val}）'
             '和 memoweave_kb_query（action="list_open_commitments"，status="open"），'
-            '基于真实返回的数据生成结构化工作复盘：\n'
+            '基于真实返回的数据（含按项目汇总 project_rollups 与语音重点分类 voice_bookmark_rollup）生成结构化工作复盘：\n'
             '1. 核心进展与关键事件（按语音/屏幕/文档/手记标注真实发生日期 work_date，切勿把历史阶段归档当成今日进行中工作）；\n'
             '2. 活跃项目与关键知识节点变化；\n'
             '3. 待跟进承诺与逾期提醒（逐条引用真实标题/日期，零臆造）；\n'
@@ -768,7 +799,7 @@ def _get_prompt(name, arguments):
             f'2. memoweave_kb_query（action="get_node_neighborhood"，query="{topic}"，hops=2，include_timeline=true）核对关联时间线与证据引用。\n'
             '请按时间先后梳理「原定方案 -> 变更/争议 -> 最新结论」，每条结论必须附带真实日期与来源类型（语音/屏幕/文档），明确区分已失效的历史方案与当前生效决议。'
         )
-    else:  # project_briefing
+    elif prompt_name == 'project_briefing':
         project = _clean_prompt_arg(args.get('project'), 160)
         if not project:
             return None, {'code': -32602, 'message': 'Prompt "project_briefing" requires non-empty argument "project".'}
@@ -782,6 +813,22 @@ def _get_prompt(name, arguments):
             f'1. 调用 memoweave_kb_query（action="get_node_neighborhood"，query="{project}"，hops={hops_val}，include_timeline=true）；\n'
             f'2. 调用 memoweave_kb_query（action="list_open_commitments"，query="{project}"，status="open"）；\n'
             '3. 按「项目定位与关键人员」「近期真实进展（区分近期活跃 vs 历史阶段）」「关键决策与风险」「未完成待办与下一步」四段输出，并附上证据引用。'
+        )
+    else:  # meeting_prep
+        subject = _clean_prompt_arg(args.get('subject'), 160)
+        if not subject:
+            return None, {'code': -32602, 'message': 'Prompt "meeting_prep" requires non-empty argument "subject".'}
+        raw_days = args.get('days')
+        try:
+            days_val = max(1, min(14, int(raw_days))) if raw_days not in (None, '') else 14
+        except (TypeError, ValueError):
+            days_val = 14
+        text = (
+            f'请为即将围绕「{subject}」召开的会议准备一页式会前背景简报，依次调用：\n'
+            f'1. memoweave_kb_query（action="get_node_neighborhood"，query="{subject}"，hops=2，include_timeline=true）梳理关联项目、关键人物与证据引用；\n'
+            f'2. memoweave_kb_query（action="query_kg"，query="{subject}"，hops=2）检查跨模态依据（语音/屏幕/文档）及历史决策变更或冲突；\n'
+            f'3. memoweave_kb_query（action="list_open_commitments"，query="{subject}"，status="open"）与 memoweave_kb_query（action="get_daily_digest"，days={days_val}，limit=30）汇总近 {days_val} 日项目进展、未完成承诺与语音重点标记。\n'
+            '请严格基于真实返回证据，按「关键背景与相关人」「近两周真实进展与语音重点」「历史决议与待拍板分歧」「未完成承诺与建议会议议程」四段输出。'
         )
 
     return {
@@ -815,7 +862,7 @@ def handle_message(msg, *, local_instance=False, discovery_file=None):
                     'resources': {'subscribe': False, 'listChanged': False},
                     'prompts': {'listChanged': False},
                 },
-                'serverInfo': {'name': 'memoweave-kb', 'version': '2.2.0'},
+                'serverInfo': {'name': 'memoweave-kb', 'version': _SERVER_VERSION},
             },
         }
     if method == 'ping':
@@ -878,6 +925,126 @@ def handle_message(msg, *, local_instance=False, discovery_file=None):
     }
 
 
+def _sanitize_doctor_obj(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if 'token' in kl or 'secret' in kl or 'authorization' in kl or 'password' in kl:
+                continue
+            out[k] = _sanitize_doctor_obj(v)
+        return out
+    if isinstance(obj, list):
+        return [_sanitize_doctor_obj(x) for x in obj]
+    return obj
+
+
+def render_client_config(client, *, discovery_file=None, python_exe=None, script_path=None):
+    """Render ready-to-paste external MCP client configuration (always passing -B & PYTHONDONTWRITEBYTECODE=1)."""
+    py = str(python_exe or sys.executable)
+    script = str(script_path or Path(__file__).resolve())
+    disc_path = discovery_file or default_discovery_path()
+    disc = str(disc_path) if disc_path is not None else 'local-mcp-bridge.json'
+    args = ['-B', script, '--local-instance', '--discovery-file', disc]
+
+    if client == 'json':
+        return json.dumps(
+            {
+                'mcpServers': {
+                    'memoweave': {
+                        'command': py,
+                        'args': args,
+                        'env': {'PYTHONDONTWRITEBYTECODE': '1'},
+                    }
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    if client == 'codex':
+        toml_args = ', '.join(json.dumps(a, ensure_ascii=False) for a in args)
+        return (
+            '[mcp_servers.memoweave]\n'
+            f'command = {json.dumps(py, ensure_ascii=False)}\n'
+            f'args = [{toml_args}]\n\n'
+            '[mcp_servers.memoweave.env]\n'
+            'PYTHONDONTWRITEBYTECODE = "1"'
+        )
+    if client == 'claude-code':
+        return (
+            'claude mcp add -e PYTHONDONTWRITEBYTECODE=1 memoweave -- '
+            f'"{py}" -B "{script}" --local-instance --discovery-file "{disc}"'
+        )
+    if client == 'hermes':
+        yaml_args = '\n'.join(f'      - {json.dumps(a, ensure_ascii=False)}' for a in args)
+        return (
+            'mcp_servers:\n'
+            '  memoweave:\n'
+            f'    command: {json.dumps(py, ensure_ascii=False)}\n'
+            '    args:\n'
+            f'{yaml_args}\n'
+            '    env:\n'
+            '      PYTHONDONTWRITEBYTECODE: "1"'
+        )
+    raise ValueError(f'Unsupported client format: {client}')
+
+
+def run_doctor(*, local_instance=True, discovery_file=None):
+    """Verify local MCP bridge reachability and capabilities without ever printing raw Bearer tokens."""
+    disc_path = Path(discovery_file) if discovery_file else default_discovery_path()
+    url, token, mode, err_code, err_msg = resolve_bridge_target(
+        local_instance=local_instance,
+        discovery_file=discovery_file,
+    )
+    report = {
+        'ok': False,
+        'server_version': _SERVER_VERSION,
+        'mode': mode,
+        'discovery_file': str(disc_path) if disc_path is not None else None,
+        'resource_count': len(MCP_RESOURCES),
+        'prompt_count': len(MCP_PROMPTS),
+        'prompts': [p['name'] for p in MCP_PROMPTS],
+    }
+    if not url or not token:
+        report['error_code'] = err_code or 'local_mcp_not_running'
+        report['message'] = err_msg or _LOCAL_MCP_HINT
+        report['remediation'] = [
+            '1. 启动织记（MemoWeave）桌面客户端。',
+            '2. 在「设置 → 本地 MCP 控制服务」中开启服务开关。',
+            '3. 再次运行 --doctor 验证本机回环连通性。',
+        ]
+        return report, 1
+
+    report['url'] = url
+    health_raw, health_err = _fetch_bridge_health(
+        local_instance=local_instance,
+        discovery_file=discovery_file,
+    )
+    try:
+        health_parsed = _sanitize_doctor_obj(json.loads(health_raw))
+    except ValueError:
+        health_parsed = {'raw': str(health_raw)[:240]}
+    report['health'] = health_parsed
+
+    tools, list_err_code, list_err_msg = _fetch_tools_list(
+        local_instance=local_instance,
+        discovery_file=discovery_file,
+    )
+    if health_err or list_err_code is not None:
+        report['error_code'] = list_err_code or 'bridge_unhealthy'
+        report['message'] = list_err_msg or _LOCAL_MCP_HINT
+        report['remediation'] = [
+            '1. 确认织记客户端正在运行且未触发「全局紧急停止」。',
+            '2. 在「设置 → 本地 MCP 控制服务」中关闭后重新开启，刷新发现文件与端口。',
+        ]
+        return report, 1
+
+    report['ok'] = True
+    report['tool_count'] = len(tools or [])
+    report['tools'] = [t['name'] for t in (tools or []) if isinstance(t, dict) and t.get('name')]
+    return report, 0
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='MemoWeave stdio MCP server')
     parser.add_argument(
@@ -893,11 +1060,44 @@ def parse_args(argv=None):
         default=None,
         help='Explicit path to local-mcp-bridge.json (implies local-instance discovery mode)',
     )
+    parser.add_argument(
+        '--doctor',
+        dest='doctor',
+        action='store_true',
+        help='Probe local MemoWeave MCP bridge connectivity and print a sanitized JSON diagnostic report',
+    )
+    parser.add_argument(
+        '--print-config',
+        dest='print_config',
+        choices=['json', 'codex', 'claude-code', 'hermes'],
+        default=None,
+        help='Print a ready-to-paste external MCP client configuration snippet (with -B & PYTHONDONTWRITEBYTECODE=1)',
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.print_config:
+        sys.stdout.write(
+            render_client_config(
+                args.print_config,
+                discovery_file=args.discovery_file,
+            )
+            + '\n'
+        )
+        sys.stdout.flush()
+        return 0
+    if args.doctor:
+        use_local = args.local_instance or bool(args.discovery_file) or not os.environ.get('MEMOWEAVE_RETRIEVAL_URL')
+        report, code = run_doctor(
+            local_instance=use_local,
+            discovery_file=args.discovery_file,
+        )
+        sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+        sys.stdout.flush()
+        return code
+
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
     while True:
@@ -921,7 +1121,8 @@ def main(argv=None):
         if reply is not None:
             stdout.write((json.dumps(reply, ensure_ascii=False) + '\n').encode('utf8'))
             stdout.flush()
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

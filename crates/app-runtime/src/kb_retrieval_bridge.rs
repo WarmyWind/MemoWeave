@@ -67,6 +67,7 @@ pub struct RetrievalBridgeHandle {
     token: Zeroizing<String>,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    worker_exited: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
     #[cfg(test)]
     calls_used: Arc<AtomicUsize>,
@@ -270,9 +271,17 @@ struct BridgeState {
     token: Zeroizing<String>,
     listen_port: u16,
     stop: Arc<AtomicBool>,
+    worker_exited: Arc<AtomicBool>,
     calls_used: Arc<AtomicUsize>,
     max_calls: usize,
     active_conns: Arc<AtomicUsize>,
+}
+
+struct WorkerExitGuard(Arc<AtomicBool>);
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
@@ -352,10 +361,10 @@ impl RetrievalBridgeHandle {
         }
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let addr = listener.local_addr().ok()?;
-        listener.set_nonblocking(true).ok()?;
         let url = format!("http://127.0.0.1:{}", addr.port());
         let token = mint_token();
         let stop = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::new(AtomicBool::new(false));
         let calls_used = Arc::new(AtomicUsize::new(0));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let max_calls = if config.max_calls == 0 { DEFAULT_MAX_CALLS } else { config.max_calls };
@@ -364,6 +373,7 @@ impl RetrievalBridgeHandle {
             token: token.clone(),
             listen_port: addr.port(),
             stop: stop.clone(),
+            worker_exited: worker_exited.clone(),
             calls_used: calls_used.clone(),
             max_calls,
             active_conns: active_conns.clone(),
@@ -379,6 +389,7 @@ impl RetrievalBridgeHandle {
             token,
             addr,
             stop,
+            worker_exited,
             active_conns,
             #[cfg(test)]
             calls_used,
@@ -407,11 +418,22 @@ impl RetrievalBridgeHandle {
 impl Drop for RetrievalBridgeHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
-        if let Some(w) = self.worker.take() {
+        // Bounded wake-up retry loop so blocking `listener.accept()` ALWAYS exits cleanly within
+        // <1.5s even under shutdown CPU/backlog contention (zero indefinite join deadlock!).
+        let wake_deadline = Instant::now() + Duration::from_millis(1500);
+        while !self.worker_exited.load(Ordering::Acquire) && Instant::now() < wake_deadline {
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(150));
+            let spin_end = (Instant::now() + Duration::from_millis(25)).min(wake_deadline);
+            while !self.worker_exited.load(Ordering::Acquire) && Instant::now() < spin_end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if self.worker_exited.load(Ordering::Acquire)
+            && let Some(w) = self.worker.take()
+        {
             let _ = w.join();
         }
-        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        let wait_deadline = Instant::now() + Duration::from_millis(400);
         while self.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < wait_deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -442,8 +464,10 @@ fn write_response_with_cap(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
         bytes.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(bytes);
+    let mut frame = Vec::with_capacity(header.len() + bytes.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(bytes);
+    let _ = stream.write_all(&frame);
     let _ = stream.flush();
 }
 
@@ -481,6 +505,7 @@ fn trim_json_to_char_cap(val: &mut Value, cap: usize) {
 }
 
 fn serve_loop(listener: TcpListener, state: Arc<BridgeState>) {
+    let _exit_guard = WorkerExitGuard(state.worker_exited.clone());
     while !state.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -488,6 +513,7 @@ fn serve_loop(listener: TcpListener, state: Arc<BridgeState>) {
                     break;
                 }
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let Some(guard) = try_acquire_conn(&state.active_conns) else {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
@@ -511,8 +537,9 @@ fn serve_loop(listener: TcpListener, state: Arc<BridgeState>) {
                     // Guard drops cleanly when spawn fails; nothing else needed.
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
         }
@@ -1438,7 +1465,7 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
     if q.is_empty() {
         return (400, "Bad Request", json!({"error": "empty_query"}));
     }
-    let hops = req.hops.unwrap_or(2).clamp(1, 2);
+    let hops = req.hops.unwrap_or(2).clamp(1, 3);
     let limit = req.limit.unwrap_or(10).clamp(1, 10);
     let recency_intent = crate::kb_context::query_has_recency_intent(q);
     let sub = cfg
@@ -1477,16 +1504,18 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
     let mut mem_entities: Vec<Value> = Vec::new();
     if let Some(mem) = &cfg.memory
         && let Ok(all) = mem.list_entities(256)
+        && !all.is_empty()
     {
+        let entity_ids: Vec<String> = all.iter().map(|rev| format!("entity:{}", rev.entity.id)).collect();
         let overrides = cfg
             .kb
             .as_ref()
-            .and_then(|kb| kb.list_overrides().ok())
+            .and_then(|kb| kb.get_overrides_by_ids(&entity_ids).ok())
             .unwrap_or_default();
-        let archives = cfg
+        let archived = cfg
             .kb
             .as_ref()
-            .and_then(|kb| kb.list_archives().ok())
+            .and_then(|kb| kb.list_archived_node_ids(&entity_ids).ok())
             .unwrap_or_default();
         let merges = cfg
             .kb
@@ -1498,11 +1527,7 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
         for rev in all {
             let e = rev.entity;
             let nid = format!("entity:{}", e.id);
-            if archives
-                .get(&("node".into(), nid.clone()))
-                .is_some_and(|a| a.archived)
-                || KbStore::resolve_merge_target(&merges, &nid) != nid
-            {
+            if archived.contains(&nid) || KbStore::resolve_merge_target(&merges, &nid) != nid {
                 continue;
             }
             let ov = overrides.get(&nid);
@@ -1599,8 +1624,12 @@ fn handle_filter_timeline(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: u
     {
         let archives = kb.list_archives().unwrap_or_default();
         for e in entries {
-            if e.deleted || e.entry_type == "tombstone"
-                || archives.get(&("timeline".into(), e.id.to_string())).is_some_and(|a| a.archived)
+            if e.deleted
+                || e.entry_type == "tombstone"
+                || archives
+                    .get(&("timeline".into(), e.id.to_string()))
+                    .is_some_and(|a| a.archived)
+                || !timeline_entry_permitted(cfg, &e)
             {
                 continue;
             }
@@ -2590,7 +2619,23 @@ mod tests {
         assert!(!raw_a.contains("OUT_OF_ALLOWLIST_TOKEN"), "unallowed source_id leaked via query_kg: {raw_a}");
         assert!(!raw_a.contains("SECRET_BM_TOKEN"), "denied bookmark leaked via query_kg: {raw_a}");
         assert!(!raw_a.contains("SCREEN_OCR_LEAK_TOKEN"), "screen visual leaked when allowed_source_ids is active: {raw_a}");
+        let (st_fa, val_fa) = http_post(
+            scoped_h.addr,
+            "/v1/filter_timeline",
+            Some(scoped_h.spec().token.as_str()),
+            r#"{"date_from":"2026-12-01","date_to":"2026-12-31","limit":10}"#,
+        );
+        let raw_fa = val_fa.to_string();
+        assert_eq!(st_fa, 200, "{raw_fa}");
+        assert!(raw_fa.contains("公开预算为100万"), "filter_timeline must retain allowed entry: {raw_fa}");
+        assert!(!raw_fa.contains("999万"), "filter_timeline leaked permit_source-denied entry: {raw_fa}");
+        assert!(!raw_fa.contains("HYBRID_LEAK_TOKEN"), "filter_timeline leaked multi-ref denied entry: {raw_fa}");
+        assert!(!raw_fa.contains("OUT_OF_ALLOWLIST_TOKEN"), "filter_timeline leaked out-of-allowlist entry: {raw_fa}");
+        let exited_a = scoped_h.worker_exited.clone();
+        let drop_t0 = Instant::now();
         drop(scoped_h);
+        assert!(exited_a.load(Ordering::Acquire), "bridge worker must mark worker_exited on drop");
+        assert!(drop_t0.elapsed() < Duration::from_secs(2), "bridge drop exceeded 2s budget");
 
         // Case B: allowed_source_ids = None, perception = None -> must STILL enforce permit_source
         // AND must NOT fall back to reading SQLite pcp_event_visuals!
@@ -2625,6 +2670,18 @@ mod tests {
         assert!(!raw_b.contains("HYBRID_LEAK_TOKEN"), "multi-ref denied entry leaked without allowlist: {raw_b}");
         assert!(!raw_b.contains("SECRET_BM_TOKEN"), "denied bookmark leaked without allowlist: {raw_b}");
         assert!(!raw_b.contains("SCREEN_OCR_LEAK_TOKEN"), "SQLite pcp_event_visuals fallback leaked when perception=None: {raw_b}");
+        let (st_fb, val_fb) = http_post(
+            nopcp_h.addr,
+            "/v1/filter_timeline",
+            Some(nopcp_h.spec().token.as_str()),
+            r#"{"date_from":"2026-12-01","date_to":"2026-12-31","limit":10}"#,
+        );
+        let raw_fb = val_fb.to_string();
+        assert_eq!(st_fb, 200, "{raw_fb}");
+        assert!(raw_fb.contains("公开预算为100万"), "filter_timeline (Case B) must retain allowed entry: {raw_fb}");
+        assert!(raw_fb.contains("OUT_OF_ALLOWLIST_TOKEN"), "filter_timeline (Case B) must allow other permitted source when allowlist=None: {raw_fb}");
+        assert!(!raw_fb.contains("999万"), "filter_timeline (Case B) leaked permit_source-denied entry: {raw_fb}");
+        assert!(!raw_fb.contains("HYBRID_LEAK_TOKEN"), "filter_timeline (Case B) leaked multi-ref denied entry: {raw_fb}");
         drop(nopcp_h);
     }
 }

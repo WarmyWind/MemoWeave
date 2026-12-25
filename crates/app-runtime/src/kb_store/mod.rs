@@ -88,8 +88,16 @@ impl KbStore {
 
     /// Monotonically incremented on every committed KBG mutation so read caches
     /// (e.g. ASR hotword terms) invalidate immediately when KB data changes.
+    #[allow(dead_code)]
     pub(crate) fn mutation_generation(&self) -> u64 {
         self.mutation_gen.load(Ordering::Acquire)
+    }
+
+    /// Lock-free global SQLite commit sequence covering ALL owners (`KBG`, `MEM`,
+    /// `ING`, `UND`, `STO`) so hotword caches can safely cache empty KBs while
+    /// invalidating instantaneously on any KBG or MEM entity mutation.
+    pub(crate) fn storage_memory_seq(&self) -> u64 {
+        self.profile.storage().committed_memory_seq()
     }
 
     pub(crate) fn set_embedder_provider(&self, provider: KbEmbedderProvider) {

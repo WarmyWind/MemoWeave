@@ -94,6 +94,112 @@ struct Choice {
     until: Instant,
 }
 const EPISODE_ORIGIN_UNSET: u64 = u64::MAX;
+/// Divergence (>= 30s) between wall-clock delta and monotonic `Instant` delta (QPC-paused
+/// hibernate / NTP step), or a single tick gap >= `max_tick_gap_ms` (Windows 10/11 QPC
+/// advancing across S3/S0ix Modern Standby/S4 sleep), signals OS suspend/wake recovery.
+pub(crate) const WAKE_CLOCK_JUMP_MS: i64 = 30_000;
+/// Proactively rotate long-lived `ClockAnchor` sessions at 12h (half of the 24h hard limit)
+/// during idle standby so 24x7 uptime never hits `ClockAnchor::time_at()` overflow.
+pub(crate) const MAX_CLOCK_ANCHOR_AGE_SECS: u64 = 12 * 3600;
+/// Periodic idle SQLite reader-pool eviction & passive WAL checkpoint interval (5 min).
+const IDLE_RESOURCE_TRIM_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Pure sleep/hibernate/wake detector covering BOTH Windows 10/11 QPC-advancing suspend
+/// (`mono_delta_ms >= max_tick_gap_ms`) AND QPC-paused hibernate / NTP wall-clock jumps
+/// (`|wall_delta_ms - mono_delta_ms| >= WAKE_CLOCK_JUMP_MS`).
+#[derive(Debug, Clone)]
+pub(crate) struct ClockDriftDetector {
+    last_mono: Instant,
+    last_wall_ms: i64,
+    max_tick_gap_ms: i64,
+}
+
+impl ClockDriftDetector {
+    pub(crate) fn now() -> Self {
+        Self::with_max_tick_gap_ms(WAKE_CLOCK_JUMP_MS)
+    }
+
+    pub(crate) fn with_max_tick_gap_ms(max_tick_gap_ms: i64) -> Self {
+        Self {
+            last_mono: Instant::now(),
+            last_wall_ms: chrono::Utc::now().timestamp_millis(),
+            max_tick_gap_ms: max_tick_gap_ms.max(WAKE_CLOCK_JUMP_MS),
+        }
+    }
+
+    /// Re-anchors the baseline after an expected blocking operation (e.g. local OCR) so
+    /// slow foreground processing never masquerades as an OS suspend/wake gap.
+    pub(crate) fn reset_baseline(&mut self) {
+        self.last_mono = Instant::now();
+        self.last_wall_ms = chrono::Utc::now().timestamp_millis();
+    }
+
+    /// Pure deterministic wake/drift check: triggers on EITHER wall-vs-monotonic divergence
+    /// (`>= WAKE_CLOCK_JUMP_MS`) OR single-tick suspend gap (`mono_delta_ms >= max_tick_gap_ms`).
+    pub(crate) fn is_wake_gap(
+        mono_delta_ms: i64,
+        wall_delta_ms: i64,
+        max_tick_gap_ms: i64,
+    ) -> bool {
+        let divergence = wall_delta_ms.saturating_sub(mono_delta_ms).abs() >= WAKE_CLOCK_JUMP_MS;
+        let suspend_gap = mono_delta_ms >= max_tick_gap_ms.max(WAKE_CLOCK_JUMP_MS);
+        divergence || suspend_gap
+    }
+
+    /// Samples current clocks; returns `true` iff a sleep/wake jump or suspend gap occurred
+    /// since the last sample. Re-anchors baseline at least every 500ms so tiny jitter never drifts.
+    pub(crate) fn observe_now(&mut self) -> bool {
+        let now_mono = Instant::now();
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
+        if mono_elapsed < Duration::from_millis(500) {
+            return false;
+        }
+        let now_wall_ms = chrono::Utc::now().timestamp_millis();
+        let mono_delta_ms = mono_elapsed.as_millis().min(i64::MAX as u128) as i64;
+        let wall_delta_ms = now_wall_ms.saturating_sub(self.last_wall_ms);
+        self.last_mono = now_mono;
+        self.last_wall_ms = now_wall_ms;
+        Self::is_wake_gap(mono_delta_ms, wall_delta_ms, self.max_tick_gap_ms)
+    }
+}
+
+/// Bounded exponential reconnect backoff (`2s -> 4s -> 8s -> 15s -> 30s` cap) so post-wake
+/// audio driver re-enumeration or disconnected mics never hammer COM/SQLite every 1.5s.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ReconnectBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl ReconnectBackoff {
+    const STEPS_SECS: &'static [u64] = &[2, 4, 8, 15, 30];
+
+    pub(crate) fn can_attempt(&self, now: Instant) -> bool {
+        self.next_retry_at.is_none_or(|until| now >= until)
+    }
+
+    pub(crate) fn record_failure(&mut self, now: Instant) -> Duration {
+        let idx = (self.consecutive_failures as usize).min(Self::STEPS_SECS.len() - 1);
+        let delay = Duration::from_secs(Self::STEPS_SECS[idx]);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_retry_at = Some(now + delay);
+        delay
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.record_success();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
 
 struct Running {
     kind: AudioInputKind,
@@ -162,6 +268,9 @@ pub(crate) struct DesktopAudio {
     live_noise_floor_db: Arc<AtomicU32>,
     level_callback: Arc<Mutex<Option<Arc<dyn Fn(serde_json::Value) + Send + Sync>>>>,
     activity: Arc<AudioActivityTracker>,
+    wake_drift: Mutex<ClockDriftDetector>,
+    proactive_backoff: Mutex<ReconnectBackoff>,
+    last_idle_trim_at: Mutex<Instant>,
 }
 impl DesktopAudio {
     #[cfg(test)]
@@ -230,6 +339,9 @@ impl DesktopAudio {
             live_noise_floor_db: Arc::new(AtomicU32::new((-96.0_f32).to_bits())),
             level_callback: Arc::new(Mutex::new(None)),
             activity: AudioActivityTracker::new(),
+            wake_drift: Mutex::new(ClockDriftDetector::now()),
+            proactive_backoff: Mutex::new(ReconnectBackoff::default()),
+            last_idle_trim_at: Mutex::new(Instant::now()),
         }))
     }
     pub(crate) fn activity_tracker(&self) -> Arc<AudioActivityTracker> {

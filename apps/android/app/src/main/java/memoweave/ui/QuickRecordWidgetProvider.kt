@@ -3,6 +3,7 @@ package memoweave.ui
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -60,6 +61,20 @@ fun resolveQuickRecordWidgetPresentation(status: CaptureStatus): QuickRecordWidg
     )
 }
 
+/**
+ * Non-exported (`android:exported="false"`) internal broadcast receiver for Home Screen widget
+ * toggle clicks. Enforces BOTH OS-level non-exported isolation AND constant-time verification of
+ * the persisted 128-bit app-private token attached to widget `PendingIntent`s.
+ */
+class QuickRecordWidgetActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != QuickRecordWidgetProvider.ACTION_TOGGLE_RECORDING) return
+        val token = intent.getStringExtra(CaptureQuickActions.EXTRA_QUICK_ACTION_TOKEN)
+        if (!CaptureQuickActions.verifyIntentToken(context, token)) return
+        QuickRecordWidgetProvider.handleToggleAction(context.applicationContext)
+    }
+}
+
 class QuickRecordWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(
         context: Context,
@@ -72,59 +87,52 @@ class QuickRecordWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == ACTION_TOGGLE_RECORDING) {
-            handleToggleAction(context.applicationContext)
-        }
-    }
+    companion object {
+        const val ACTION_TOGGLE_RECORDING = "memoweave.widget.ACTION_TOGGLE_RECORDING"
 
-    private fun handleToggleAction(app: Context) {
-        val currentlyOpen = CaptureState.captureOpen.get() ||
-            resolveQuickRecordWidgetPresentation(CaptureState.state.value).active
-        if (currentlyOpen) {
-            runCatching {
-                app.startService(Intent(app, CaptureService::class.java).setAction(CaptureService.PAUSE))
+        internal fun handleToggleAction(app: Context) {
+            val currentlyOpen = CaptureState.captureOpen.get() ||
+                resolveQuickRecordWidgetPresentation(CaptureState.state.value).active
+            if (currentlyOpen) {
+                runCatching {
+                    app.startService(Intent(app, CaptureService::class.java).setAction(CaptureService.PAUSE))
+                }
+                refreshAll(app)
+                RecordingTileService.requestRefresh(app)
+                return
+            }
+
+            val canStartDirectly = !CaptureQuickActions.shouldRouteQuickStartViaActivity(
+                sdkInt = Build.VERSION.SDK_INT,
+                alreadyCapturing = false,
+                appInForeground = CaptureQuickActions.isProcessInForeground(),
+            ) && CapturePermissions.ready(app) && PhoneControls.captureAllowed(app)
+
+            val startedDirectly = if (canStartDirectly) {
+                runCatching {
+                    val startIntent = Intent(app, CaptureService::class.java)
+                        .setAction(CaptureService.START)
+                        .putExtra("visible-grant", StartGrant.issue())
+                    app.startForegroundService(startIntent)
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+
+            if (!startedDirectly) {
+                val action = if (CapturePermissions.ready(app) && PhoneControls.captureAllowed(app)) {
+                    CaptureQuickActions.ACTION_START_RECORD
+                } else {
+                    CaptureQuickActions.ACTION_OPEN_CAPTURE
+                }
+                runCatching {
+                    app.startActivity(CaptureQuickActions.buildMainActivityIntent(app, action))
+                }
             }
             refreshAll(app)
             RecordingTileService.requestRefresh(app)
-            return
         }
-
-        val canStartDirectly = !CaptureQuickActions.shouldRouteQuickStartViaActivity(
-            sdkInt = Build.VERSION.SDK_INT,
-            alreadyCapturing = false,
-            appInForeground = CaptureQuickActions.isProcessInForeground(),
-        ) && CapturePermissions.ready(app) && PhoneControls.captureAllowed(app)
-
-        val startedDirectly = if (canStartDirectly) {
-            runCatching {
-                val startIntent = Intent(app, CaptureService::class.java)
-                    .setAction(CaptureService.START)
-                    .putExtra("visible-grant", StartGrant.issue())
-                app.startForegroundService(startIntent)
-                true
-            }.getOrDefault(false)
-        } else {
-            false
-        }
-
-        if (!startedDirectly) {
-            val action = if (CapturePermissions.ready(app) && PhoneControls.captureAllowed(app)) {
-                CaptureQuickActions.ACTION_START_RECORD
-            } else {
-                CaptureQuickActions.ACTION_OPEN_CAPTURE
-            }
-            runCatching {
-                app.startActivity(CaptureQuickActions.buildMainActivityIntent(app, action))
-            }
-        }
-        refreshAll(app)
-        RecordingTileService.requestRefresh(app)
-    }
-
-    companion object {
-        const val ACTION_TOGGLE_RECORDING = "memoweave.widget.ACTION_TOGGLE_RECORDING"
 
         fun buildRemoteViews(context: Context, status: CaptureStatus): RemoteViews {
             val presentation = resolveQuickRecordWidgetPresentation(status)
@@ -156,10 +164,16 @@ class QuickRecordWidgetProvider : AppWidgetProvider() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
             } else {
+                val toggleIntent = Intent(context, QuickRecordWidgetActionReceiver::class.java)
+                    .setAction(ACTION_TOGGLE_RECORDING)
+                    .putExtra(
+                        CaptureQuickActions.EXTRA_QUICK_ACTION_TOKEN,
+                        CaptureQuickActions.getOrCreateAppPrivateToken(context),
+                    )
                 PendingIntent.getBroadcast(
                     context,
                     101,
-                    Intent(context, QuickRecordWidgetProvider::class.java).setAction(ACTION_TOGGLE_RECORDING),
+                    toggleIntent,
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
             }

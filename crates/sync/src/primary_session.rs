@@ -497,8 +497,12 @@ impl PrimarySession {
                         ch.trust_generation() > 1
                             && m.source.device_id == device
                             && m.use_scope == memoweave_policy::UseScope::LongTerm
-                            && m.control.version <= controls.control.version
                             && ch.check_current().is_ok()
+                            && self.transfers.authorizes_prior_generation_capture(
+                                device,
+                                ch.trust_generation(),
+                                &m.control,
+                            )
                     };
                     if let Some(known) = known_storage_receipt {
                         match self.transfers.known_receipt_checked(
@@ -1455,5 +1459,318 @@ mod tests {
             server_res,
             Ok(()) | Err(PrimarySessionError::Channel)
         ));
+    }
+
+    #[test]
+    fn repaired_device_current_gen_denied_clip_returns_denied_never_silent_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ProfileKey::from_bytes(uuid::Uuid::new_v4(), [92; 32]);
+        let mut reg = MigrationRegistry::default();
+        for m in [
+            crate::device_trust::migration(),
+            crate::transfers::migration(),
+            crate::control_ledger::migration(),
+            crate::control_ledger::capture_authority_migration(),
+            crate::purge_ledger::migration(),
+            crate::transfers::recording_lookup_migration(),
+            crate::cache_receipts::migration(),
+            memoweave_ingestion::migration(),
+        ] {
+            reg.register(m).unwrap();
+        }
+        let db = Storage::open(
+            dir.path().join("repair-denied.db"),
+            key.database_key().unwrap(),
+            &reg,
+        )
+        .unwrap();
+        let writer = db.module_writer("SYN").unwrap();
+        let host = Arc::new(HostIdentity::load_or_create(&writer, &db.read_view()).unwrap());
+        let trust = Arc::new(DeviceTrust::open(writer.clone(), db.read_view()).unwrap());
+        let ledger = Arc::new(ControlLedger::open(writer.clone(), &db.read_view()).unwrap());
+        let sources = Arc::new(SourceStore::new(
+            db.module_writer("ING").unwrap(),
+            db.read_view(),
+            Arc::new(BlobStore::new(dir.path().join("blobs"), &key).unwrap()),
+            Arc::new(|_, _| true),
+        ));
+
+        // Simulate a temporary transfer gate denial (e.g., Memory disabled or Emergency Stop)
+        // on a re-paired phone (trust_generation == 2).
+        let transfers = Arc::new(TransferStore::new(
+            writer,
+            db.read_view(),
+            sources,
+            Arc::new(|_| false),
+        ));
+
+        let window = Arc::new(PairingWindow::new(Arc::new(|| true)));
+        let endpoint = Arc::new(
+            EnabledEndpoint::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                host.clone(),
+                trust.clone(),
+                window.clone(),
+                Arc::new(|| true),
+                Arc::new(|_, _| true),
+            )
+            .unwrap(),
+        );
+
+        let phone = PhoneIdentity::generate(DeviceId::new());
+        let device = phone.device_id;
+        let boot = BootId::new();
+        let epochs = Epochs {
+            policy: 2,
+            deletion: 1,
+        };
+        let active_source = || {
+            vec![SourceControl {
+                source_id: format!("phone-microphone:{device}"),
+                desired: DesiredState::Active,
+                active_until: Some(TimeMark {
+                    utc: chrono::Utc::now() + chrono::Duration::hours(1),
+                    original_timezone: "UTC".into(),
+                    uncertainty_ms: 0,
+                }),
+            }]
+        };
+        let stopped_source = || {
+            vec![SourceControl {
+                source_id: format!("phone-microphone:{device}"),
+                desired: DesiredState::Stopped,
+                active_until: None,
+            }]
+        };
+
+        // Pair gen 1 -> issue unconfirmed gen-1 control (applied=0).
+        {
+            let qr1 = window
+                .issue(endpoint.local_addr().unwrap().to_string(), host.certificate())
+                .unwrap();
+            let ep = endpoint.clone();
+            let srv = thread::spawn(move || ep.accept().unwrap());
+            let cli = PhoneChannel::connect(
+                endpoint.local_addr().unwrap(),
+                host.certificate(),
+                &host.fingerprint(),
+                &phone,
+                Some(&qr1.token),
+            )
+            .unwrap();
+            assert_eq!(cli.generation, 1);
+            drop((cli, srv.join().unwrap()));
+        }
+        let unconfirmed_gen1_ctrl = ledger
+            .resolve(
+                device,
+                ControlAuthority {
+                    epochs: epochs.clone(),
+                    stop_operation: None,
+                    retention_revision: 1,
+                },
+                active_source(),
+                vec![],
+                Some(1),
+                || true,
+            )
+            .unwrap()
+            .control;
+
+        // Re-pair gen 2 -> issue & confirm gen-2 capture control (version 2, generation 2).
+        {
+            let qr2 = window
+                .issue(endpoint.local_addr().unwrap().to_string(), host.certificate())
+                .unwrap();
+            let ep = endpoint.clone();
+            let srv = thread::spawn(move || ep.accept().unwrap());
+            let cli = PhoneChannel::connect(
+                endpoint.local_addr().unwrap(),
+                host.certificate(),
+                &host.fingerprint(),
+                &phone,
+                Some(&qr2.token),
+            )
+            .unwrap();
+            assert_eq!(cli.generation, 2);
+            drop((cli, srv.join().unwrap()));
+        }
+        let gen2_controls = ledger
+            .resolve(
+                device,
+                ControlAuthority {
+                    epochs: epochs.clone(),
+                    stop_operation: None,
+                    retention_revision: 1,
+                },
+                active_source(),
+                vec![],
+                Some(2),
+                || true,
+            )
+            .unwrap();
+        let gen2_ctrl = gen2_controls.control.clone();
+        ledger
+            .confirm_capture(device, 2, &gen2_ctrl, || true)
+            .unwrap();
+
+        // Also issue a later Stop snapshot (version 3, still trust_generation 2) so we prove
+        // even `manifest.control.version < controls.control.version` is NOT misclassified
+        // when `manifest.control` belongs to current generation 2!
+        let gen2_stopped_controls = ledger
+            .resolve(
+                device,
+                ControlAuthority {
+                    epochs: epochs.clone(),
+                    stop_operation: Some(RunId::new()),
+                    retention_revision: 1,
+                },
+                stopped_source(),
+                vec![],
+                None,
+                || true,
+            )
+            .unwrap();
+        assert!(gen2_stopped_controls.control.version > gen2_ctrl.version);
+
+        let run_denied_case = |controls_snapshot: PrimaryControls,
+                               offered_control: ControlVersion,
+                               seq: u64,
+                               known_receipt: Option<RunId>| {
+            let session_handler = PrimarySession {
+                device_id: DeviceId::new(),
+                boot_id: BootId::new(),
+                certificate_sha256: host.fingerprint(),
+                controls: Arc::new(move |_| Ok(controls_snapshot.clone())),
+                transfers: transfers.clone(),
+                work_view: None,
+                timeline: None,
+                mobile_companion: None,
+            };
+            let ep = endpoint.clone();
+            let srv = thread::spawn(move || {
+                let ch = ep.accept().unwrap();
+                session_handler.serve(ch, 10)
+            });
+            let mut client = PhoneChannel::connect(
+                endpoint.local_addr().unwrap(),
+                host.certificate(),
+                &host.fingerprint(),
+                &phone,
+                None,
+            )
+            .unwrap();
+            assert_eq!(client.generation, 2);
+
+            let sid = RunId::new();
+            send_msg(
+                &mut client,
+                device,
+                sid,
+                SyncBody::Hello {
+                    identity: DeviceIdentity {
+                        device_id: device,
+                        role: DeviceRole::Phone,
+                        certificate_sha256: "a".repeat(64),
+                    },
+                    boot_id: boot,
+                    control: gen2_ctrl.clone(),
+                },
+            );
+            send_msg(
+                &mut client,
+                device,
+                sid,
+                SyncBody::ClockProbe {
+                    probe_id: RunId::new(),
+                    sender_time: now(),
+                    sender_boot: boot,
+                },
+            );
+            assert!(matches!(recv_body(&mut client), SyncBody::ClockReply { .. }));
+            let SyncBody::ClockProbe {
+                probe_id,
+                sender_time,
+                ..
+            } = recv_body(&mut client)
+            else {
+                panic!("expected primary clock probe");
+            };
+            let rcv = now();
+            send_msg(
+                &mut client,
+                device,
+                sid,
+                SyncBody::ClockReply {
+                    probe_id,
+                    sender_time,
+                    receiver_received: rcv,
+                    receiver_sent: now(),
+                    receiver_boot: boot,
+                    receiver_monotonic: Some(MonotonicStamp {
+                        device_id: device,
+                        boot_id: boot,
+                        elapsed_ms: 500,
+                    }),
+                },
+            );
+            let SyncBody::ControlSnapshot {
+                control, sources, ..
+            } = recv_body(&mut client)
+            else {
+                panic!("expected ControlSnapshot");
+            };
+            send_msg(
+                &mut client,
+                device,
+                sid,
+                SyncBody::ControlApplied {
+                    control,
+                    boot_id: boot,
+                    positions: sources
+                        .into_iter()
+                        .map(|s| StopPosition {
+                            source_id: s.source_id,
+                            observed: ObservedState::Stopped,
+                            stopped_at: None,
+                            last_source: None,
+                        })
+                        .collect(),
+                    purge_receipts: vec![],
+                },
+            );
+
+            let stream = StreamId::new();
+            let raw = b"OggS-current-gen-temporarily-denied-clip";
+            let manifest = make_manifest(device, stream, seq, offered_control, raw);
+            send_msg(
+                &mut client,
+                device,
+                sid,
+                SyncBody::Manifest {
+                    manifest: Box::new(manifest),
+                    known_storage_receipt: known_receipt,
+                },
+            );
+            // Server MUST return Denied (closing channel), NEVER an empty MissingChunks skip!
+            assert!(
+                client.receive().is_err(),
+                "temporarily denied clip must not receive empty MissingChunks skip"
+            );
+            let res = srv.join().unwrap();
+            assert!(
+                matches!(res, Err(PrimarySessionError::Transfer(TransferError::Denied))),
+                "expected TransferError::Denied, got {res:?}"
+            );
+        };
+
+        // Case 1: Current-gen (gen=2, v=2) clip denied while current control is v=2 (upload).
+        run_denied_case(gen2_controls.clone(), gen2_ctrl.clone(), 1, None);
+        // Case 2: Current-gen (gen=2, v=2) clip denied while current control is v=2 (known receipt).
+        run_denied_case(gen2_controls.clone(), gen2_ctrl.clone(), 2, Some(RunId::new()));
+        // Case 3: Current-gen (gen=2, v=2) clip denied after Stop bumped control to v=3 (gen=2).
+        run_denied_case(gen2_stopped_controls.clone(), gen2_ctrl.clone(), 3, None);
+        // Case 4: Unconfirmed (applied=0) gen=1 control is also rejected with Denied.
+        run_denied_case(gen2_controls, unconfirmed_gen1_ctrl, 4, None);
     }
 }

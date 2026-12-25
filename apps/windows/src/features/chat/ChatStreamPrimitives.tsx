@@ -6,7 +6,7 @@ import {
   type ReactNode,
   type UIEvent,
 } from 'react';
-import { ArrowDown, Plus, Upload } from 'lucide-react';
+import { ArrowDown, ArrowLeft, Plus, Upload } from 'lucide-react';
 import { ChatStarterGrid, ChatWelcomeHero } from './ChatWelcomeHero';
 
 export function computeStickyScrollAtBottom(
@@ -227,6 +227,8 @@ export function ChatDropOverlay({ visible }: { visible: boolean }) {
 
 export function ChatToolbarHeader({
   connectionSlot,
+  returnTrailLabel,
+  onReturnTrail,
   newDisabled,
   hideNewSession = false,
   onNewSession,
@@ -238,6 +240,8 @@ export function ChatToolbarHeader({
   /** @deprecated History lives in the unified left sidebar (UI-2) */
   onToggleHistory?: () => void;
   connectionSlot: ReactNode;
+  returnTrailLabel?: string | null;
+  onReturnTrail?: () => void;
   newDisabled: boolean;
   hideNewSession?: boolean;
   onNewSession: () => void;
@@ -245,6 +249,18 @@ export function ChatToolbarHeader({
   return (
     <div className="conversation-toolbar">
       <div className="conversation-toolbar-left">
+        {returnTrailLabel && onReturnTrail && (
+          <button
+            type="button"
+            className="nav-return-pill"
+            data-testid="nav-return-pill"
+            title={`${returnTrailLabel} (Alt+←)`}
+            onClick={onReturnTrail}
+          >
+            <ArrowLeft size={13} strokeWidth={2.1} aria-hidden="true" />
+            <span>{returnTrailLabel}</span>
+          </button>
+        )}
         {connectionSlot}
       </div>
       <div className="conversation-toolbar-drag" data-tauri-drag-region aria-hidden="true" />

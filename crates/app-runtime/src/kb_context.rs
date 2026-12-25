@@ -16,19 +16,26 @@ pub use intel::{DecisionEvolution, OpenCommitment};
 use crate::{
     kb_index::{
         KbTextEmbedder, SYNONYM_GROUPS, build_query_fts_expr, compute_node_vector,
-        compute_query_vector, contains_ascii_word, contains_exact_phrase, cosine_similarity,
-        count_matching_synonym_groups, decompose_comparative_query, extract_distinctive_terms,
-        extract_terms, han_pinyin_runs, l2_normalize_vec, match_synonym_groups,
-        phonetic_title_match_score_with_runs,
+        compute_query_vector, contains_ascii_word, contains_ascii_word_or_camel,
+        contains_exact_phrase, cosine_similarity, count_matching_synonym_groups,
+        decompose_comparative_query, extract_distinctive_terms, extract_terms, fast_lowercase,
+        han_pinyin_runs, han_pinyin_runs_for_query, l2_normalize_vec, match_synonym_groups,
+        phonetic_score_precomputed_runs, phonetic_syllable_bucket,
+        phonetic_title_match_score_with_runs, strip_asr_spoken_fillers,
     },
     kb_store::{KbStore, StoredArchive, StoredKbEdge, StoredKbNode, StoredNodeOverride, now_ms},
     perception_policy::PerceptionStore,
 };
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub(crate) const MIN_VALID_WORK_MS: i64 = crate::folder_organizer::MIN_VALID_WORK_MS;
+pub(crate) const WEEKLY_WINDOW_MS: i64 = 8 * 86_400_000;
 pub(crate) const RECENT_WINDOW_MS: i64 = 35 * 86_400_000;
 pub(crate) const HISTORICAL_STATUS_MS: i64 = 45 * 86_400_000;
 pub(crate) const HISTORICAL_CUTOFF_MS: i64 = 60 * 86_400_000;
@@ -418,6 +425,11 @@ pub fn query_has_recency_intent(query: &str) -> bool {
         "这个月",
         "近两周",
         "近一周",
+        "近7天",
+        "近七天",
+        "过去一周",
+        "过去7天",
+        "周报",
         "近一个月",
         "近一月",
         "近1个月",
@@ -454,6 +466,7 @@ pub fn query_has_recency_intent(query: &str) -> bool {
         "近期工作",
         "最近的工作",
         "当前工作",
+        "当前阶段",
         "眼下",
         "现阶段",
         "目前进展",
@@ -463,16 +476,54 @@ pub fn query_has_recency_intent(query: &str) -> bool {
         "currently working",
         "working on",
         "this week",
+        "weekly",
+        "past week",
+        "past 7 days",
+        "last 7 days",
         "this month",
         "active projects",
         "current projects",
         "ongoing work",
+        "上周",
+        "这星期",
+        "本星期",
+        "过去七天",
+        "最近7天",
+        "最近七天",
     ];
     RECENCY_PHRASES.iter().any(|p| q_lc.contains(p))
 }
 
-/// Returns `true` for open-ended recency work queries like `"近期正在推进哪些工作"` or
-/// `"最近在做什么项目"` that do not name a specific topic/entity.
+/// Returns `true` when a recency query specifically focuses on the current/past week
+/// (`"本周"`, `"这周"`, `"近7天"`, `"过去一周"`, `"周报"`, `"this week"`, `"weekly"`).
+pub fn query_has_weekly_scope(query: &str) -> bool {
+    if !query_has_recency_intent(query) {
+        return false;
+    }
+    let q_lc = query.trim().to_lowercase();
+    const WEEKLY_CUES: &[&str] = &[
+        "本周", "这周", "上周", "这星期", "本星期", "近一周", "近7天", "近七天", "过去一周",
+        "过去7天", "过去七天", "最近7天", "最近七天", "这几天", "周报", "this week", "weekly",
+        "past week", "past 7 days", "last 7 days",
+    ];
+    WEEKLY_CUES.iter().any(|c| q_lc.contains(c))
+}
+
+/// Returns `true` when the query explicitly references cross-modal sources (screen OCR slides,
+/// voice recordings, meetings, or audio bookmarks).
+pub(crate) fn query_has_cross_modal_cue(query: &str) -> bool {
+    let q = query.to_lowercase();
+    const CUES: &[&str] = &[
+        "屏幕", "截图", "录屏", "看板", "幻灯片", "白板", "语音", "录音", "会议", "评审会",
+        "晨会", "周会", "书签", "ppt", "ocr", "screen", "slide", "voice", "audio", "meeting",
+        "transcript", "bookmark",
+    ];
+    CUES.iter().any(|c| q.contains(c))
+}
+
+/// Returns `true` for open-ended recency work queries like `"近期正在推进哪些工作"`,
+/// `"最近在做什么项目"`, or `"本周我推进了哪些核心项目和关键决策"` that do not name a specific
+/// topic/entity.
 pub fn is_broad_recency_work_query(query: &str) -> bool {
     if !query_has_recency_intent(query) {
         return false;
@@ -487,14 +538,37 @@ pub fn is_broad_recency_work_query(query: &str) -> bool {
         "recent work",
         "this month",
         "this week",
+        "past week",
+        "past 7 days",
+        "last 7 days",
+        "weekly",
         "recently",
         "recent",
         "currently",
+        "milestones",
+        "milestone",
+        "accomplished",
+        "decisions",
+        "decision",
+        "outcomes",
+        "changes",
+        "shipped",
         "projects",
         "project",
+        "blockers",
+        "blocker",
+        "highlights",
+        "summary",
+        "review",
+        "recap",
+        "risks",
+        "risk",
         "tasks",
         "task",
         "work",
+        "core",
+        "key",
+        "done",
         "what",
         "which",
         "are",
@@ -504,6 +578,7 @@ pub fn is_broad_recency_work_query(query: &str) -> bool {
         "is",
         "the",
         "in",
+        "and",
         "progress",
         "正在推进",
         "当前推进",
@@ -544,6 +619,8 @@ pub fn is_broad_recency_work_query(query: &str) -> bool {
         "过去一月",
         "过去1个月",
         "过去1月",
+        "过去一周",
+        "过去7天",
         "近两个月",
         "近两月",
         "近二个月",
@@ -553,42 +630,97 @@ pub fn is_broad_recency_work_query(query: &str) -> bool {
         "近一个月",
         "近两周",
         "近一周",
+        "近7天",
+        "近七天",
         "近一月",
         "近1个月",
         "近1月",
         "这几天",
         "这个月",
+        "本周内",
+        "这周内",
+        "当前阶段",
         "现阶段",
+        "阶段",
+        "整体",
+        "排障",
+        "关键决策",
+        "核心决策",
+        "重要决策",
         "近期",
         "最近",
         "本周",
         "这周",
+        "上周",
+        "这星期",
+        "本星期",
         "本月",
+        "周报",
+        "简报",
         "眼下",
         "目前",
         "当前",
         "现在",
         "正在",
         "推进",
+        "推动",
         "开展",
         "进行",
         "处理",
         "负责",
         "跟进",
+        "完成",
+        "做了",
         "在做",
         "做的",
         "工作",
         "项目",
+        "工程",
         "专项",
         "任务",
         "事项",
         "进展",
+        "进度",
+        "状况",
+        "概况",
+        "总览",
         "动态",
         "安排",
         "计划",
+        "最重要",
+        "最核心",
+        "最关键",
         "重点",
         "主要",
         "核心",
+        "关键",
+        "重要",
+        "里程碑",
+        "决策",
+        "决定",
+        "决议",
+        "拍板",
+        "变更",
+        "风险",
+        "阻塞",
+        "卡点",
+        "瓶颈",
+        "难点",
+        "问题",
+        "待办",
+        "行动项",
+        "承诺",
+        "成果",
+        "产出",
+        "结论",
+        "汇报",
+        "汇总",
+        "盘点",
+        "回顾",
+        "复盘",
+        "清单",
+        "列表",
+        "都有哪些",
         "有哪些",
         "有什么",
         "哪些",
@@ -608,6 +740,7 @@ pub fn is_broad_recency_work_query(query: &str) -> bool {
         "梳理",
         "一下",
         "还有",
+        "最",
         "有",
         "在",
         "做",
@@ -736,16 +869,108 @@ fn apply_temporal_ranking(
             if has_specific {
                 recent_active.retain(|n| !n.tags.iter().any(|t| t == "工作区"));
             }
-            recent_active.sort_by(|a, b| {
-                recency_kind_priority(a)
-                    .cmp(&recency_kind_priority(b))
-                    .then_with(|| b.updated_ms.cmp(&a.updated_ms))
-                    .then_with(|| a.title.cmp(&b.title))
-            });
-            if !recent_active.is_empty() {
+            let weekly_scope = query_has_weekly_scope(query);
+            let q_lc = query.to_lowercase();
+            let wants_decisions = ["决策", "决议", "拍板", "decision"]
+                .iter()
+                .any(|k| q_lc.contains(k));
+            let wants_tasks_or_risks = ["待办", "任务", "风险", "阻塞", "卡点", "blocker", "risk"]
+                .iter()
+                .any(|k| q_lc.contains(k));
+            fn sort_tier<'a>(
+                mut items: Vec<&'a ResolvedNode>,
+                wants_decisions: bool,
+                wants_tasks_or_risks: bool,
+            ) -> Vec<&'a ResolvedNode> {
+                if !wants_decisions && !wants_tasks_or_risks {
+                    items.sort_by(|a, b| {
+                        recency_kind_priority(a)
+                            .cmp(&recency_kind_priority(b))
+                            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                            .then_with(|| a.title.cmp(&b.title))
+                    });
+                    return items;
+                }
+                // Executive balanced kind interleaving so `"本周我推进了哪些核心项目和关键决策"`
+                // surfaces BOTH active projects AND key decisions/tasks in Top-K instead of
+                // letting N projects starve out recent decisions.
+                let mut projects: Vec<&'a ResolvedNode> = Vec::new();
+                let mut decisions: Vec<&'a ResolvedNode> = Vec::new();
+                let mut tasks: Vec<&'a ResolvedNode> = Vec::new();
+                let mut others: Vec<&'a ResolvedNode> = Vec::new();
+                for n in items {
+                    match n.kind.as_str() {
+                        "project" => projects.push(n),
+                        "decision" => decisions.push(n),
+                        "task" | "todo" => tasks.push(n),
+                        _ => others.push(n),
+                    }
+                }
+                for bucket in [&mut projects, &mut decisions, &mut tasks, &mut others] {
+                    bucket.sort_by(|a, b| {
+                        b.updated_ms
+                            .cmp(&a.updated_ms)
+                            .then_with(|| a.title.cmp(&b.title))
+                    });
+                }
+                let mut ordered: Vec<&'a ResolvedNode> = Vec::new();
+                let mut buckets: Vec<Vec<&'a ResolvedNode>> = Vec::new();
+                let mut deferred: Vec<&'a ResolvedNode> = Vec::new();
+                if !projects.is_empty() {
+                    buckets.push(projects);
+                }
+                if wants_decisions {
+                    if !decisions.is_empty() {
+                        buckets.push(decisions);
+                    }
+                } else {
+                    deferred.extend(decisions);
+                }
+                if wants_tasks_or_risks {
+                    if !tasks.is_empty() {
+                        buckets.push(tasks);
+                    }
+                } else {
+                    deferred.extend(tasks);
+                }
+                let mut round = 0usize;
+                loop {
+                    let mut pushed = false;
+                    for b in &buckets {
+                        if let Some(&n) = b.get(round) {
+                            ordered.push(n);
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        break;
+                    }
+                    round += 1;
+                }
+                // Append any remaining non-prioritized buckets cleanly at the end.
+                ordered.extend(deferred);
+                ordered.extend(others);
+                ordered
+            }
+            let ordered_recent: Vec<&ResolvedNode> = if weekly_scope {
+                let (in_week, older_recent): (Vec<&ResolvedNode>, Vec<&ResolvedNode>) =
+                    recent_active
+                        .into_iter()
+                        .partition(|n| ref_now_ms.saturating_sub(n.updated_ms) <= WEEKLY_WINDOW_MS);
+                let mut merged = sort_tier(in_week, wants_decisions, wants_tasks_or_risks);
+                merged.extend(sort_tier(
+                    older_recent,
+                    wants_decisions,
+                    wants_tasks_or_risks,
+                ));
+                merged
+            } else {
+                sort_tier(recent_active, wants_decisions, wants_tasks_or_risks)
+            };
+            if !ordered_recent.is_empty() {
                 let mut seen = BTreeSet::new();
                 let mut out: Vec<(String, f64)> = Vec::new();
-                for (pos, n) in recent_active.into_iter().enumerate() {
+                for (pos, n) in ordered_recent.into_iter().enumerate() {
                     if seen.insert(n.id.clone()) {
                         out.push((n.id.clone(), 1.0 - (pos as f64) * 0.01));
                     }
@@ -927,6 +1152,37 @@ fn eval_candidates(
     let (dist_bg, dist_asc) = extract_distinctive_terms(&q_lc);
     let q_years = extract_query_explicit_years(query);
     let has_explicit_period = extract_query_target_period(query).is_some();
+    let has_cross_modal_cue = query_has_cross_modal_cue(query);
+    let skip_cjk_attr_trap_check = is_broad_recency_work_query(query)
+        || has_explicit_period
+        || has_cross_modal_cue
+        || intel::query_has_commitment_intent(query)
+        || intel::query_has_blocker_or_weekly_intent(query)
+        || intel::query_has_evolution_intent(query)
+        || {
+            let ri = spreading::detect_relational_query_intent(query);
+            ri.bridge_intent || !ri.target_relations.is_empty() || ri.commitment_intent
+        }
+        || !decompose_comparative_query(query).is_empty();
+    // Precompute post-'的' distinctive CJK attribute clause once per query so near-miss pure-CJK
+    // attribute traps (e.g. "<Project>的卫星链路带宽规格") reject BOTH direct exact-title nodes
+    // AND summary-mentioning related nodes (e.g. a person node mentioning `<Project>`) when the
+    // candidate has ZERO lexical or synonym hits on the queried attribute clause.
+    let post_de_cjk_attr: Option<(BTreeSet<String>, BTreeSet<usize>)> = if !skip_cjk_attr_trap_check
+        && let Some((lhs, rhs)) = q_lc.rsplit_once('的')
+        && lhs.trim().chars().count() >= 2
+    {
+        let (rhs_bg, _) = extract_distinctive_terms(rhs);
+        if rhs_bg.len() >= 3 {
+            let rhs_syns = match_synonym_groups(rhs);
+            Some((rhs_bg, rhs_syns))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let summary_needs_lc = !ascii.is_empty();
     let max_valid_updated_ms = node_map
         .values()
         .map(|n| n.updated_ms)
@@ -936,22 +1192,34 @@ fn eval_candidates(
     let total_dist = dist_bg.len() + dist_asc.len();
     let total_terms = (bigrams.len() + ascii.len()).max(1);
     let q_py_runs = if query.chars().filter(|&c| crate::kb_index::is_han(c)).take(3).count() >= 3 {
-        han_pinyin_runs(query)
+        han_pinyin_runs_for_query(query)
     } else {
         Vec::new()
     };
     let mut evals: Vec<CandidateEval> = Vec::new();
     for n in node_map.values() {
-        let title_lc = n.title.trim().to_lowercase();
-        let sum_lc = n.summary.to_lowercase();
+        let title_trim = n.title.trim();
+        let title_lc = fast_lowercase(title_trim);
+        let sum_lc: Cow<'_, str> = if !summary_needs_lc
+            && (n.summary.len() > 2048 || !n.summary.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            Cow::Borrowed(n.summary.as_str())
+        } else {
+            Cow::Owned(fast_lowercase(&n.summary))
+        };
+        let mut head_orig = title_trim.to_owned();
         let mut head = title_lc.clone();
         for a in &n.aliases {
+            head_orig.push(' ');
+            head_orig.push_str(a);
             head.push(' ');
-            head.push_str(&a.to_lowercase());
+            head.push_str(&fast_lowercase(a));
         }
         for t in &n.tags {
+            head_orig.push(' ');
+            head_orig.push_str(t);
             head.push(' ');
-            head.push_str(&t.to_lowercase());
+            head.push_str(&fast_lowercase(t));
         }
         if !q_years.is_empty() {
             let node_year = crate::folder_organizer::shanghai_ymd_hm(n.updated_ms).map(|(y, _, _, _, _)| y);
@@ -978,12 +1246,14 @@ fn eval_candidates(
         } else {
             &n.aliases
         };
-        let exact_alias = alias_slice.iter().any(|a| {
+        let matched_alias_lc: Option<String> = alias_slice.iter().find_map(|a| {
             let al = a.trim().to_lowercase();
-            !al.is_empty()
+            (!al.is_empty()
                 && al != title_lc
-                && (al == q_lc || contains_exact_phrase(&q_lc, &al))
+                && (al == q_lc || contains_exact_phrase(&q_lc, &al)))
+            .then_some(al)
         });
+        let exact_alias = matched_alias_lc.is_some();
         let tag_hit = n.tags.iter().any(|t| {
             let tl = t.trim().to_lowercase();
             tl.chars().count() >= 2 && contains_exact_phrase(&q_lc, &tl)
@@ -1008,8 +1278,8 @@ fn eval_candidates(
         }
         for w in &ascii {
             let is_dist = dist_asc.contains(w);
-            let in_head = contains_ascii_word(&head, w);
-            if in_head || contains_ascii_word(&sum_lc, w) {
+            let in_head = contains_ascii_word_or_camel(&head_orig, &head, w);
+            if in_head || contains_ascii_word_or_camel(&n.summary, &sum_lc, w) {
                 let wt = if w.len() >= 3 { 4.5 } else { 2.5 };
                 lex += if in_head { wt * 1.25 } else { wt };
                 if in_head { lit_head += 1; }
@@ -1037,42 +1307,96 @@ fn eval_candidates(
         let dist_cov = if total_dist > 0 { dist_hits as f64 / total_dist as f64 } else { 0.0 };
         // Reject near-miss traps where query asks for a concrete technical ASCII token (e.g. "GPU")
         // that never appears in the candidate node (even if a short Chinese title like "青鸾风控"
-        // is a substring of the query!), while permitting exact full-query matches, cross-lingual
-        // synonym matches ("K8s" -> "容器编排"), and high-confidence neural semantic matches.
+        // is a substring of the query!), while permitting exact full-query matches, cross-modal
+        // anchor queries (verified post-fusion against screen/voice hits!), cross-lingual synonym
+        // matches ("K8s" -> "容器编排"), and high-confidence neural semantic matches.
         let exact_full_query_match = title_lc == q_lc
             || alias_slice
                 .iter()
                 .any(|a| a.trim().eq_ignore_ascii_case(&q_lc));
+        let allow_cross_modal_anchor_ascii = (exact_title || exact_alias) && has_cross_modal_cue;
         let unmatched_concrete_ascii = !dist_asc.is_empty()
             && dist_asc_hits == 0
             && !exact_full_query_match
+            && !allow_cross_modal_anchor_ascii
             && !neural_cosine.is_some_and(|nc| nc >= 0.66);
         if unmatched_concrete_ascii {
             continue;
+        }
+        // Reject near-miss pure-CJK attribute traps across ALL candidates (including summary-
+        // mentioning related nodes like a person node mentioning `<Project>`!):
+        // (a) Post-'的' attribute clause with >= 3 distinctive non-synonym CJK bigrams and 0 hits;
+        // (b) Exact-title/alias match with >= 3 remaining distinctive CJK bigrams outside the title
+        //     and 0 hits in candidate.
+        if !exact_full_query_match
+            && !skip_cjk_attr_trap_check
+            && !neural_cosine.is_some_and(|nc| nc >= 0.66)
+        {
+            if let Some((rhs_bg, rhs_syns)) = post_de_cjk_attr.as_ref() {
+                let rhs_bg_hits = rhs_bg
+                    .iter()
+                    .filter(|bg| head.contains(bg.as_str()) || sum_lc.contains(bg.as_str()))
+                    .count();
+                let rhs_syn_hit = !rhs_syns.is_empty()
+                    && count_matching_synonym_groups(&head, &sum_lc, rhs_syns) > 0;
+                let attr_enough = if rhs_bg.len() >= 5 {
+                    rhs_bg_hits >= 2
+                        || (rhs_bg_hits as f64 / rhs_bg.len() as f64) >= 0.25
+                        || (rhs_bg_hits >= 1 && rhs_syn_hit)
+                } else {
+                    rhs_bg_hits >= 1 || rhs_syn_hit
+                };
+                if !attr_enough {
+                    continue;
+                }
+            }
+            if exact_title || exact_alias {
+                let matched_phrase = if exact_title {
+                    title_lc.as_str()
+                } else {
+                    matched_alias_lc.as_deref().unwrap_or("")
+                };
+                let mut rem_dist_total = 0usize;
+                let mut rem_dist_hits = 0usize;
+                for bg in &dist_bg {
+                    if !matched_phrase.contains(bg.as_str()) {
+                        rem_dist_total += 1;
+                        if head.contains(bg.as_str()) || sum_lc.contains(bg.as_str()) {
+                            rem_dist_hits += 1;
+                        }
+                    }
+                }
+                if rem_dist_total >= 3 && rem_dist_hits == 0 {
+                    continue;
+                }
+            }
         }
         // Strict distinctive-entity & relevance floor to reject unrelated/unanswerable distractors.
         let neural_grounded = neural_cosine.is_some_and(|nc| nc >= 0.56);
         let phonetic_score = if !exact_title
             && !exact_alias
             && !neural_grounded
-            && dist_head == 0
-            && lit_head == 0
+            && dist_cov < 0.85
             && !q_py_runs.is_empty()
         {
             phonetic_title_match_score_with_runs(&q_py_runs, &n.title, alias_slice)
         } else {
             0.0
         };
-        let phonetic_grounded = phonetic_score >= 0.72;
+        let phonetic_grounded = phonetic_score >= 0.68;
         if phonetic_grounded {
-            lex += phonetic_score * 8.5;
+            lex += phonetic_score * 10.5;
         }
         let grounded = if exact_title || exact_alias || neural_grounded || phonetic_grounded {
             true
         } else if total_dist >= 2 && dist_hits == 0 {
             false
         } else if dist_hits >= 2 {
-            lit_head >= 1 || dist_cov >= 0.25 || cov >= 0.25 || cosine >= 0.22
+            if total_dist >= 5 {
+                dist_cov >= 0.28 || (dist_head >= 2 && dist_cov >= 0.22)
+            } else {
+                lit_head >= 1 || dist_cov >= 0.25 || cov >= 0.25 || cosine >= 0.22
+            }
         } else if dist_hits == 1 {
             if total_dist >= 4 {
                 // On long queries with many distinctive terms (after synonym/generic masking),
@@ -1096,7 +1420,7 @@ fn eval_candidates(
         if exact_title { exact_bonus += 0.040; }
         if exact_alias { exact_bonus += 0.032; }
         if tag_hit { exact_bonus += 0.015; }
-        if phonetic_grounded { exact_bonus += 0.024 * phonetic_score; }
+        if phonetic_grounded { exact_bonus += 0.032 * phonetic_score; }
         exact_bonus += 0.018 * cov.min(1.0);
         if dist_hits > 0 && total_dist > 0 {
             exact_bonus += 0.016 * (dist_hits as f64 / total_dist as f64);
@@ -1217,7 +1541,11 @@ fn select_seed_ids(ranked: &[(String, f64)], max_nodes: usize) -> Vec<String> {
         .collect()
 }
 
-fn collect_ascii_word_positions(hay: &str, word: &str, byte_to_char: &[usize]) -> Vec<usize> {
+fn collect_ascii_word_positions(
+    hay: &str,
+    word: &str,
+    map_byte: &dyn Fn(usize) -> Option<usize>,
+) -> Vec<usize> {
     let mut out = Vec::new();
     let mut from = 0usize;
     while let Some(pos) = hay[from..].find(word) {
@@ -1233,7 +1561,7 @@ fn collect_ascii_word_positions(hay: &str, word: &str, byte_to_char: &[usize]) -
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric());
-        if left_ok && right_ok && let Some(&ci) = byte_to_char.get(abs) {
+        if left_ok && right_ok && let Some(ci) = map_byte(abs) {
             out.push(ci);
         }
         from = abs + word.len().max(1);
@@ -1247,11 +1575,15 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
     if max_chars == 0 {
         return String::new();
     }
+    // Fast byte-length short-circuit: a UTF-8 string with <= max_chars bytes has <= max_chars chars.
+    if summary.len() <= max_chars {
+        return summary.to_owned();
+    }
     let chars: Vec<char> = summary.chars().collect();
     if chars.len() <= max_chars {
         return summary.to_owned();
     }
-    let q_lc = query.trim().to_lowercase();
+    let q_lc = fast_lowercase(query.trim());
     if q_lc.is_empty() {
         return chars[..max_chars].iter().collect();
     }
@@ -1263,20 +1595,46 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
         return chars[..max_chars].iter().collect();
     }
 
-    // Build lowercase view with an exact lowercase-byte -> original-char-index map so Unicode
-    // case expansions can never violate char boundaries or misalign indices.
-    let mut sum_lc = String::with_capacity(summary.len());
-    let mut byte_to_char: Vec<usize> = Vec::with_capacity(summary.len());
-    for (ci, ch) in chars.iter().enumerate() {
-        for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let encoded = lc.encode_utf8(&mut buf);
-            for _ in 0..encoded.len() {
-                byte_to_char.push(ci);
+    // Fast path for CJK+ASCII text (`sum_lc.len() == summary.len()`): store 1 byte offset per
+    // char and binary-search hit offsets (zero 45KB byte_to_char expansion!); fall back to exact
+    // Unicode per-byte map only if case folding changed byte length (e.g. Turkish İ).
+    let fast_lc = fast_lowercase(summary);
+    let mut sum_lc = String::new();
+    let mut char_byte_starts: Vec<usize> = Vec::new();
+    let mut byte_to_char: Vec<usize> = Vec::new();
+    let use_fast_map = fast_lc.len() == summary.len();
+    if use_fast_map {
+        sum_lc = fast_lc;
+        char_byte_starts.reserve(chars.len());
+        let mut off = 0usize;
+        for &ch in &chars {
+            char_byte_starts.push(off);
+            off += ch.len_utf8();
+        }
+    } else {
+        sum_lc.reserve(summary.len());
+        byte_to_char.reserve(summary.len());
+        for (ci, ch) in chars.iter().enumerate() {
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let encoded = lc.encode_utf8(&mut buf);
+                for _ in 0..encoded.len() {
+                    byte_to_char.push(ci);
+                }
+                sum_lc.push_str(encoded);
             }
-            sum_lc.push_str(encoded);
         }
     }
+    let map_byte = |b: usize| -> Option<usize> {
+        if use_fast_map {
+            match char_byte_starts.binary_search(&b) {
+                Ok(ci) => Some(ci),
+                Err(ins) => ins.checked_sub(1),
+            }
+        } else {
+            byte_to_char.get(b).copied()
+        }
+    };
 
     let mut term_count = 0usize;
     let mut hits: Vec<(usize, usize, f64)> = Vec::new();
@@ -1284,7 +1642,7 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
     for bg in &bigrams {
         let mut positions: Vec<usize> = sum_lc
             .match_indices(bg.as_str())
-            .filter_map(|(b, _)| byte_to_char.get(b).copied())
+            .filter_map(|(b, _)| map_byte(b))
             .collect();
         positions.dedup();
         if !positions.is_empty() {
@@ -1299,7 +1657,7 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
         }
     }
     for word in &ascii {
-        let mut positions = collect_ascii_word_positions(&sum_lc, word, &byte_to_char);
+        let mut positions = collect_ascii_word_positions(&sum_lc, word, &map_byte);
         positions.dedup();
         if !positions.is_empty() {
             let base = if dist_asc.contains(word) { 4.5 } else { 2.2 };
@@ -1316,12 +1674,12 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
         let mut positions = Vec::new();
         for &syn_term in SYNONYM_GROUPS[*gid] {
             if syn_term.is_ascii() {
-                positions.extend(collect_ascii_word_positions(&sum_lc, syn_term, &byte_to_char));
+                positions.extend(collect_ascii_word_positions(&sum_lc, syn_term, &map_byte));
             } else {
                 positions.extend(
                     sum_lc
                         .match_indices(syn_term)
-                        .filter_map(|(b, _)| byte_to_char.get(b).copied()),
+                        .filter_map(|(b, _)| map_byte(b)),
                 );
             }
         }
@@ -1351,53 +1709,72 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
         return chars[..max_chars].iter().collect();
     }
 
-    // Score the head window [0, max_chars) as baseline.
-    let mut head_seen = vec![false; term_count];
-    let mut head_score = 0.0f64;
-    for &(pos, tid, w) in &hits {
-        if pos >= max_chars.saturating_sub(16) {
+    // Mark terms already covered in the preserved title/header prefix `[0, head_len)` so the
+    // body sliding window optimizes strictly for NEW needle information past `head_len` instead
+    // of early-returning header-only boilerplate on 15k–17k char long documents.
+    let mut head_prefix_covered = vec![false; term_count];
+    for &(pos, tid, _) in &hits {
+        if pos >= head_len {
             break;
         }
-        if !head_seen[tid] {
-            head_seen[tid] = true;
-            head_score += w;
-        }
+        head_prefix_covered[tid] = true;
     }
 
-    // Two-pointer sliding window maximizing distinct IDF-weighted query terms inside `win_budget`.
+    let body_hits: Vec<(usize, usize, f64)> = hits
+        .iter()
+        .copied()
+        .filter(|&(pos, _, _)| pos >= head_len)
+        .collect();
+    if body_hits.is_empty() {
+        return chars[..max_chars].iter().collect();
+    }
+
+    // Two-pointer sliding window over `body_hits` (`pos >= head_len`), weighting terms NOT already
+    // covered in `[0, head_len)` at 1.0x and repeated header terms at 0.15x.
     let mut counts = vec![0usize; term_count];
     let mut cur_score = 0.0f64;
+    let mut cur_uncov = 0.0f64;
     let mut left = 0usize;
     let mut best_score = 0.0f64;
+    let mut best_uncov = 0.0f64;
     let mut best_first = 0usize;
     let mut best_last = 0usize;
 
-    for right in 0..hits.len() {
-        let (r_pos, r_tid, r_w) = hits[right];
+    for right in 0..body_hits.len() {
+        let (r_pos, r_tid, r_w) = body_hits[right];
+        let eff_w = if head_prefix_covered[r_tid] { r_w * 0.15 } else { r_w };
         if counts[r_tid] == 0 {
-            cur_score += r_w;
+            cur_score += eff_w;
+            if !head_prefix_covered[r_tid] {
+                cur_uncov += r_w;
+            }
         }
         counts[r_tid] += 1;
-        while hits[right].0.saturating_sub(hits[left].0) >= win_budget {
-            let (_, l_tid, l_w) = hits[left];
+        while body_hits[right].0.saturating_sub(body_hits[left].0) >= win_budget {
+            let (_, l_tid, l_w) = body_hits[left];
             counts[l_tid] -= 1;
             if counts[l_tid] == 0 {
-                cur_score -= l_w;
+                let l_eff = if head_prefix_covered[l_tid] { l_w * 0.15 } else { l_w };
+                cur_score -= l_eff;
+                if !head_prefix_covered[l_tid] {
+                    cur_uncov -= l_w;
+                }
             }
             left += 1;
         }
-        let span = r_pos.saturating_sub(hits[left].0);
+        let span = r_pos.saturating_sub(body_hits[left].0);
         let better = cur_score > best_score + 1e-9
             || ((cur_score - best_score).abs() <= 1e-9
                 && span < best_last.saturating_sub(best_first));
         if better {
             best_score = cur_score;
-            best_first = hits[left].0;
+            best_uncov = cur_uncov;
+            best_first = body_hits[left].0;
             best_last = r_pos;
         }
     }
 
-    if best_last < max_chars && head_score >= best_score * 0.98 {
+    if best_last < max_chars || (best_uncov < 0.8 && best_score < 1.0) {
         return chars[..max_chars].iter().collect();
     }
 
@@ -1424,8 +1801,96 @@ pub(crate) fn query_centered_summary(summary: &str, query: &str, max_chars: usiz
         return chars[..max_chars].iter().collect();
     }
 
-    let head: String = chars[..head_len].iter().collect();
     let mid_end = (win_start + win_budget).min(chars.len());
+
+    // Dual-needle packing for long multi-section documents (e.g. 15k–17k char specs with two
+    // distant facts): if uncovered distinctive query terms exist outside `[0..head_len)` and
+    // Span 1, split the budget cleanly into `head … span1 … span2` (strictly `<= max_chars`).
+    if max_chars >= 400 && chars.len() > max_chars * 2 {
+        let mut covered = vec![false; term_count];
+        for &(pos, tid, _) in &hits {
+            if pos < head_len || (pos >= win_start && pos < mid_end) {
+                covered[tid] = true;
+            }
+        }
+        let uncov_hits: Vec<(usize, usize, f64)> = hits
+            .iter()
+            .copied()
+            .filter(|&(pos, tid, _)| !covered[tid] && pos >= head_len)
+            .collect();
+        if !uncov_hits.is_empty() {
+            let head2_len = (max_chars / 5).min(110);
+            let span_budget = max_chars
+                .saturating_sub(head2_len + SEP_CHARS * 2)
+                / 2;
+            if span_budget >= 140 {
+                let mut u_counts = vec![0usize; term_count];
+                let mut u_cur = 0.0f64;
+                let mut u_left = 0usize;
+                let mut u_best = 0.0f64;
+                let mut u_first = 0usize;
+                let mut u_last = 0usize;
+                for r in 0..uncov_hits.len() {
+                    let (rp, rt, rw) = uncov_hits[r];
+                    if u_counts[rt] == 0 {
+                        u_cur += rw;
+                    }
+                    u_counts[rt] += 1;
+                    while uncov_hits[r].0.saturating_sub(uncov_hits[u_left].0) >= span_budget {
+                        let (_, lt, lw) = uncov_hits[u_left];
+                        u_counts[lt] -= 1;
+                        if u_counts[lt] == 0 {
+                            u_cur -= lw;
+                        }
+                        u_left += 1;
+                    }
+                    let sp = rp.saturating_sub(uncov_hits[u_left].0);
+                    if u_cur > u_best + 1e-9
+                        || ((u_cur - u_best).abs() <= 1e-9 && sp < u_last.saturating_sub(u_first))
+                    {
+                        u_best = u_cur;
+                        u_first = uncov_hits[u_left].0;
+                        u_last = rp;
+                    }
+                }
+                if u_best >= 1.8 {
+                    let make_snapped = |first: usize, last: usize| -> (usize, usize) {
+                        let cspan = last.saturating_sub(first);
+                        let pad = (span_budget.saturating_sub(cspan) / 2).min(60);
+                        let mut s = first.saturating_sub(pad);
+                        let floor = first.saturating_sub(64);
+                        if let Some(nl_off) =
+                            chars[floor..=first].iter().rposition(|&c| c == '\n')
+                        {
+                            let cand = floor + nl_off + 1;
+                            if last.saturating_add(24) <= cand.saturating_add(span_budget) {
+                                s = cand;
+                            }
+                        }
+                        s = s.clamp(head2_len, chars.len().saturating_sub(span_budget));
+                        (s, (s + span_budget).min(chars.len()))
+                    };
+                    let s1 = make_snapped(best_first, best_last);
+                    let s2 = make_snapped(u_first, u_last);
+                    let (a, b) = if s1.0 <= s2.0 { (s1, s2) } else { (s2, s1) };
+                    if a.1 <= b.0 {
+                        let head: String = chars[..head2_len].iter().collect();
+                        let part_a: String = chars[a.0..a.1].iter().collect();
+                        let part_b: String = chars[b.0..b.1].iter().collect();
+                        return format!("{head}{SEP}{part_a}{SEP}{part_b}");
+                    } else {
+                        let merged_s = a.0.clamp(head2_len, chars.len().saturating_sub(win_budget));
+                        let merged_e = (merged_s + win_budget).min(chars.len());
+                        let head: String = chars[..head_len].iter().collect();
+                        let mid: String = chars[merged_s..merged_e].iter().collect();
+                        return format!("{head}{SEP}{mid}");
+                    }
+                }
+            }
+        }
+    }
+
+    let head: String = chars[..head_len].iter().collect();
     let mid: String = chars[win_start..mid_end].iter().collect();
     format!("{head}{SEP}{mid}")
 }
@@ -1587,8 +2052,10 @@ fn resolve_supersession_boost(
                 kind: n.kind.clone(),
                 modality: "document".into(),
                 title: n.title.clone(),
-                body: n.summary.chars().take(1200).collect(),
+                body: n.summary.clone(),
                 subject_hint: None,
+                group_key: None,
+                owner_hints: Vec::new(),
                 occurred_date: format_work_date(n.updated_ms),
                 timestamp_ms: n.updated_ms,
                 source_label: if n.origin == "manual" { "手动图谱节点" } else { "图谱节点" }.into(),
@@ -1698,8 +2165,9 @@ pub fn select_kb_context_subgraph(
         &seed_pairs,
         &live_edges,
         &sp_nodes,
+        None,
         query,
-        max_hops.min(2),
+        max_hops.min(3),
         &sp_cfg,
     );
     if !is_broad_recency_work_query(query) && !is_period_focused_query(query) {
@@ -1770,6 +2238,8 @@ pub fn select_kb_context_subgraph(
                 title: n.title.clone(),
                 body: n.summary.clone(),
                 subject_hint: None,
+                group_key: None,
+                owner_hints: Vec::new(),
                 occurred_date: format_work_date(n.updated_ms),
                 timestamp_ms: n.updated_ms,
                 source_label: if n.origin == "manual" { "手动图谱节点" } else { "图谱节点" }.into(),
@@ -1783,8 +2253,20 @@ pub fn select_kb_context_subgraph(
     for (k, v) in evo_sup {
         final_sup.entry(k).or_insert(v);
     }
-    let open_commitments =
-        intel::extract_open_commitments(&intel_records, exclude_historical_in_bfs, ref_now_ms, 6);
+    let (known_people_owned, target_person_aliases) =
+        collect_known_and_target_people(&visited, &node_map, query);
+    let known_people_refs: Vec<&str> = known_people_owned.iter().map(String::as_str).collect();
+    let include_blockers = intel::query_has_blocker_or_weekly_intent(query);
+    let open_commitments = intel::extract_open_commitments_scoped(
+        &intel_records,
+        &[],
+        &known_people_refs,
+        target_person_aliases.as_deref(),
+        include_blockers,
+        exclude_historical_in_bfs,
+        ref_now_ms,
+        6,
+    );
 
     let promoted_targets = spreading::compute_relational_target_promotions(
         query,
@@ -1902,6 +2384,349 @@ pub(crate) fn query_kb_context_enriched(
     query_kb_context_scoped(kb, perception, None, query, max_hops, max_nodes, max_edges, embedder)
 }
 
+/// Returns true when any of the top-3 `ranked` candidates already directly matches the query's
+/// entity title, alias, or distinctive terms in its head — avoiding unnecessary phonetic scans on
+/// exact/direct queries while triggering phonetic ASR rescue when distractors only matched generic
+/// terms (e.g. `"林资微负责的预算"` hitting an unrelated budget node).
+fn top_candidates_have_direct_entity_hit(
+    ranked: &[(String, f64)],
+    node_map: &BTreeMap<String, ResolvedNode>,
+    neural_scores: &BTreeMap<String, f32>,
+    query: &str,
+) -> bool {
+    if let Some((top_id, top_sc)) = ranked.first()
+        && (*top_sc >= 0.060 || neural_scores.get(top_id).is_some_and(|&nc| nc >= 0.56))
+    {
+        return true;
+    }
+    let q_lc = query.trim().to_lowercase();
+    let (dist_bg, dist_asc) = extract_distinctive_terms(&q_lc);
+    let has_dist = !dist_bg.is_empty() || !dist_asc.is_empty();
+    for (id, _) in ranked.iter().take(3) {
+        let Some(n) = node_map.get(id) else {
+            continue;
+        };
+        let title_lc = n.title.trim().to_lowercase();
+        if !title_lc.is_empty()
+            && (title_lc == q_lc
+                || contains_exact_phrase(&q_lc, &title_lc)
+                || contains_exact_phrase(&title_lc, &q_lc))
+        {
+            return true;
+        }
+        let has_paren = n.title.contains('(') || n.title.contains('（') || n.title.contains('即');
+        let bilingual = if has_paren {
+            dedup_resolver::extract_bilingual_aliases(&n.title, &n.aliases)
+        } else {
+            Vec::new()
+        };
+        let alias_slice: &[String] = if has_paren { &bilingual } else { &n.aliases };
+        if alias_slice.iter().any(|a| {
+            let al = a.trim().to_lowercase();
+            !al.is_empty() && (al == q_lc || contains_exact_phrase(&q_lc, &al))
+        }) {
+            return true;
+        }
+        if has_dist {
+            let mut head = title_lc;
+            for a in alias_slice {
+                head.push(' ');
+                head.push_str(&a.to_lowercase());
+            }
+            for t in &n.tags {
+                head.push(' ');
+                head.push_str(&t.to_lowercase());
+            }
+            let bg_hits = dist_bg.iter().filter(|bg| head.contains(bg.as_str())).count();
+            let bg_enough = if dist_bg.len() <= 1 {
+                bg_hits >= 1
+            } else {
+                bg_hits >= 2
+            };
+            if bg_enough || dist_asc.iter().any(|w| contains_ascii_word(&head, w)) {
+                return true;
+            }
+        }
+    }
+    !has_dist
+}
+
+type KbCacheKey = (String, u64, u64, i64, i64, String);
+
+fn kb_cache_key(kb: &KbStore) -> Option<KbCacheKey> {
+    let (db_file, node_cnt, max_upd, last_cmd) = kb
+        .storage_reader()
+        .query(|db| {
+            let file: String = db.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+            if file.is_empty() {
+                return Ok((file, 0i64, 0i64, String::new()));
+            }
+            let (cnt, max_u, cmd): (i64, i64, String) = db.query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM kbg_nodes),
+                    (SELECT COALESCE(MAX(updated_ms), 0) FROM kbg_nodes),
+                    COALESCE((SELECT command_key FROM sto_commands ORDER BY memory_seq DESC LIMIT 1), '')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            Ok((file, cnt, max_u, cmd))
+        })
+        .ok()?;
+    if db_file.is_empty() {
+        return None;
+    }
+    Some((
+        db_file,
+        kb.storage_memory_seq(),
+        kb.mutation_generation(),
+        node_cnt,
+        max_upd,
+        last_cmd,
+    ))
+}
+
+fn ensure_index_synced_cached(kb: &KbStore, key_opt: Option<&KbCacheKey>) {
+    static SYNCED_CACHE: OnceLock<Mutex<Vec<KbCacheKey>>> = OnceLock::new();
+    let cache = SYNCED_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
+    if let Some(key) = key_opt {
+        if let Ok(guard) = cache.lock()
+            && guard.iter().any(|k| k == key)
+        {
+            return;
+        }
+        if let Ok(0) = kb.ensure_index_synced(256) {
+            let has_unindexed = kb
+                .storage_reader()
+                .query(|db| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kbg_nodes WHERE deleted=0 LIMIT 1)
+                                AND NOT EXISTS(SELECT 1 FROM kbg_node_index_state LIMIT 1)",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .unwrap_or(1)
+                != 0;
+            if !has_unindexed
+                && let Some(post_key) = kb_cache_key(kb)
+                && let Ok(mut guard) = cache.lock()
+            {
+                if !guard.iter().any(|k| k == &post_key) {
+                    if guard.len() >= 16 {
+                        guard.remove(0);
+                    }
+                    guard.push(post_key);
+                }
+            }
+        }
+    } else {
+        let _ = kb.ensure_index_synced(256);
+    }
+}
+
+fn list_merges_cached(kb: &KbStore, key_opt: Option<&KbCacheKey>) -> Arc<BTreeMap<String, String>> {
+    static MERGE_CACHE: OnceLock<Mutex<Vec<(KbCacheKey, Arc<BTreeMap<String, String>>)>>> =
+        OnceLock::new();
+    let cache = MERGE_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    if let Some(key) = key_opt {
+        if let Ok(guard) = cache.lock()
+            && let Some((_, val)) = guard.iter().find(|(k, _)| k == key)
+        {
+            return Arc::clone(val);
+        }
+        let val = Arc::new(kb.list_merges().unwrap_or_default());
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((key.clone(), Arc::clone(&val)));
+        }
+        val
+    } else {
+        Arc::new(kb.list_merges().unwrap_or_default())
+    }
+}
+
+fn sync_neural_vectors_cached(
+    kb: &KbStore,
+    emb: &dyn KbTextEmbedder,
+    key_opt: Option<&KbCacheKey>,
+) {
+    static NEURAL_CACHE: OnceLock<Mutex<Vec<(String, KbCacheKey)>>> = OnceLock::new();
+    let cache = NEURAL_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
+    let model = emb.model_id().to_owned();
+    if let Some(key) = key_opt {
+        if let Ok(guard) = cache.lock()
+            && guard.iter().any(|(m, k)| m == &model && k == key)
+        {
+            return;
+        }
+        if let Ok(0) = kb.sync_neural_vectors(emb, 96)
+            && let Some(post_key) = kb_cache_key(kb)
+            && let Ok(mut guard) = cache.lock()
+        {
+            if !guard.iter().any(|(m, k)| m == &model && k == &post_key) {
+                if guard.len() >= 16 {
+                    guard.remove(0);
+                }
+                guard.push((model, post_key));
+            }
+        }
+    } else {
+        let _ = kb.sync_neural_vectors(emb, 96);
+    }
+}
+
+struct PhoneticTitleEntry {
+    id: String,
+    runs: Vec<(Vec<char>, Vec<&'static str>)>,
+}
+
+struct PrecomputedPhoneticIndex {
+    entries: Vec<PhoneticTitleEntry>,
+    /// Lossless 26-bucket index by first ASCII letter of each title/alias run's leading syllable.
+    buckets: [Vec<usize>; 26],
+}
+
+fn precomputed_phonetic_index_cached(
+    kb: &KbStore,
+    key_opt: Option<&KbCacheKey>,
+) -> Arc<PrecomputedPhoneticIndex> {
+    static PHONETIC_CACHE: OnceLock<Mutex<Vec<(KbCacheKey, Arc<PrecomputedPhoneticIndex>)>>> =
+        OnceLock::new();
+    let cache = PHONETIC_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    if let Some(key) = key_opt
+        && let Ok(guard) = cache.lock()
+        && let Some((_, idx)) = guard.iter().find(|(k, _)| k == key)
+    {
+        return Arc::clone(idx);
+    }
+    let raw_rows: Vec<(String, String, Vec<String>)> = kb
+        .storage_reader()
+        .query(|db| {
+            db.query_map(
+                "SELECT id, title, aliases_json FROM kbg_nodes
+                 WHERE deleted=0
+                 ORDER BY CASE WHEN kind IN ('person','project','decision') THEN 0 ELSE 1 END, updated_ms DESC
+                 LIMIT 1024",
+                [],
+                |r| {
+                    let aliases: Vec<String> = r
+                        .get::<_, String>(2)
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, aliases))
+                },
+            )
+        })
+        .unwrap_or_default();
+    let mut entries: Vec<PhoneticTitleEntry> = Vec::with_capacity(raw_rows.len());
+    let mut buckets: [Vec<usize>; 26] = std::array::from_fn(|_| Vec::new());
+    for (id, title, aliases) in raw_rows {
+        let has_paren = title.contains('(') || title.contains('（') || title.contains('即');
+        let bilingual = if has_paren {
+            dedup_resolver::extract_bilingual_aliases(&title, &aliases)
+        } else {
+            Vec::new()
+        };
+        let alias_slice: &[String] = if has_paren { &bilingual } else { &aliases };
+        let mut runs: Vec<(Vec<char>, Vec<&'static str>)> = Vec::new();
+        let mut entry_buckets = [false; 26];
+        for cand in std::iter::once(title.as_str()).chain(alias_slice.iter().map(String::as_str)) {
+            if cand.chars().filter(|&c| crate::kb_index::is_han(c)).take(3).count() < 3 {
+                continue;
+            }
+            for (chars, pys) in han_pinyin_runs(cand) {
+                if pys.len() >= 3 {
+                    if let Some(b) = phonetic_syllable_bucket(pys[0]) {
+                        entry_buckets[b] = true;
+                    }
+                    runs.push((chars, pys));
+                }
+            }
+        }
+        if !runs.is_empty() {
+            let e_idx = entries.len();
+            entries.push(PhoneticTitleEntry { id, runs });
+            for (b, &present) in entry_buckets.iter().enumerate() {
+                if present {
+                    buckets[b].push(e_idx);
+                }
+            }
+        }
+    }
+    let idx = Arc::new(PrecomputedPhoneticIndex { entries, buckets });
+    if let Some(key) = key_opt
+        && let Ok(mut guard) = cache.lock()
+    {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key.clone(), Arc::clone(&idx)));
+    }
+    idx
+}
+
+/// Collects known active person names from the retrieved subgraph AND, when the query asks about
+/// open commitments for a specific named person (`"张伟答应了哪些还没完成的事"`), returns that
+/// person's canonical name + bilingual aliases for precision commitment filtering.
+fn collect_known_and_target_people(
+    visited: &BTreeMap<String, usize>,
+    node_map: &BTreeMap<String, ResolvedNode>,
+    query: &str,
+) -> (Vec<String>, Option<Vec<String>>) {
+    let mut known: Vec<String> = Vec::new();
+    let mut target: Option<Vec<String>> = None;
+    let is_commit_q = intel::query_has_commitment_intent(query);
+    let q_lc = query.trim().to_lowercase();
+    let q_py_runs = if is_commit_q
+        && query.chars().filter(|&c| crate::kb_index::is_han(c)).take(3).count() >= 3
+    {
+        han_pinyin_runs_for_query(query)
+    } else {
+        Vec::new()
+    };
+
+    for id in visited.keys() {
+        let Some(n) = node_map.get(id) else {
+            continue;
+        };
+        if n.kind != "person" {
+            continue;
+        }
+        let aliases = dedup_resolver::extract_bilingual_aliases(&n.title, &n.aliases);
+        for al in &aliases {
+            if al.chars().count() >= 2 && !known.iter().any(|k| k.eq_ignore_ascii_case(al)) {
+                known.push(al.clone());
+            }
+        }
+        if is_commit_q && target.is_none() {
+            let exact_match = aliases.iter().any(|al| {
+                let al_lc = al.trim().to_lowercase();
+                al_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc, &al_lc)
+            });
+            let phonetic_match = !exact_match
+                && !q_py_runs.is_empty()
+                && phonetic_title_match_score_with_runs(&q_py_runs, &n.title, &aliases) >= 0.68;
+            if exact_match || phonetic_match {
+                let mut t_list = Vec::new();
+                for al in aliases {
+                    if al.chars().count() >= 2
+                        && !t_list.iter().any(|x: &String| x.eq_ignore_ascii_case(&al))
+                    {
+                        t_list.push(al);
+                    }
+                }
+                if !t_list.is_empty() {
+                    target = Some(t_list);
+                }
+            }
+        }
+    }
+    (known, target)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_kb_context_scoped(
     kb: &KbStore,
@@ -1916,19 +2741,31 @@ pub(crate) fn query_kb_context_scoped(
     if !kb.is_readable() || query.trim().is_empty() || max_nodes == 0 {
         return None;
     }
-    let _ = kb.ensure_index_synced(256);
-    let merges = kb.list_merges().unwrap_or_default();
+    let mut cache_key = kb_cache_key(kb);
+    ensure_index_synced_cached(kb, cache_key.as_ref());
+    if let Some(ref k) = cache_key
+        && (kb.storage_memory_seq() != k.1 || kb.mutation_generation() != k.2)
+    {
+        cache_key = kb_cache_key(kb);
+    }
+    let merges = list_merges_cached(kb, cache_key.as_ref());
     let ref_now_ms = now_ms();
     let recency_intent = query_has_recency_intent(query);
     let broad_recency = recency_intent && is_broad_recency_work_query(query);
     let target_period = (!recency_intent)
         .then(|| extract_query_target_period(query))
         .flatten();
-    let fts_expr = build_query_fts_expr(query);
+    let fts_clean_q = strip_asr_spoken_fillers(query);
+    let fts_source = if fts_clean_q.trim().chars().count() >= 2 {
+        fts_clean_q.as_str()
+    } else {
+        query
+    };
+    let fts_expr = build_query_fts_expr(fts_source);
     let fts_hits = if fts_expr.is_empty() {
         vec![]
     } else {
-        kb.search_fts_candidates(&fts_expr, 72).unwrap_or_default()
+        kb.search_fts_candidates(&fts_expr, 48).unwrap_or_default()
     };
     let comparative_facets = if !broad_recency && target_period.is_none() {
         decompose_comparative_query(query)
@@ -1937,7 +2774,7 @@ pub(crate) fn query_kb_context_scoped(
     };
     let mut neural_scores: BTreeMap<String, f32> = BTreeMap::new();
     if let Some(emb) = embedder {
-        let _ = kb.sync_neural_vectors(emb, 96);
+        sync_neural_vectors_cached(kb, emb, cache_key.as_ref());
         if let Ok(mut q_vec) = emb.embed_query(query)
             && !q_vec.is_empty()
         {
@@ -1971,7 +2808,9 @@ pub(crate) fn query_kb_context_scoped(
             .or_insert(i);
         cand_set.insert(canon);
     }
+    let mut facet_cand_ids: Vec<BTreeSet<String>> = Vec::with_capacity(comparative_facets.len());
     for facet in &comparative_facets {
+        let mut f_set = BTreeSet::new();
         let f_expr = build_query_fts_expr(facet);
         if !f_expr.is_empty() {
             for (i, (id, _)) in kb
@@ -1985,9 +2824,11 @@ pub(crate) fn query_kb_context_scoped(
                     .entry(canon.clone())
                     .and_modify(|old| *old = (*old).min(i))
                     .or_insert(i);
-                cand_set.insert(canon);
+                cand_set.insert(canon.clone());
+                f_set.insert(canon);
             }
         }
+        facet_cand_ids.push(f_set);
     }
     cand_set.extend(neural_scores.keys().cloned());
 
@@ -2019,6 +2860,7 @@ pub(crate) fn query_kb_context_scoped(
 
     let mut overrides: BTreeMap<String, StoredNodeOverride> = BTreeMap::new();
     let mut node_map: BTreeMap<String, ResolvedNode> = BTreeMap::new();
+    let mut cached_vectors: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut ranked: Vec<(String, f64)> = Vec::new();
     let mut exclude_historical_in_bfs = recency_intent;
 
@@ -2027,7 +2869,7 @@ pub(crate) fn query_kb_context_scoped(
         let nodes = kb.get_nodes_by_ids(&cand_ids).unwrap_or_default();
         overrides = kb.get_overrides_by_ids(&cand_ids).unwrap_or_default();
         let archived = kb.list_archived_node_ids(&cand_ids).unwrap_or_default();
-        let vectors = kb.get_node_vectors_by_ids(&cand_ids).unwrap_or_default();
+        cached_vectors = kb.get_node_vectors_by_ids(&cand_ids).unwrap_or_default();
         for n in &nodes {
             if archived.contains(&n.id) || KbStore::resolve_merge_target(&merges, &n.id) != n.id {
                 continue;
@@ -2050,7 +2892,8 @@ pub(crate) fn query_kb_context_scoped(
             }
         }
         let neural_ref = (!neural_scores.is_empty()).then_some(&neural_scores);
-        let base_ranked = eval_candidates(&node_map, query, Some(&fts_ranks), Some(&vectors), neural_ref);
+        let base_ranked =
+            eval_candidates(&node_map, query, Some(&fts_ranks), Some(&cached_vectors), neural_ref);
         let (mut r, excl) = apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
         // Balanced Multi-Facet RRF Fusion for comparative / dual-entity bridge queries:
         // guarantees the top-1 grounded winner of EACH distinct entity facet survives truncation
@@ -2058,10 +2901,34 @@ pub(crate) fn query_kb_context_scoped(
         if comparative_facets.len() >= 2 {
             let mut facet_winners: Vec<(String, f64)> = Vec::new();
             let mut seen_winners: BTreeSet<String> = BTreeSet::new();
-            for facet in &comparative_facets {
-                let f_base =
-                    eval_candidates(&node_map, facet, Some(&fts_ranks), Some(&vectors), neural_ref);
-                let (f_ranked, _) = apply_temporal_ranking(&node_map, facet, f_base, ref_now_ms);
+            let top_overall: Vec<String> = r.iter().take(12).map(|(id, _)| id.clone()).collect();
+            for (f_idx, facet) in comparative_facets.iter().enumerate() {
+                // Scope each facet evaluation to its own FTS hits + top-12 overall hits (~20 nodes
+                // instead of re-scoring all 100+ nodes per facet!).
+                let mut sub_map: BTreeMap<String, ResolvedNode> = BTreeMap::new();
+                if let Some(f_ids) = facet_cand_ids.get(f_idx) {
+                    for id in f_ids {
+                        if let Some(n) = node_map.get(id) {
+                            sub_map.insert(id.clone(), n.clone());
+                        }
+                    }
+                }
+                for id in &top_overall {
+                    if !sub_map.contains_key(id)
+                        && let Some(n) = node_map.get(id)
+                    {
+                        sub_map.insert(id.clone(), n.clone());
+                    }
+                }
+                let map_ref = if sub_map.is_empty() { &node_map } else { &sub_map };
+                let f_base = eval_candidates(
+                    map_ref,
+                    facet,
+                    Some(&fts_ranks),
+                    Some(&cached_vectors),
+                    neural_ref,
+                );
+                let (f_ranked, _) = apply_temporal_ranking(map_ref, facet, f_base, ref_now_ms);
                 if let Some((wid, wsc)) = f_ranked.into_iter().find(|(id, _)| {
                     !seen_winners.contains(id)
                         && (!excl
@@ -2093,44 +2960,45 @@ pub(crate) fn query_kb_context_scoped(
         exclude_historical_in_bfs = excl;
     }
 
-    // Corroborated phonetic ASR fallback ONLY when exact FTS5 + neural evaluation returned 0
-    // grounded hits and query has >= 3 Han chars (e.g. "星乔迁移工程" / "林芝威"). Reads ONLY
-    // `(id, title, aliases_json)` (never full summaries) to stay sub-millisecond!
-    if ranked.is_empty()
-        && !broad_recency
-        && query.chars().filter(|&c| crate::kb_index::is_han(c)).count() >= 3
-    {
-        let title_rows: Vec<(String, String, Vec<String>)> = kb
-            .storage_reader()
-            .query(|db| {
-                db.query_map(
-                    "SELECT id, title, aliases_json FROM kbg_nodes WHERE deleted=0 ORDER BY updated_ms DESC LIMIT 256",
-                    [],
-                    |r| {
-                        let aliases: Vec<String> = r
-                            .get::<_, String>(2)
-                            .ok()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, aliases))
-                    },
-                )
-            })
-            .unwrap_or_default();
-        let q_py_runs = han_pinyin_runs(query);
+    // Corroborated phonetic & Mandarin fuzzy-pinyin ASR rescue: runs when FTS5 + neural returned
+    // 0 hits OR when top-3 hits lack a direct entity/distinctive-head match (e.g. noisy spoken
+    // `"林资微负责的预算"` or `"新桥迁移工程停机窗口"` where generic `"预算"` hit a distractor).
+    // Reads ONLY `(id, title, aliases_json)` to stay sub-millisecond!
+    let needs_phonetic_rescue = !broad_recency
+        && target_period.is_none()
+        && (ranked.is_empty()
+            || !top_candidates_have_direct_entity_hit(&ranked, &node_map, &neural_scores, query))
+        && query.chars().filter(|&c| crate::kb_index::is_han(c)).count() >= 3;
+    if needs_phonetic_rescue {
+        let ph_index = precomputed_phonetic_index_cached(kb, cache_key.as_ref());
+        let q_py_runs = han_pinyin_runs_for_query(query);
+        let mut q_buckets = [false; 26];
+        for (_, qpy) in &q_py_runs {
+            if qpy.len() >= 3 {
+                for &py in &qpy[..qpy.len().saturating_sub(2)] {
+                    if let Some(b) = phonetic_syllable_bucket(py) {
+                        q_buckets[b] = true;
+                    }
+                }
+            }
+        }
+        let mut checked_entries = vec![false; ph_index.entries.len()];
         let mut ph_ids: Vec<String> = Vec::new();
-        for (id, title, aliases) in title_rows {
-            let has_paren = title.contains('(') || title.contains('（') || title.contains('即');
-            let bilingual = if has_paren {
-                dedup_resolver::extract_bilingual_aliases(&title, &aliases)
-            } else {
-                Vec::new()
-            };
-            let alias_slice: &[String] = if has_paren { &bilingual } else { &aliases };
-            if phonetic_title_match_score_with_runs(&q_py_runs, &title, alias_slice) >= 0.72 {
-                let canon = KbStore::resolve_merge_target(&merges, &id);
-                if !node_map.contains_key(&canon) && !ph_ids.contains(&canon) {
-                    ph_ids.push(canon);
+        for (b, &active) in q_buckets.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            for &e_idx in &ph_index.buckets[b] {
+                if checked_entries[e_idx] {
+                    continue;
+                }
+                checked_entries[e_idx] = true;
+                let entry = &ph_index.entries[e_idx];
+                if phonetic_score_precomputed_runs(&q_py_runs, &entry.runs) >= 0.68 {
+                    let canon = KbStore::resolve_merge_target(&merges, &entry.id);
+                    if !node_map.contains_key(&canon) && !ph_ids.contains(&canon) {
+                        ph_ids.push(canon);
+                    }
                 }
             }
         }
@@ -2148,9 +3016,15 @@ pub(crate) fn query_kb_context_scoped(
                 }
             }
             overrides.extend(ph_ov);
+            cached_vectors.extend(ph_vecs);
             let neural_ref = (!neural_scores.is_empty()).then_some(&neural_scores);
-            let base_ranked =
-                eval_candidates(&node_map, query, Some(&fts_ranks), Some(&ph_vecs), neural_ref);
+            let base_ranked = eval_candidates(
+                &node_map,
+                query,
+                Some(&fts_ranks),
+                Some(&cached_vectors),
+                neural_ref,
+            );
             let (r, excl) = apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
             ranked = r;
             exclude_historical_in_bfs = excl;
@@ -2197,6 +3071,8 @@ pub(crate) fn query_kb_context_scoped(
                     title: c.title.clone(),
                     body,
                     subject_hint: None,
+                    group_key: None,
+                    owner_hints: Vec::new(),
                     occurred_date: c.occurred_date.clone(),
                     timestamp_ms: c.occurred_ms.unwrap_or(0),
                     source_label: c.source_label.clone(),
@@ -2206,8 +3082,17 @@ pub(crate) fn query_kb_context_scoped(
             })
             .collect();
         let (evolutions, _) = intel::detect_decision_evolutions(&intel_recs);
-        let open_commitments =
-            intel::extract_open_commitments(&intel_recs, exclude_historical_in_bfs, ref_now_ms, 6);
+        let include_blockers = intel::query_has_blocker_or_weekly_intent(query);
+        let open_commitments = intel::extract_open_commitments_scoped(
+            &intel_recs,
+            &[],
+            &[],
+            None,
+            include_blockers,
+            exclude_historical_in_bfs,
+            ref_now_ms,
+            6,
+        );
         return Some(KbContextSubgraph {
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -2226,6 +3111,41 @@ pub(crate) fn query_kb_context_scoped(
     }
     let superseded_map = resolve_supersession_boost(&node_map, query, &mut ranked);
     let mut seed_ids_vec = select_seed_ids(&ranked, max_nodes);
+    // Retain same-subject sibling nodes (e.g. `<Project>初版选型`, `<Project>Q1预算决议`)
+    // that share a top seed's canonical normalized subject so an exact-title bonus on the
+    // parent project node never starves its decision/spec children out of the seed set.
+    let seed_cap = (max_nodes / 2).max(3).min(max_nodes);
+    if seed_ids_vec.len() < seed_cap
+        && let Some((_, top_sc)) = ranked.first()
+    {
+        let top_sc = *top_sc;
+        let seed_subjects: BTreeSet<String> = seed_ids_vec
+            .iter()
+            .filter_map(|id| node_map.get(id))
+            .map(|n| intel::normalize_intel_subject(&n.title).to_lowercase())
+            .filter(|s| s.chars().count() >= 2)
+            .collect();
+        if !seed_subjects.is_empty() {
+            let sibling_floor = top_sc * 0.45;
+            for (id, sc) in ranked.iter().skip(1) {
+                if seed_ids_vec.len() >= seed_cap {
+                    break;
+                }
+                if *sc < sibling_floor || seed_ids_vec.contains(id) {
+                    continue;
+                }
+                if let Some(n) = node_map.get(id) {
+                    let subj = intel::normalize_intel_subject(&n.title).to_lowercase();
+                    if seed_subjects.contains(&subj)
+                        && (!exclude_historical_in_bfs
+                            || !node_is_historical(&n.tags, n.updated_ms, ref_now_ms))
+                    {
+                        seed_ids_vec.push(id.clone());
+                    }
+                }
+            }
+        }
+    }
     if evolution_intent && !superseded_map.is_empty() {
         // When the user explicitly asks about decision changes/evolution over time, retain
         // superseded predecessor nodes of selected seeds (newest predecessors first) so
@@ -2259,47 +3179,85 @@ pub(crate) fn query_kb_context_scoped(
         })
         .collect();
 
-    // Load 1-2 hop neighborhood topology into memory (bounded to 96 nodes per hop) BEFORE
-    // running Typed Personalized PageRank / Spreading Activation so dense hubs NEVER evict
-    // query-relevant or multi-seed bridge neighbors due to arbitrary SQL row order!
+    // Load 1-3 hop neighborhood topology into memory BEFORE running Typed Personalized PageRank
+    // / Spreading Activation so dense hubs NEVER evict query-relevant or multi-seed bridge
+    // neighbors due to arbitrary SQL row order! When relational/bridge intent is active (or caller
+    // requests 3 hops), allow a strictly bounded high-conductance 3rd hop (`top-8` hop-2 frontier).
+    let rel_intent = spreading::detect_relational_query_intent(query);
+    let effective_hops = if max_hops >= 3
+        || (!rel_intent.target_relations.is_empty() && max_hops >= 2)
+        || (rel_intent.bridge_intent && max_hops >= 2)
+    {
+        3
+    } else {
+        max_hops.min(2)
+    };
+    let is_high_conductance_rel = |rel: &str| -> bool {
+        matches!(
+            rel.trim().to_ascii_lowercase().as_str(),
+            "owner"
+                | "depends_on"
+                | "belongs_to"
+                | "project"
+                | "part_of"
+                | "decision"
+                | "supersedes"
+                | "replaces"
+                | "updates"
+                | "assigned_to"
+                | "lead"
+        )
+    };
+
     let mut all_hop_edges: Vec<StoredKbEdge> = Vec::new();
     let mut seen_edge_ids: BTreeSet<String> = BTreeSet::new();
     let mut frontier: Vec<String> = seed_ids_vec.clone();
     let mut expanded_frontier: BTreeSet<String> = seed_ids_vec.iter().cloned().collect();
     let mut external_edges: Vec<StoredKbEdge> = Vec::new();
 
-    for _depth in 0..max_hops.min(2) {
+    for depth in 0..effective_hops {
         if frontier.is_empty() {
             break;
         }
         let raw_hop_edges = kb.list_edges_for_nodes(&frontier).unwrap_or_default();
         let mut hop_edges = Vec::with_capacity(raw_hop_edges.len());
         for mut e in raw_hop_edges {
+            if depth >= 2 && !is_high_conductance_rel(&e.relation) {
+                continue;
+            }
             e.from_id = KbStore::resolve_merge_target(&merges, &e.from_id);
             e.to_id = KbStore::resolve_merge_target(&merges, &e.to_id);
             if e.from_id != e.to_id {
                 hop_edges.push(e);
             }
         }
-        let mut peer_ids = BTreeSet::new();
+        let mut hi_peer_ids = BTreeSet::new();
+        let mut lo_peer_ids = BTreeSet::new();
         for e in &hop_edges {
-            if !expanded_frontier.contains(&e.from_id) {
-                peer_ids.insert(e.from_id.clone());
-            }
-            if !expanded_frontier.contains(&e.to_id) {
-                peer_ids.insert(e.to_id.clone());
+            let hi = is_high_conductance_rel(&e.relation);
+            for pid in [&e.from_id, &e.to_id] {
+                if !expanded_frontier.contains(pid) {
+                    if hi {
+                        hi_peer_ids.insert(pid.clone());
+                    } else {
+                        lo_peer_ids.insert(pid.clone());
+                    }
+                }
             }
         }
-        let missing: Vec<String> = peer_ids
+        let fetch_cap = if depth >= 2 { 16 } else { 48 };
+        let missing: Vec<String> = hi_peer_ids
             .iter()
+            .chain(lo_peer_ids.iter().filter(|id| !hi_peer_ids.contains(*id)))
             .filter(|id| !node_map.contains_key(*id))
-            .take(48)
+            .take(fetch_cap)
             .cloned()
             .collect();
         if !missing.is_empty() {
             let fetched = kb.get_nodes_by_ids(&missing).unwrap_or_default();
             let f_ov = kb.get_overrides_by_ids(&missing).unwrap_or_default();
             let f_arch = kb.list_archived_node_ids(&missing).unwrap_or_default();
+            let f_vecs = kb.get_node_vectors_by_ids(&missing).unwrap_or_default();
             for n in &fetched {
                 if !f_arch.contains(&n.id)
                     && KbStore::resolve_merge_target(&merges, &n.id) == n.id
@@ -2322,23 +3280,31 @@ pub(crate) fn query_kb_context_scoped(
                 }
             }
             overrides.extend(f_ov);
+            cached_vectors.extend(f_vecs);
         }
-        let mut next_frontier = Vec::new();
+        let mut next_frontier_hi = Vec::new();
+        let mut next_frontier_lo = Vec::new();
+        let next_cap = if depth == 1 && effective_hops >= 3 { 8 } else { 32 };
         for e in hop_edges {
             let from_known = node_map.contains_key(&e.from_id);
             let to_known = node_map.contains_key(&e.to_id);
+            let hi = is_high_conductance_rel(&e.relation);
             if from_known && to_known {
                 if seen_edge_ids.insert(e.id.clone()) {
                     all_hop_edges.push(e.clone());
                 }
                 for peer in [&e.from_id, &e.to_id] {
-                    if expanded_frontier.insert(peer.clone()) && next_frontier.len() < 32 {
+                    if expanded_frontier.insert(peer.clone()) {
                         let peer_hist = exclude_historical_in_bfs
                             && node_map
                                 .get(peer)
                                 .is_some_and(|pn| node_is_historical(&pn.tags, pn.updated_ms, ref_now_ms));
                         if !peer_hist {
-                            next_frontier.push(peer.clone());
+                            if hi {
+                                next_frontier_hi.push(peer.clone());
+                            } else if depth == 0 {
+                                next_frontier_lo.push(peer.clone());
+                            }
                         }
                     }
                 }
@@ -2346,6 +3312,15 @@ pub(crate) fn query_kb_context_scoped(
                 external_edges.push(e);
             }
         }
+        let mut next_frontier = next_frontier_hi;
+        if next_frontier.len() < next_cap {
+            next_frontier.extend(
+                next_frontier_lo
+                    .into_iter()
+                    .take(next_cap.saturating_sub(next_frontier.len())),
+            );
+        }
+        next_frontier.truncate(next_cap);
         frontier = next_frontier;
     }
 
@@ -2375,8 +3350,9 @@ pub(crate) fn query_kb_context_scoped(
         &seed_pairs,
         &all_hop_edges,
         &sp_nodes,
+        Some(&cached_vectors),
         query,
-        max_hops.min(2),
+        effective_hops,
         &sp_cfg,
     );
     if !broad_recency && !is_period_focused_query(query) {
@@ -2450,6 +3426,59 @@ pub(crate) fn query_kb_context_scoped(
         6,
     );
 
+    // Post-fusion concrete-ASCII verification for cross-modal anchor queries:
+    // If `eval_candidates` admitted an exact-title anchor node despite unmatched concrete ASCII
+    // tokens (e.g. "IoU" / "MAPE" expected on a Screen OCR slide), verify that at least one
+    // retrieved KG node OR cross-modal evidence item actually carries the queried ASCII token
+    // (preventing cross-modal near-miss traps like "<Project>会议里的FPGA成本" from leaking FP!).
+    if !broad_recency && query_has_cross_modal_cue(query) {
+        let q_lc_chk = query.trim().to_lowercase();
+        let (_, dist_asc_chk) = extract_distinctive_terms(&q_lc_chk);
+        if !dist_asc_chk.is_empty() {
+            let neural_strong = visited
+                .keys()
+                .any(|id| neural_scores.get(id).is_some_and(|&nc| nc >= 0.66));
+            let kg_hits_asc = visited.keys().any(|id| {
+                let Some(n) = node_map.get(id) else {
+                    return false;
+                };
+                let title_lc = fast_lowercase(n.title.trim());
+                if title_lc == q_lc_chk {
+                    return true;
+                }
+                let sum_lc = fast_lowercase(&n.summary);
+                let mut head_orig = n.title.clone();
+                let mut head_lc = title_lc;
+                for a in &n.aliases {
+                    head_orig.push(' ');
+                    head_orig.push_str(a);
+                    head_lc.push(' ');
+                    head_lc.push_str(&fast_lowercase(a));
+                }
+                dist_asc_chk.iter().any(|w| {
+                    contains_ascii_word_or_camel(&head_orig, &head_lc, w)
+                        || contains_ascii_word_or_camel(&n.summary, &sum_lc, w)
+                })
+            });
+            let cm_hits_asc = cm.items.iter().any(|item| {
+                let full_body = cm
+                    .raw_intel_meta
+                    .get(&item.id)
+                    .map(|m| m.full_body.as_str())
+                    .unwrap_or(item.excerpt.as_str());
+                let t_lc = fast_lowercase(&item.title);
+                let b_lc = fast_lowercase(full_body);
+                dist_asc_chk.iter().any(|w| {
+                    contains_ascii_word_or_camel(&item.title, &t_lc, w)
+                        || contains_ascii_word_or_camel(full_body, &b_lc, w)
+                })
+            });
+            if !neural_strong && !kg_hits_asc && !cm_hits_asc {
+                return None;
+            }
+        }
+    }
+
     // Decision-Evolution / Contradiction & Open Commitment Intelligence across nodes + cross-modal evidence
     let mut intel_records: Vec<intel::IntelEvidenceRecord> = visited
         .keys()
@@ -2462,6 +3491,8 @@ pub(crate) fn query_kb_context_scoped(
                 title: n.title.clone(),
                 body: n.summary.clone(),
                 subject_hint: None,
+                group_key: None,
+                owner_hints: Vec::new(),
                 occurred_date: format_work_date(n.updated_ms),
                 timestamp_ms: n.updated_ms,
                 source_label: if n.origin == "manual" { "手动图谱节点" } else { "图谱节点" }.into(),
@@ -2470,25 +3501,74 @@ pub(crate) fn query_kb_context_scoped(
             })
         })
         .collect();
+    let resolve_person_names = |pids: &[String]| -> Vec<String> {
+        let mut names = Vec::new();
+        for pid in pids {
+            let canon = KbStore::resolve_merge_target(&merges, pid);
+            if let Some(pn) = node_map.get(&canon)
+                && pn.kind == "person"
+            {
+                let clean = pn
+                    .title
+                    .split(['(', '（'])
+                    .next()
+                    .unwrap_or(&pn.title)
+                    .trim();
+                if !clean.is_empty() && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(clean))
+                {
+                    names.push(clean.to_owned());
+                }
+            }
+        }
+        names
+    };
+    // Prefer `project` > `decision` > `topic` over `person` when choosing canonical cross-modal
+    // subject & group_key so Document + Screen OCR + Voice linked to the same project always
+    // cross-check in the same evolution/contradiction bucket!
+    let anchor_subject_priority = |kind: &str| -> u8 {
+        match kind {
+            "project" => 0,
+            "decision" => 1,
+            "topic" => 2,
+            "task" | "todo" => 3,
+            "person" => 4,
+            _ => 5,
+        }
+    };
     // Reuse full raw bodies already loaded by `fuse_cross_modal_evidence` (zero duplicate SQLite
     // scans!) so commitment & evolution extraction sees full verbatim text.
     let mut seen_intel_ids: BTreeSet<String> = intel_records.iter().map(|r| r.id.clone()).collect();
     for item in &cm.items {
-        let subject_hint = item
+        let best_anchor = item
             .linked_node_ids
-            .first()
-            .and_then(|nid| node_map.get(nid))
+            .iter()
+            .filter_map(|nid| node_map.get(nid))
+            .min_by_key(|n| anchor_subject_priority(&n.kind));
+        let subject_hint = best_anchor
+            .filter(|n| n.kind != "person")
             .map(|n| n.title.clone());
-        let (kind, body, tags, todo_status) = if let Some(m) = cm.raw_intel_meta.get(&item.id) {
-            (
-                m.kind.clone(),
-                m.full_body.clone(),
-                m.tags.clone(),
-                m.todo_status.clone(),
-            )
-        } else {
-            (item.modality.clone(), item.excerpt.clone(), Vec::new(), None)
-        };
+        let group_key = subject_hint
+            .as_deref()
+            .map(|t| intel::normalize_intel_subject(t).to_lowercase())
+            .filter(|s| s.chars().count() >= 2);
+        let (kind, body, tags, todo_status, owner_hints) =
+            if let Some(m) = cm.raw_intel_meta.get(&item.id) {
+                (
+                    m.kind.clone(),
+                    m.full_body.clone(),
+                    m.tags.clone(),
+                    m.todo_status.clone(),
+                    resolve_person_names(&m.person_ids),
+                )
+            } else {
+                (
+                    item.modality.clone(),
+                    item.excerpt.clone(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+            };
         if seen_intel_ids.insert(item.id.clone()) {
             intel_records.push(intel::IntelEvidenceRecord {
                 id: item.id.clone(),
@@ -2497,6 +3577,8 @@ pub(crate) fn query_kb_context_scoped(
                 title: item.title.clone(),
                 body,
                 subject_hint,
+                group_key,
+                owner_hints,
                 occurred_date: item.occurred_date.clone(),
                 timestamp_ms: item.occurred_ms.unwrap_or(0),
                 source_label: item.source_label.clone(),
@@ -2505,15 +3587,49 @@ pub(crate) fn query_kb_context_scoped(
             });
         }
     }
+    let extra_closure_records: Vec<intel::IntelEvidenceRecord> = cm
+        .extra_closures
+        .into_iter()
+        .map(|c| {
+            let owner_hints = resolve_person_names(&c.person_ids);
+            intel::IntelEvidenceRecord {
+                id: c.id,
+                kind: "closure".into(),
+                modality: "document".into(),
+                title: c.title,
+                body: c.body,
+                subject_hint: None,
+                group_key: None,
+                owner_hints,
+                occurred_date: c.occurred_date,
+                timestamp_ms: c.occurred_ms,
+                source_label: String::new(),
+                tags: Vec::new(),
+                todo_status: None,
+            }
+        })
+        .collect();
 
     let (evolutions, evo_sup) = intel::detect_decision_evolutions(&intel_records);
     let mut final_sup = superseded_map;
     for (k, v) in evo_sup {
         final_sup.entry(k).or_insert(v);
     }
-    let commit_cap = if intel::query_has_commitment_intent(query) { 8 } else { 4 };
-    let open_commitments = intel::extract_open_commitments(
+    let (known_people_owned, target_person_aliases) =
+        collect_known_and_target_people(&visited, &node_map, query);
+    let known_people_refs: Vec<&str> = known_people_owned.iter().map(String::as_str).collect();
+    let include_blockers = intel::query_has_blocker_or_weekly_intent(query);
+    let commit_cap = if intel::query_has_commitment_intent(query) || include_blockers {
+        8
+    } else {
+        4
+    };
+    let open_commitments = intel::extract_open_commitments_scoped(
         &intel_records,
+        &extra_closure_records,
+        &known_people_refs,
+        target_person_aliases.as_deref(),
+        include_blockers,
         exclude_historical_in_bfs,
         ref_now_ms,
         commit_cap,

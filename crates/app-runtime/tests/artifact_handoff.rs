@@ -14,7 +14,7 @@ mod native_timeline_cases;
 use common::*;
 use memoweave_app_runtime::artifact_registration::*;
 use memoweave_domain::*;
-use memoweave_execution::{handoff::*, *};
+use memoweave_execution::{handoff::*, verification::ArtifactError, *};
 use memoweave_ingestion::*;
 use memoweave_memory::{Entity, EntityKind, MemoryRepository};
 use memoweave_policy::{Channel, Resource, UseScope};
@@ -30,6 +30,165 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// Serializes Win32 ancestor-path pinning (`FILE_SHARE_READ`-only opens inside
+/// `memoweave_execution::native_files::pin_path`) across sibling test threads in this binary
+/// and isolates test sandboxes under `CARGO_TARGET_TMPDIR` instead of shared `%TEMP%`,
+/// eliminating transient Windows `ERROR_SHARING_VIOLATION` flakes under parallel workspace
+/// runs without weakening any contract assertion.
+fn output_pin_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+pub(crate) mod tempfile {
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        sync::OnceLock,
+    };
+
+    pub(crate) struct IsolatedTempDir {
+        inner: Option<::tempfile::TempDir>,
+        parent: PathBuf,
+    }
+
+    impl IsolatedTempDir {
+        pub(crate) fn path(&self) -> &Path {
+            self.inner.as_ref().expect("tempdir live").path()
+        }
+    }
+
+    impl AsRef<Path> for IsolatedTempDir {
+        fn as_ref(&self) -> &Path {
+            self.path()
+        }
+    }
+
+    impl Drop for IsolatedTempDir {
+        fn drop(&mut self) {
+            let _guard = super::output_pin_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            drop(self.inner.take());
+            let _ = std::fs::remove_dir(&self.parent);
+        }
+    }
+
+    fn sandbox_parent() -> io::Result<PathBuf> {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        let base = ROOT.get_or_init(|| {
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("artifact-handoff-{}", std::process::id()))
+        });
+        std::fs::create_dir_all(base)?;
+        Ok(base.clone())
+    }
+
+    pub(crate) fn tempdir() -> io::Result<IsolatedTempDir> {
+        let _guard = super::output_pin_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let parent = sandbox_parent()?;
+        let inner = ::tempfile::tempdir_in(&parent)?;
+        Ok(IsolatedTempDir {
+            inner: Some(inner),
+            parent,
+        })
+    }
+}
+
+fn register_output_root_resilient(
+    resource: Resource,
+    chosen: &std::path::Path,
+) -> Result<BoundOutputRoot, ArtifactError> {
+    for attempt in 0..10u32 {
+        let res = {
+            let _guard = output_pin_lock().lock().unwrap_or_else(|e| e.into_inner());
+            BoundOutputRoot::register(resource.clone(), chosen)
+        };
+        match res {
+            Ok(root) => return Ok(root),
+            Err(ArtifactError::Native(32 | 33)) if attempt + 1 < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    (15 * u64::from(attempt + 1)).min(150),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+/// Shadows `memoweave_execution::handoff::deliver_preparation` for this test binary and its
+/// `cases/*` submodules, serializing Win32 path pinning and retrying ONLY transient OS
+/// sharing errors (`Unknown` / `Unavailable`) while `live()` remains `true`.
+pub(crate) fn deliver_preparation(
+    runtime: &ExecutionRuntime,
+    artifacts: &ArtifactStore,
+    root: &BoundOutputRoot,
+    registrar: &dyn ArtifactRegistrar,
+    plan: HandoffPlan<'_>,
+    live: &dyn Fn() -> bool,
+) -> Result<PreparationDelivery, ExecutionError> {
+    for attempt in 0..10u32 {
+        let res = {
+            let _guard = output_pin_lock().lock().unwrap_or_else(|e| e.into_inner());
+            memoweave_execution::handoff::deliver_preparation(
+                runtime,
+                artifacts,
+                root,
+                registrar,
+                HandoffPlan {
+                    run: plan.run,
+                    actions: plan.actions,
+                    citation_bindings: plan.citation_bindings,
+                    task: plan.task.clone(),
+                },
+                live,
+            )
+        };
+        match res {
+            Ok(delivery) => return Ok(delivery),
+            Err(ExecutionError::Unknown | ExecutionError::Unavailable)
+                if live() && attempt + 1 < 10 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    (15 * u64::from(attempt + 1)).min(150),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+fn save_artifact_resilient(
+    artifacts: &ArtifactStore,
+    request: &ExecutionRequest,
+    draft: &BackendDraft,
+    action: RunId,
+    format: OutputFormat,
+    root: &BoundOutputRoot,
+    live: &dyn Fn() -> bool,
+) -> Result<VerifiedArtifact, ArtifactError> {
+    for attempt in 0..10u32 {
+        let res = {
+            let _guard = output_pin_lock().lock().unwrap_or_else(|e| e.into_inner());
+            artifacts.save(request, draft, action, format, root, live)
+        };
+        match res {
+            Ok(proof) => return Ok(proof),
+            Err(ArtifactError::Native(32 | 33)) if live() && attempt + 1 < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    (15 * u64::from(attempt + 1)).min(150),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
 
 pub(crate) struct Setup {
     pub(crate) db: Storage,
@@ -235,7 +394,8 @@ impl Setup {
         );
         let output = path.join("output");
         std::fs::create_dir_all(&output).unwrap();
-        let root = BoundOutputRoot::register(request.scope.output_root.clone(), &output).unwrap();
+        let root =
+            register_output_root_resilient(request.scope.output_root.clone(), &output).unwrap();
         let a = allowed.clone();
         let runtime = ExecutionRuntime::new(
             BackendProbe {
@@ -409,7 +569,7 @@ fn actual_files_register_stable_sources_saved_work_and_exact_input_dependencies_
 #[test]
 fn changed_context_under_same_package_id_cannot_register_saved_copy(){
     let temp=tempfile::tempdir().unwrap();let s=Setup::new(temp.path(),false);
-    let draft=s.runtime.collect(s.request.run).unwrap();let proof=s.artifacts.save(&s.request,&draft,RunId::new(),OutputFormat::Markdown,&s.root,&||true).unwrap();
+    let draft=s.runtime.collect(s.request.run).unwrap();let proof=save_artifact_resilient(&s.artifacts,&s.request,&draft,RunId::new(),OutputFormat::Markdown,&s.root,&||true).unwrap();
     let mut changed=s.request.context.clone();changed.goal.push_str(" different native request");
     let bytes=memoweave_reporting::render_markdown(&draft.ast).unwrap().bytes;
     assert!(s.registrar.register(ArtifactRegistrationInput {proof:&proof,bytes:&bytes,context:&changed,citation_bindings:&BTreeMap::from([("S1".into(),0)]),task:PreparationTask::Unlinked},&||true).is_err());

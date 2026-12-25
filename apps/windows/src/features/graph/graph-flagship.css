@@ -1997,8 +1997,138 @@
     display: none;
   }
 }
+/* Phase 4: Quick Kind Filter Pills & 1-Click Subgraph Brief Copy Bar */
+.graph-quick-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border-subtle, var(--line));
+  background: color-mix(in srgb, var(--surface) 60%, var(--paper));
+  flex: none;
+  min-width: 0;
+}
+.graph-kind-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.graph-kind-pills::-webkit-scrollbar {
+  display: none;
+}
+.graph-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.graph-kind-pill small {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.graph-kind-pill:hover {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
+  color: var(--ink);
+}
+.graph-kind-pill.is-active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--paper));
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  color: var(--accent);
+  font-weight: 600;
+}
+.graph-kind-pill.is-active small {
+  color: var(--accent);
+}
+.graph-kind-pill-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.graph-kind-pill[data-kind="project"] .graph-kind-pill-dot { background: #0F766E; }
+.graph-kind-pill[data-kind="person"] .graph-kind-pill-dot { background: #3B66F5; }
+.graph-kind-pill[data-kind="decision"] .graph-kind-pill-dot { background: #D97706; }
+.graph-kind-pill[data-kind="task"] .graph-kind-pill-dot { background: #7C3AED; }
+:root[data-appearance-mode="dark"] .graph-kind-pill[data-kind="project"] .graph-kind-pill-dot { background: #34D399; }
+:root[data-appearance-mode="dark"] .graph-kind-pill[data-kind="person"] .graph-kind-pill-dot { background: #60A5FA; }
+:root[data-appearance-mode="dark"] .graph-kind-pill[data-kind="decision"] .graph-kind-pill-dot { background: #FBBF24; }
+:root[data-appearance-mode="dark"] .graph-kind-pill[data-kind="task"] .graph-kind-pill-dot { background: #A78BFA; }
+
+.graph-copy-brief-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.graph-copy-brief-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.graph-copy-brief-btn.is-copied {
+  border-color: color-mix(in srgb, var(--positive) 45%, var(--line));
+  background: var(--positive-surface);
+  color: var(--positive);
+}
+.graph-copy-brief-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.graph-kind-pill:focus-visible,
+.graph-copy-brief-btn:focus-visible,
+.graph-path-clear-btn:focus-visible,
+.graph-quick-connect-chip:focus-visible {
+  outline: 2px solid var(--accent-fill);
+  outline-offset: 2px;
+}
+@media (max-width: 1060px) {
+  .graph-quick-bar {
+    padding: 5px 12px;
+    gap: 8px;
+  }
+  .graph-kind-pill {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .graph-copy-brief-btn {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .graph-single-node-bar {
     animation: none !important;
+  }
+  .graph-kind-pill,
+  .graph-copy-brief-btn {
+    transition: none !important;
   }
 }

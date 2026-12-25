@@ -26,6 +26,8 @@ type Props = {
   appearance: Appearance;
   onAppearance: (next: Appearance) => void;
   onNavigate: (page: 'chat' | 'timeline' | 'graph' | 'people') => void;
+  returnTrailLabel?: string | null;
+  onReturnTrail?: () => void;
   onOpenEvent?: (eventId: string) => void;
   onOpenGraphNode?: (nodeId: string) => void;
   onDataChanged?: () => void;
@@ -259,6 +261,8 @@ export function ConversationPane(props: Props) {
           workspace={props.workspace}
           appControlHost={appControlHost}
           onModelSettings={props.onModelSettings}
+          returnTrailLabel={props.returnTrailLabel}
+          onReturnTrail={props.onReturnTrail}
           onOpenEvent={props.onOpenEvent}
           onOpenGraphNode={props.onOpenGraphNode}
           onDataChanged={props.onDataChanged}
@@ -285,6 +289,8 @@ export function ConversationPane(props: Props) {
           onRemoveQuote={props.onRemoveQuote}
           onModelSettings={props.onModelSettings}
           onPreparationTask={props.onPreparationTask}
+          returnTrailLabel={props.returnTrailLabel}
+          onReturnTrail={props.onReturnTrail}
           onOpenEvent={props.onOpenEvent}
           onOpenGraphNode={props.onOpenGraphNode}
           onDataChanged={props.onDataChanged}

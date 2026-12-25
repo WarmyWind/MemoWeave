@@ -948,6 +948,19 @@ pub struct KbDailyDigestCommitmentItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbDailyDigestProjectRollup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub project_title: String,
+    pub timeline_count: usize,
+    pub open_commitment_count: usize,
+    pub overdue_commitment_count: usize,
+    pub voice_bookmark_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_titles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbDailyDigestView {
     pub current_date: String,
     pub date_from: String,
@@ -962,6 +975,10 @@ pub struct KbDailyDigestView {
     pub open_commitments: Vec<KbDailyDigestCommitmentItem>,
     #[serde(default)]
     pub voice_bookmarks: Vec<VoiceBookmarkItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_rollups: Vec<KbDailyDigestProjectRollup>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub voice_bookmark_rollup: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1188,7 +1205,7 @@ mod tests {
             "http://tauri.localhost/",
             &mk_req(DesktopAction::KbGetDailyDigest {
                 date: None,
-                days: Some(9),
+                days: Some(15),
                 limit: None,
             }),
         )
@@ -1230,11 +1247,52 @@ mod tests {
             "http://tauri.localhost/",
             &mk_req(DesktopAction::KbGetDailyDigest {
                 date: Some("2026-12-25".into()),
-                days: Some(3),
+                days: Some(14),
                 limit: Some(20),
             }),
         )
         .unwrap_err();
         assert_eq!(ok_pass.code, "core_not_ready");
+
+        // Legacy KbDailyDigestView JSON without Phase 4 project_rollups / voice_bookmark_rollup deserializes cleanly
+        let legacy_digest: KbDailyDigestView = serde_json::from_value(serde_json::json!({
+            "current_date": "2026-12-25",
+            "date_from": "2026-12-12",
+            "date_to": "2026-12-25",
+            "days": 14,
+            "stats": {
+                "timeline_count": 0,
+                "active_node_count": 0,
+                "open_commitment_count": 0,
+                "voice_bookmark_count": 0
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_digest.days, 14);
+        assert!(legacy_digest.project_rollups.is_empty());
+        assert!(legacy_digest.voice_bookmark_rollup.is_empty());
+
+        // Legacy LocalMcpStatus JSON without Phase 3 runtime-path fields deserializes cleanly
+        let legacy_mcp: DesktopView = serde_json::from_value(serde_json::json!({
+            "kind": "local_mcp_status",
+            "enabled": true,
+            "running": true,
+            "bind_url": "http://127.0.0.1:41234",
+            "discovery_path": "C:\\Users\\demo\\local-mcp-bridge.json",
+            "token_hint": "abcd••••efgh"
+        }))
+        .unwrap();
+        let DesktopView::LocalMcpStatus {
+            python_path,
+            mcp_script_path,
+            capabilities,
+            ..
+        } = legacy_mcp
+        else {
+            panic!("expected LocalMcpStatus");
+        };
+        assert!(python_path.is_none());
+        assert!(mcp_script_path.is_none());
+        assert!(capabilities.is_empty());
     }
 }

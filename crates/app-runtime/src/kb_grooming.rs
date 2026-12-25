@@ -12,7 +12,9 @@ use self::parse::{
 use crate::{
     desktop_root::DesktopRoot,
     kb_index::extract_terms,
-    kb_store::{KbStore, StoredArchive, StoredNodeOverride, StoredTimelineEntry, now_ms},
+    kb_store::{
+        KbStore, StoredArchive, StoredKbEdge, StoredNodeOverride, StoredTimelineEntry, now_ms,
+    },
 };
 use memoweave_desktop::{
     KbArchiveMode, KbArchiveTarget, KbGraphNode, KbGraphQuery, KbGroomProposal, KbGroomRunResult,
@@ -129,7 +131,10 @@ fn build_value_conflict_proposals(claims: Vec<FieldClaim>) -> Vec<DraftProposal>
         } else {
             continue;
         };
-        let target_node_id = newest.target_node_id.clone().or(old_target);
+        let target_node_id = newest.target_node_id.clone().or(old_target.clone());
+        let old_node_id = old_target.filter(|oid| target_node_id.as_deref() != Some(oid.as_str()));
+        let same_day_contradiction =
+            old_node_id.is_some() && !old_date.is_empty() && old_date == newest.date_label;
         let seed = format!("value_conflict:{subj_lc}:{field}:{old_norm}:{}", newest.norm_value);
         out.push(DraftProposal {
             kind: "value_conflict",
@@ -145,6 +150,8 @@ fn build_value_conflict_proposals(claims: Vec<FieldClaim>) -> Vec<DraftProposal>
                 "old_source_id": old_src, "new_source_id": newest.source_id,
                 "old_excerpt": old_ex, "new_excerpt": newest.excerpt,
                 "target_node_id": target_node_id,
+                "old_node_id": old_node_id,
+                "same_day_contradiction": same_day_contradiction,
             }),
             fingerprint: fp(&seed),
         });
@@ -308,13 +315,23 @@ fn build_outdated_proposals(items: Vec<DecisionItem>) -> Vec<DraftProposal> {
         if group.len() < 2 {
             continue;
         }
-        group.sort_by(|a, b| a.date_label.cmp(&b.date_label).then(a.ts_order.cmp(&b.ts_order)));
+        group.sort_by(|a, b| {
+            let a_cue = has_supersede_cue(&format!("{} {}", a.title, a.body));
+            let b_cue = has_supersede_cue(&format!("{} {}", b.title, b.body));
+            a.date_label
+                .cmp(&b.date_label)
+                .then(a_cue.cmp(&b_cue))
+                .then(a.ts_order.cmp(&b.ts_order))
+        });
         let newest = group.last().unwrap();
         let newest_text = format!("{} {}", newest.title, newest.body);
         let (nbg, nasc) = extract_terms(&newest_text);
         let cue = has_supersede_cue(&newest_text);
         for older in &group[..group.len() - 1] {
-            if older.id == newest.id || older.ts_order >= newest.ts_order {
+            let older_has_cue = has_supersede_cue(&format!("{} {}", older.title, older.body));
+            let same_day_explicit =
+                cue && !older_has_cue && !older.date_label.is_empty() && older.date_label == newest.date_label;
+            if older.id == newest.id || (older.ts_order >= newest.ts_order && !same_day_explicit) {
                 continue;
             }
             if (older.kind == "section" || newest.kind == "section") && !cue {
@@ -845,9 +862,36 @@ impl DesktopRoot {
     fn apply_groom_supersede(&self, payload: &Value) -> Result<(), UiError> {
         let older_kind = payload.get("older_kind").and_then(Value::as_str).unwrap_or("node");
         let older_id = payload.get("older_id").and_then(Value::as_str).unwrap_or("").trim();
+        let newer_kind = payload.get("newer_kind").and_then(Value::as_str).unwrap_or("");
+        let newer_id = payload.get("newer_id").and_then(Value::as_str).unwrap_or("").trim();
         if !older_id.is_empty() {
             let target = KbArchiveTarget { target_kind: older_kind.to_owned(), target_id: older_id.to_owned() };
             self.kb.set_archive(&[target], true, Some("superseded"), Some("已被更新决策替代"))?;
+            // Evolve KG decision lineage cleanly when both older and newer decisions are KG nodes.
+            if older_kind == "node"
+                && newer_kind == "node"
+                && !newer_id.is_empty()
+                && newer_id != older_id
+            {
+                let ts = now_ms();
+                let eid = format!(
+                    "kb-edge:groom-supersedes:{}",
+                    &fp(&format!("{newer_id}->{older_id}"))[..16]
+                );
+                let _ = self.kb.upsert_edge(&StoredKbEdge {
+                    id: eid,
+                    from_id: newer_id.to_owned(),
+                    to_id: older_id.to_owned(),
+                    relation: "supersedes".into(),
+                    relation_label: "替代".into(),
+                    note: Some("治理确认新决策替代旧决策".into()),
+                    origin: "curated".into(),
+                    evidence_ids: vec![],
+                    created_ms: ts,
+                    updated_ms: ts,
+                    deleted: false,
+                });
+            }
         }
         Ok(())
     }
@@ -856,6 +900,7 @@ impl DesktopRoot {
         let Some(node_id) = payload.get("target_node_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
             return Ok(());
         };
+        let field = payload.get("field").and_then(Value::as_str).unwrap_or("");
         let field_lbl = payload.get("field_label").and_then(Value::as_str).unwrap_or("属性");
         let new_val = payload.get("new_value").and_then(Value::as_str).unwrap_or("");
         let old_val = payload.get("old_value").and_then(Value::as_str).unwrap_or("");
@@ -883,6 +928,96 @@ impl DesktopRoot {
             ov.summary = Some(sum);
             ov.updated_ms = ts;
             self.kb.upsert_override(&ov)?;
+        }
+        // Safe automatic KG evolution: when two distinct active nodes disagreed and user accepts
+        // the newer value, link `supersedes` (`target_node_id -> old_node_id`) for lineage auditability.
+        if let Some(old_nid) = payload
+            .get("old_node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != node_id)
+        {
+            let eid = format!(
+                "kb-edge:groom-supersedes:{}",
+                &fp(&format!("{node_id}->{old_nid}"))[..16]
+            );
+            let _ = self.kb.upsert_edge(&StoredKbEdge {
+                id: eid,
+                from_id: node_id.to_owned(),
+                to_id: old_nid.to_owned(),
+                relation: "supersedes".into(),
+                relation_label: "替代".into(),
+                note: Some(format!("治理确认最新{field_lbl}：{new_val}")),
+                origin: "curated".into(),
+                evidence_ids: vec![],
+                created_ms: ts,
+                updated_ms: ts,
+                deleted: false,
+            });
+        }
+        // Safe automatic KG evolution: on accepted `owner` update, link ONLY when there is a
+        // strictly unique, unambiguous active `person` node matching `new_val` (zero homonym risk).
+        let clean_owner = new_val.trim();
+        if field == "owner" && clean_owner.chars().count() >= 2 {
+            let archives = self.kb.list_archives().unwrap_or_default();
+            let merges = self.kb.list_merges().unwrap_or_default();
+            let overrides = self.kb.list_overrides().unwrap_or_default();
+            let person_nodes = self
+                .kb
+                .list_active_nodes_by_kind(&["person"], 256)
+                .unwrap_or_default();
+            let mut matched_ids: Vec<String> = Vec::new();
+            for p in person_nodes {
+                let canon_id = KbStore::resolve_merge_target(&merges, &p.id);
+                if canon_id != p.id
+                    || archives
+                        .get(&("node".into(), p.id.clone()))
+                        .is_some_and(|a| a.archived)
+                    || overrides.get(&p.id).is_some_and(|o| o.deleted)
+                {
+                    continue;
+                }
+                let eff_title = overrides
+                    .get(&p.id)
+                    .and_then(|o| o.title.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&p.title);
+                let eff_aliases = overrides
+                    .get(&p.id)
+                    .and_then(|o| o.aliases.as_deref())
+                    .unwrap_or(&p.aliases);
+                let aliases = crate::kb_context::dedup_resolver::extract_bilingual_aliases(
+                    eff_title,
+                    eff_aliases,
+                );
+                if aliases.iter().any(|a| a.eq_ignore_ascii_case(clean_owner))
+                    && !matched_ids.contains(&p.id)
+                {
+                    matched_ids.push(p.id);
+                }
+            }
+            if matched_ids.len() == 1 {
+                let pid = &matched_ids[0];
+                if pid != node_id {
+                    let eid = format!(
+                        "kb-edge:groom-owner:{}",
+                        &fp(&format!("{pid}->{node_id}"))[..16]
+                    );
+                    let _ = self.kb.upsert_edge(&StoredKbEdge {
+                        id: eid,
+                        from_id: pid.clone(),
+                        to_id: node_id.to_owned(),
+                        relation: "owner".into(),
+                        relation_label: "负责".into(),
+                        note: Some(format!("治理确认最新负责人：{clean_owner}")),
+                        origin: "curated".into(),
+                        evidence_ids: vec![],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1213,5 +1348,250 @@ mod tests {
         let r_err = root.run_kb_grooming_impl(true, true).unwrap();
         assert!(!r_err.used_deep_model);
         assert!(r_err.deep_note.as_deref().unwrap().contains("turn_timeout"));
+    }
+
+    #[test]
+    fn r72_grooming_validates_date_bounds_and_evolves_supersedes_and_unambiguous_owner_edges() {
+        // 1. parse_any_date rejects non-adjacent year digits & out-of-range dates, skips "上个月"
+        assert!(parse::parse_any_date("交付日期：3月2026年5日").is_none());
+        assert!(parse::parse_any_date("交付日期：13月10日").is_none());
+        assert!(parse::parse_any_date("交付日期：5月32日").is_none());
+        assert_eq!(
+            parse::parse_any_date("上个月评审过，5月18号上线").map(|(r, _)| r),
+            Some("5月18日".to_owned())
+        );
+
+        let (_dir, root) = open_root();
+        // 2. Node-to-node outdated_decision -> `supersede` creates `supersedes` edge in KG!
+        let DesktopView::KbNodeSaved { node: dec_old } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "decision".into(),
+                    title: "苍穹总线存储选型初版".into(),
+                    summary: "苍穹总线采用单机MySQL方案。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let DesktopView::KbNodeSaved { node: dec_new } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "decision".into(),
+                    title: "苍穹总线存储选型最新决议".into(),
+                    summary: "苍穹总线存储方案改为TiDB集群，废止原单机方案。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+
+        // 3. Project owner value_conflict -> `accept` creates `owner` edge ONLY when person is unique!
+        let DesktopView::KbNodeSaved { node: proj } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "玄鸟治理专项".into(),
+                    summary: "玄鸟治理专项负责人陈明，当前负责推进。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        let DesktopView::KbNodeSaved { node: p_lin } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "person".into(),
+                    title: "林知微".into(),
+                    summary: "治理负责人".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        let tomorrow_date = format_ms_date(now_ms() + 86_400_000);
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "decision".into(),
+                    title: "玄鸟治理专项负责人变更".into(),
+                    body: "经管理会确认，玄鸟治理专项负责人变更为林知微。".into(),
+                    occurred_date: tomorrow_date.clone(),
+                    occurred_time: "15:00".into(),
+                    tags: vec![],
+                    project_id: Some(proj.id.clone()),
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        );
+        // Ambiguous homonym owner case: two 王主任 -> MUST NOT create owner edge!
+        let DesktopView::KbNodeSaved { node: proj_hom } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "青禾审计专项".into(),
+                    summary: "青禾审计专项负责人陈明。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "person".into(),
+                    title: "王主任".into(),
+                    summary: "财务部".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: Some("财务部 FIN-101".into()),
+                    evidence_ids: vec![],
+                },
+            },
+        );
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "person".into(),
+                    title: "王主任".into(),
+                    summary: "研发部".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: Some("研发部 RD-202".into()),
+                    evidence_ids: vec![],
+                },
+            },
+        );
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "decision".into(),
+                    title: "青禾审计专项负责人变更".into(),
+                    body: "青禾审计专项负责人变更为王主任。".into(),
+                    occurred_date: tomorrow_date,
+                    occurred_time: "15:00".into(),
+                    tags: vec![],
+                    project_id: Some(proj_hom.id.clone()),
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        );
+
+        let DesktopView::KbGroomRunResult { result } =
+            ask(&root, DesktopAction::RunKbGrooming { deep: false, force: true })
+        else {
+            panic!()
+        };
+        let out_prop = result
+            .proposals
+            .iter()
+            .find(|p| p.kind == "outdated_decision" && p.payload["older_id"] == dec_old.id)
+            .expect("missing node-to-node outdated_decision proposal");
+        let _ = ask(
+            &root,
+            DesktopAction::ResolveKbGroomProposal {
+                proposal_id: out_prop.id.clone(),
+                action: "supersede".into(),
+            },
+        );
+        let edges_after_sup = root.kb.list_edges(false).unwrap();
+        assert!(
+            edges_after_sup.iter().any(|e| {
+                e.relation == "supersedes" && e.from_id == dec_new.id && e.to_id == dec_old.id
+            }),
+            "supersede must create supersedes edge newer -> older: {edges_after_sup:?}"
+        );
+
+        let own_prop = result
+            .proposals
+            .iter()
+            .find(|p| {
+                p.kind == "value_conflict"
+                    && p.payload["field"] == "owner"
+                    && p.payload["new_value"] == "林知微"
+            })
+            .expect("missing unique owner conflict proposal");
+        let _ = ask(
+            &root,
+            DesktopAction::ResolveKbGroomProposal {
+                proposal_id: own_prop.id.clone(),
+                action: "accept".into(),
+            },
+        );
+        let hom_prop = result
+            .proposals
+            .iter()
+            .find(|p| {
+                p.kind == "value_conflict"
+                    && p.payload["field"] == "owner"
+                    && p.payload["new_value"] == "王主任"
+            })
+            .expect("missing homonym owner conflict proposal");
+        let _ = ask(
+            &root,
+            DesktopAction::ResolveKbGroomProposal {
+                proposal_id: hom_prop.id.clone(),
+                action: "accept".into(),
+            },
+        );
+        let edges_after_own = root.kb.list_edges(false).unwrap();
+        assert!(
+            edges_after_own.iter().any(|e| {
+                e.relation == "owner" && e.from_id == p_lin.id && e.to_id == proj.id
+            }),
+            "accepting unique owner change must create owner edge 林知微 -> 玄鸟治理专项"
+        );
+        assert!(
+            !edges_after_own
+                .iter()
+                .any(|e| e.relation == "owner" && e.to_id == proj_hom.id),
+            "accepting ambiguous homonym 王主任 MUST NOT create an arbitrary owner edge"
+        );
     }
 }

@@ -533,3 +533,110 @@
             updated.action_items
         );
     }
+
+    #[test]
+    fn phase3_sleep_wake_clock_drift_reconnect_backoff_and_wake_session_flush() {
+        // 1. Deterministic sleep/hibernate wake detection covering BOTH Windows QPC-advancing
+        //    S3/Modern Standby/S4 suspend gaps AND QPC-paused hibernate / NTP wall-clock jumps.
+        assert!(!ClockDriftDetector::is_wake_gap(1_000, 1_000, WAKE_CLOCK_JUMP_MS));
+        assert!(!ClockDriftDetector::is_wake_gap(1_500, 1_520, WAKE_CLOCK_JUMP_MS));
+        assert!(!ClockDriftDetector::is_wake_gap(5_000, 20_000, WAKE_CLOCK_JUMP_MS));
+        assert!(!ClockDriftDetector::is_wake_gap(15_000, 15_000, WAKE_CLOCK_JUMP_MS));
+        assert!(
+            ClockDriftDetector::is_wake_gap(1_500, 35_000, WAKE_CLOCK_JUMP_MS),
+            "wall-clock forward jump >= 30s (QPC-paused sleep/NTP) must trigger"
+        );
+        assert!(
+            ClockDriftDetector::is_wake_gap(1_500, 8 * 3_600_000, WAKE_CLOCK_JUMP_MS),
+            "8-hour QPC-paused hibernate wake must trigger"
+        );
+        assert!(
+            ClockDriftDetector::is_wake_gap(8 * 3_600_000, 8 * 3_600_000, WAKE_CLOCK_JUMP_MS),
+            "8-hour Windows 10/11 QPC-advancing Modern Standby / S3 / S4 wake must trigger"
+        );
+        assert!(
+            ClockDriftDetector::is_wake_gap(45_000, 45_000, WAKE_CLOCK_JUMP_MS),
+            "45s QPC-advancing suspend gap on 1.5s audio watcher tick must trigger"
+        );
+        assert!(
+            !ClockDriftDetector::is_wake_gap(45_000, 45_000, 60_000),
+            "45s interval under 60s screen-worker threshold must NOT false-trigger"
+        );
+        assert!(
+            ClockDriftDetector::is_wake_gap(65_000, 65_000, 60_000),
+            "65s QPC-advancing suspend gap on screen worker must trigger"
+        );
+        assert!(
+            ClockDriftDetector::is_wake_gap(1_500, -40_000, WAKE_CLOCK_JUMP_MS),
+            "backward NTP clock step >= 30s must trigger"
+        );
+
+        // 2. Bounded exponential reconnect backoff (`2s -> 4s -> 8s -> 15s -> 30s` cap).
+        let mut backoff = ReconnectBackoff::default();
+        let t0 = Instant::now();
+        assert!(backoff.can_attempt(t0));
+        let expected_secs = [2u64, 4, 8, 15, 30, 30, 30];
+        let mut cursor = t0;
+        for (idx, &secs) in expected_secs.iter().enumerate() {
+            let delay = backoff.record_failure(cursor);
+            assert_eq!(delay, Duration::from_secs(secs), "step {idx} mismatch");
+            assert!(!backoff.can_attempt(cursor + Duration::from_secs(secs) - Duration::from_millis(1)));
+            assert!(backoff.can_attempt(cursor + Duration::from_secs(secs)));
+            cursor += Duration::from_secs(secs);
+        }
+        assert_eq!(backoff.consecutive_failures(), 7);
+        backoff.record_success();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert!(backoff.can_attempt(t0));
+
+        // 3. `handle_wake_jump()` flushes active coalescer audio & screen sessions AND resets backoff.
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let snap = root.profile().policy().snapshot().unwrap();
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action: DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: snap.epochs.policy,
+            },
+        })
+        .unwrap();
+
+        let coalescer = root.perception_coalescer_for_test();
+        let audio = root.audio_for_test();
+        let t_base = crate::kb_store::now_ms();
+        let pre_sleep_id = coalescer
+            .record_audio_segment("桌面麦克风", "休眠前确认了第一阶段计划。", None, t_base)
+            .expect("pre-sleep audio entry");
+        assert_eq!(coalescer.active_audio_entry_id(), Some(pre_sleep_id));
+
+        {
+            let mut b = audio.proactive_backoff.lock().unwrap();
+            b.record_failure(Instant::now());
+            b.record_failure(Instant::now());
+            assert_eq!(b.consecutive_failures(), 2);
+        }
+
+        // Trigger wake recovery handler.
+        audio.handle_wake_jump();
+        assert_eq!(
+            coalescer.active_audio_entry_id(),
+            None,
+            "wake jump must flush pre-sleep coalescer audio session"
+        );
+        assert_eq!(
+            audio.proactive_backoff.lock().unwrap().consecutive_failures(),
+            0,
+            "wake jump must reset reconnect backoff for immediate post-wake recovery"
+        );
+
+        // Next utterance after wake starts a clean NEW timeline entry rather than merging into pre-sleep!
+        let post_wake_id = coalescer
+            .record_audio_segment("桌面麦克风", "次日唤醒后开始新的需求评审。", None, t_base + 5_000)
+            .expect("post-wake audio entry");
+        assert_ne!(
+            post_wake_id, pre_sleep_id,
+            "post-wake utterance must NOT merge into flushed pre-sleep session"
+        );
+    }

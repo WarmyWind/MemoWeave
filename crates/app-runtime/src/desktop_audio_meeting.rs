@@ -110,6 +110,7 @@ impl DesktopAudio {
         policy: &PerceptionPolicy,
         audio_allowed: bool,
     ) -> Option<crate::system_ergonomics::FinishedMeetingSession> {
+        self.supervise_resilience();
         let was_active = self
             .dual_track_status
             .lock()

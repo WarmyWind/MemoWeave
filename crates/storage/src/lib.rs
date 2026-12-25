@@ -21,6 +21,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 pub use writer::*;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -208,6 +209,12 @@ const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 /// when WAL exceeds 8 MiB and no interactive writers are waiting.
 const PASSIVE_CHECKPOINT_COMMIT_INTERVAL: u64 = 128;
 const PASSIVE_CHECKPOINT_WAL_BYTES: u64 = 8 * 1024 * 1024;
+/// Default idle TTL for pooled read-only SQLCipher connections (5 min) so 24x7
+/// uptime does not pin 32 MiB of idle reader page caches or stale WAL read-marks.
+const READER_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Minimum WAL size (4 MiB) before `trim_idle_resources` triggers a non-blocking
+/// `PASSIVE` checkpoint.
+const IDLE_TRIM_WAL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct PriorityState {
@@ -239,6 +246,15 @@ pub struct WalCheckpointStatus {
     pub checkpointed_frames: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleTrimReport {
+    pub evicted_readers: usize,
+    pub remaining_idle_readers: usize,
+    pub wal_checkpointed: bool,
+    pub wal_busy: bool,
+    pub wal_bytes_before: u64,
+}
+
 struct Shared {
     path: PathBuf,
     key: DatabaseKey,
@@ -248,12 +264,17 @@ struct Shared {
     priority_state: Mutex<PriorityState>,
     priority_cv: Condvar,
     interactive_waiters_hint: AtomicUsize,
+    committed_memory_seq: AtomicU64,
     telemetry: TelemetryCounters,
+}
+struct IdleReader {
+    connection: Connection,
+    last_used: Instant,
 }
 #[derive(Default)]
 struct ReadPool {
     generation: u64,
-    idle: Vec<Connection>,
+    idle: Vec<IdleReader>,
 }
 struct ReadLease<'a> {
     shared: &'a Shared,
@@ -270,7 +291,10 @@ impl Drop for ReadLease<'_> {
             && pool.idle.len() < 8
             && let Some(connection) = self.connection.take()
         {
-            pool.idle.push(connection);
+            pool.idle.push(IdleReader {
+                connection,
+                last_used: Instant::now(),
+            });
         }
     }
 }
@@ -358,6 +382,13 @@ impl Storage {
         let _ = connection.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES);
         let _ = connection.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES);
         migrations.apply(&mut connection)?;
+        let initial_seq: i64 = connection
+            .query_row(
+                "SELECT memory_seq FROM sto_commit_state WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         Ok(Self {
             shared: Arc::new(Shared {
                 path: path.as_ref().to_owned(),
@@ -372,8 +403,86 @@ impl Storage {
                 priority_state: Mutex::new(PriorityState::default()),
                 priority_cv: Condvar::new(),
                 interactive_waiters_hint: AtomicUsize::new(0),
+                committed_memory_seq: AtomicU64::new(initial_seq.max(0) as u64),
                 telemetry: TelemetryCounters::default(),
             }),
+        })
+    }
+    /// Lock-free snapshot of the latest committed `sto_commit_state.memory_seq`.
+    /// Increments atomically on every committed transaction across all module owners
+    /// (`KBG`, `MEM`, `ING`, `UND`, `STO`) so read caches invalidate without writer contention.
+    pub fn committed_memory_seq(&self) -> u64 {
+        self.shared.committed_memory_seq.load(Ordering::Acquire)
+    }
+    pub fn idle_reader_count(&self) -> usize {
+        self.shared
+            .readers
+            .lock()
+            .map(|pool| pool.idle.len())
+            .unwrap_or(0)
+    }
+    /// Periodic 24x7 idle maintenance: evicts pooled read connections idle longer than
+    /// 5 minutes (releasing SQLCipher page caches & WAL read-marks) and triggers a
+    /// non-blocking `PASSIVE` WAL checkpoint when WAL >= 4 MiB and no writer is busy.
+    pub fn trim_idle_resources(&self) -> Result<IdleTrimReport> {
+        self.trim_idle_resources_with_ttl(READER_IDLE_TTL, IDLE_TRIM_WAL_BYTES)
+    }
+    pub fn trim_idle_resources_with_ttl(
+        &self,
+        max_idle: Duration,
+        min_wal_bytes: u64,
+    ) -> Result<IdleTrimReport> {
+        let mut dropped_conns: Vec<Connection> = Vec::new();
+        let remaining_idle_readers = {
+            let mut pool = self
+                .shared
+                .readers
+                .lock()
+                .map_err(|_| StorageError::WriterUnavailable)?;
+            let mut kept = Vec::with_capacity(pool.idle.len());
+            for entry in pool.idle.drain(..) {
+                if entry.last_used.elapsed() >= max_idle {
+                    dropped_conns.push(entry.connection);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            pool.idle = kept;
+            pool.idle.len()
+        };
+        let evicted_readers = dropped_conns.len();
+        // Drop evicted SQLite connections OUTSIDE the pool mutex.
+        drop(dropped_conns);
+
+        let mut wal_os = self.shared.path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_bytes_before = std::fs::metadata(PathBuf::from(wal_os))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut wal_checkpointed = false;
+        let mut wal_busy = false;
+        if wal_bytes_before >= min_wal_bytes
+            && self.shared.interactive_waiters_hint.load(Ordering::Acquire) == 0
+            && let Ok(conn) = self.shared.connection.try_lock()
+            && let Ok((busy, _, _)) = conn.query_row(
+                "PRAGMA wal_checkpoint(PASSIVE)",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+        {
+            wal_checkpointed = true;
+            wal_busy = busy != 0;
+            self.shared
+                .telemetry
+                .passive_checkpoints
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(IdleTrimReport {
+            evicted_readers,
+            remaining_idle_readers,
+            wal_checkpointed,
+            wal_busy,
+            wal_bytes_before,
         })
     }
     pub fn write_telemetry(&self) -> WriteTelemetry {
@@ -474,7 +583,7 @@ impl ReadView {
                 .readers
                 .lock()
                 .map_err(|_| StorageError::WriterUnavailable)?;
-            (pool.generation, pool.idle.pop())
+            (pool.generation, pool.idle.pop().map(|r| r.connection))
         };
         let conn = match pooled {
             Some(connection) => connection,

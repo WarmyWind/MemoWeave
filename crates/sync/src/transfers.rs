@@ -194,6 +194,43 @@ impl TransferStore {
         }
     }
 
+    pub(crate) fn authorizes_prior_generation_capture(
+        &self,
+        device: DeviceId,
+        current_generation: u64,
+        control: &ControlVersion,
+    ) -> bool {
+        if current_generation <= 1 || control.validate().is_err() {
+            return false;
+        }
+        let Ok(version) = i64::try_from(control.version) else {
+            return false;
+        };
+        self.reader
+            .query(|c| {
+                c.query_row(
+                    "SELECT trust_generation, policy_epoch, deletion_epoch, applied \
+                     FROM syn_capture_controls \
+                     WHERE device_id=?1 AND version=?2",
+                    params![device.to_string(), version],
+                    |r| {
+                        Ok((
+                            sql_u64(r, 0)?,
+                            sql_u64(r, 1)?,
+                            sql_u64(r, 2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    },
+                )
+            })
+            .is_ok_and(|(generation, policy, deletion, applied)| {
+                applied
+                    && generation < current_generation
+                    && policy == control.epochs.policy
+                    && deletion == control.epochs.deletion
+            })
+    }
+
     pub(crate) fn processed_for_work(
         &self,
         device: DeviceId,

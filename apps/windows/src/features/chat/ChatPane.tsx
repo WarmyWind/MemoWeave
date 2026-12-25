@@ -99,6 +99,8 @@ export function ChatPane({
   onDraftChange: setInput,
   onModelSettings,
   onPreparationTask,
+  returnTrailLabel = null,
+  onReturnTrail,
   onOpenEvent,
   onOpenGraphNode,
   onDataChanged,
@@ -136,6 +138,8 @@ export function ChatPane({
   onDraftChange: (text: string, expectedText?: string) => void;
   onModelSettings: () => void;
   onPreparationTask: (id: string) => void;
+  returnTrailLabel?: string | null;
+  onReturnTrail?: () => void;
   onOpenEvent?: (eventId: string) => void;
   onOpenGraphNode?: (nodeId: string) => void;
   onDataChanged?: () => void;
@@ -1313,6 +1317,8 @@ export function ChatPane({
       onDrop={e => void handleHtmlDrop(e)}
     >
       <ChatToolbarHeader
+        returnTrailLabel={returnTrailLabel}
+        onReturnTrail={onReturnTrail}
         connectionSlot={
           <ConversationConnection
             route={harnessName}

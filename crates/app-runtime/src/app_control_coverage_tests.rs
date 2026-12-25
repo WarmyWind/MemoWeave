@@ -912,6 +912,7 @@ fn app_control_e2e_ui_preferences_export_navigate_emergency_stop_and_approval() 
     // 4. ApprovalRequired gates across domains (HTTP bridge & ToolBroker)
     for (tool, args) in [
         ("memoweave_capture_and_perception", json!({"action": "start_audio"})),
+        ("memoweave_capture_and_perception", json!({"action": "mic_self_check"})),
         ("memoweave_capture_and_perception", json!({"action": "start_screen"})),
         ("memoweave_app_settings", json!({"action": "update_retention", "work_days": 30})),
         ("memoweave_agent_and_models", json!({"action": "set_local_mcp_enabled", "enabled": true})),
@@ -1012,6 +1013,7 @@ fn local_mcp_server_is_default_off_opt_in_atomic_and_cleans_up_on_disable_and_dr
         running,
         bind_url,
         token_hint,
+        capabilities,
         ..
     } = ask(&root, DesktopAction::GetLocalMcpStatus {}).unwrap()
     else {
@@ -1022,6 +1024,7 @@ fn local_mcp_server_is_default_off_opt_in_atomic_and_cleans_up_on_disable_and_dr
     assert!(bind_url.is_none());
     assert!(token_hint.is_none());
     assert!(!discovery_file.exists());
+    assert_eq!(capabilities, vec!["tools", "resources", "prompts", "health"]);
 
     // 2. Opt-in ON -> starts loopback server & writes local-mcp-bridge.json
     let DesktopView::LocalMcpStatus {
@@ -2389,6 +2392,7 @@ fn p1_02_hardened_risk_tiers_and_emergency_stop_guards() {
             json!({"action": "grant_capture", "device_id": "00000000-0000-0000-0000-000000000001"}),
         ),
         ("memoweave_capture_and_perception", json!({"action": "start_audio"})),
+        ("memoweave_capture_and_perception", json!({"action": "mic_self_check"})),
         ("memoweave_capture_and_perception", json!({"action": "start_screen"})),
         ("memoweave_capture_and_perception", json!({"action": "resume_all"})),
         (
@@ -3614,4 +3618,540 @@ fn phase2_typed_ipc_daily_digest_commitments_and_builtin_pi_insights_roundtrip()
     assert_eq!(acc.cross_modal_evidence[0].modality, "voice");
     acc.clear();
     assert!(acc.is_empty());
+}
+
+#[test]
+fn phase4_14day_daily_digest_project_and_bookmark_rollups_and_schema_parity() {
+    let (_dir, root) = open_enabled_root();
+    let kb = root.kb_store_for_test();
+    let now = crate::kb_store::now_ms();
+    let today_str = crate::kb_context::current_shanghai_date();
+    let today = chrono::NaiveDate::parse_from_str(&today_str, "%Y-%m-%d").unwrap();
+    let ten_days_ago = (today - chrono::Duration::days(10))
+        .format("%Y-%m-%d")
+        .to_string();
+    let twenty_days_ago = (today - chrono::Duration::days(20))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // Seed canonical project + legacy merged project alias
+    kb.upsert_node(&StoredKbNode {
+        id: "proj-star-canon".into(),
+        kind: "project".into(),
+        title: "星桥三期交付".into(),
+        summary: "核心主项目".into(),
+        tags: vec![],
+        aliases: vec![],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: true,
+        origin: "manual".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_node(&StoredKbNode {
+        id: "proj-star-legacy".into(),
+        kind: "project".into(),
+        title: "星桥旧称".into(),
+        summary: "已合并旧称".into(),
+        tags: vec![],
+        aliases: vec![],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: false,
+        origin: "manual".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+    kb.record_merges(
+        "proj-star-canon",
+        &[("proj-star-legacy".into(), "星桥旧称".into())],
+    )
+    .unwrap();
+
+    // 1) Entry 10 days ago (inside 14-day window, outside 7-day window) linked to legacy merged project ID
+    let tl_10d = root
+        .kb_create_timeline_entry_impl(&memoweave_desktop::KbCreateTimelineEntryInput {
+            entry_type: "meeting".into(),
+            title: "星桥三期里程碑评审".into(),
+            body: "确认十日前架构方案".into(),
+            occurred_date: ten_days_ago.clone(),
+            occurred_time: "10:00".into(),
+            tags: vec![],
+            project_id: Some("proj-star-legacy".into()),
+            person_ids: vec![],
+            todo_status: None,
+        })
+        .unwrap();
+
+    // 2) Overdue open commitment on canonical project
+    let _todo_overdue = root
+        .kb_create_timeline_entry_impl(&memoweave_desktop::KbCreateTimelineEntryInput {
+            entry_type: "todo".into(),
+            title: "补交星桥压测报告".into(),
+            body: "需周五前提交".into(),
+            occurred_date: ten_days_ago.clone(),
+            occurred_time: "15:00".into(),
+            tags: vec![],
+            project_id: Some("proj-star-canon".into()),
+            person_ids: vec![],
+            todo_status: Some("open".into()),
+        })
+        .unwrap();
+
+    // 3) Out-of-window entry 20 days ago (must NOT enter 14-day timeline_entries)
+    let _tl_20d = root
+        .kb_create_timeline_entry_impl(&memoweave_desktop::KbCreateTimelineEntryInput {
+            entry_type: "note".into(),
+            title: "二十天前草稿".into(),
+            body: "超出14天窗口".into(),
+            occurred_date: twenty_days_ago,
+            occurred_time: "09:00".into(),
+            tags: vec![],
+            project_id: Some("proj-star-canon".into()),
+            person_ids: vec![],
+            todo_status: None,
+        })
+        .unwrap();
+
+    // 4) Two voice bookmarks in window: one decision linked to tl_10d (rolls into proj-star-canon), one unlinked action
+    ask(
+        &root,
+        DesktopAction::AddVoiceBookmark {
+            source_id: None,
+            timeline_entry_id: Some(tl_10d.id.to_string()),
+            offset_ms: Some(42_000),
+            label: Some("确定蓝绿发布窗口".into()),
+            category: Some("decision".into()),
+            note: Some("全票通过".into()),
+        },
+    )
+    .unwrap();
+    ask(
+        &root,
+        DesktopAction::AddVoiceBookmark {
+            source_id: None,
+            timeline_entry_id: None,
+            offset_ms: Some(85_000),
+            label: Some("整理客户回访清单".into()),
+            category: Some("action".into()),
+            note: Some("独立行动项".into()),
+        },
+    )
+    .unwrap();
+
+    // Verify DesktopAction::KbGetDailyDigest with days=14
+    let DesktopView::KbDailyDigest { digest } = ask(
+        &root,
+        DesktopAction::KbGetDailyDigest {
+            date: Some(today_str.clone()),
+            days: Some(14),
+            limit: Some(30),
+        },
+    )
+    .unwrap() else {
+        panic!("expected DesktopView::KbDailyDigest");
+    };
+    assert_eq!(digest.days, 14);
+    assert_eq!(digest.date_to, today_str);
+    assert_eq!(digest.timeline_entries.len(), 2, "only entries inside 14-day window");
+    assert_eq!(digest.voice_bookmarks.len(), 2);
+    assert_eq!(digest.voice_bookmark_rollup.get("decision"), Some(&1));
+    assert_eq!(digest.voice_bookmark_rollup.get("action"), Some(&1));
+
+    let star = digest
+        .project_rollups
+        .iter()
+        .find(|r| r.project_id.as_deref() == Some("proj-star-canon"))
+        .expect("canonical project rollup must merge legacy project_id");
+    assert_eq!(star.project_title, "星桥三期交付");
+    assert_eq!(star.timeline_count, 2);
+    assert_eq!(star.open_commitment_count, 1);
+    assert_eq!(star.overdue_commitment_count, 1);
+    assert_eq!(star.voice_bookmark_count, 1);
+    assert!(star.recent_titles.iter().any(|t| t == "星桥三期里程碑评审"));
+
+    let ungrouped = digest
+        .project_rollups
+        .iter()
+        .find(|r| r.project_id.is_none())
+        .expect("unlinked bookmark should roll into ungrouped bucket");
+    assert_eq!(ungrouped.project_title, "未归属项目");
+    assert_eq!(ungrouped.voice_bookmark_count, 1);
+
+    // Verify MCP/FC schema parity exposes days.maximum == 14 and returns identical rollup data
+    let kb_spec = AppControlRegistry::all_tools()
+        .into_iter()
+        .find(|t| t.name == "memoweave_kb_query")
+        .unwrap();
+    assert_eq!(kb_spec.input_schema["properties"]["days"]["maximum"], 14);
+    let mcp_out = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_daily_digest", "date": today_str, "days": 14, "limit": 30 }),
+        false,
+    );
+    assert!(mcp_out.ok, "14-day MCP get_daily_digest failed: {:?}", mcp_out.error);
+    let mcp_val = mcp_out.result.unwrap();
+    assert_eq!(mcp_val["days"], 14);
+    assert_eq!(mcp_val["voice_bookmark_rollup"]["decision"], 1);
+    assert!(mcp_val["project_rollups"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn red_team_security_guards_voice_bookmarks_sourceless_allowlist_and_mic_check() {
+    use memoweave_domain::{
+        GrantId, OccurrenceTime, RevisionId, RevisionRef, SourceKind, SourceRef, StreamId,
+        TemporalContext, TimeMark,
+    };
+    use memoweave_ingestion::{
+        Availability, ImportPurpose, ProcessingState, SourceAvailability, SourceLifecycle,
+        SourceRecord, UnavailableReason,
+    };
+    use memoweave_policy::{Channel, Grant, Permission, Resource, UseScope};
+    use memoweave_storage::rusqlite;
+    use sha2::{Digest, Sha256};
+
+    let (_dir, root) = open_enabled_root();
+    let profile = root.profile().clone();
+    let snap = profile.policy().snapshot().unwrap();
+    let res_ok = Resource {
+        channel: Channel::File,
+        id: "rt-public-doc".into(),
+    };
+    let res_secret = Resource {
+        channel: Channel::File,
+        id: "rt-secret-doc".into(),
+    };
+    let mut grants = snap.grants;
+    for res in [&res_ok, &res_secret] {
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [res.clone()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+    }
+    profile
+        .policy()
+        .replace_grants(snap.epochs.policy, grants, "red-team-security-guards-test")
+        .unwrap();
+
+    let producer_sources = Arc::new(memoweave_ingestion::SourceStore::new(
+        profile.storage().module_writer("ING").unwrap(),
+        profile.storage().read_view(),
+        Arc::new(profile.blobs().unwrap()),
+        Arc::new(|_, _| true),
+    ));
+    let epochs = profile.policy().cache_stamp().unwrap().epochs;
+    let now_tm = TimeMark {
+        utc: chrono::Utc::now(),
+        original_timezone: "Asia/Shanghai".into(),
+        uncertainty_ms: 0,
+    };
+    let unavailable = Availability::Unavailable {
+        reason: UnavailableReason::Pending,
+    };
+    let seed_source = |res: Resource, name: &str, text: &str| -> SourceRef {
+        let sr = SourceRef {
+            device_id: profile.identity().device,
+            stream_id: StreamId::new(),
+            sequence: 1,
+        };
+        let rev = RevisionRef {
+            entity_id: EntityId::new(),
+            revision_id: RevisionId::new(),
+            number: 1,
+        };
+        let rec = SourceRecord {
+            schema_version: 1,
+            source: sr.clone(),
+            revision: rev,
+            kind: SourceKind::ImportedDocument,
+            resource: res,
+            display_name: name.into(),
+            mime_type: "text/markdown".into(),
+            content_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            content_bytes: text.len() as u64,
+            time: TemporalContext {
+                occurred: OccurrenceTime::Known { at: now_tm.clone() },
+                captured_at: now_tm.clone(),
+                received_at: now_tm.clone(),
+                recorded_at: now_tm.clone(),
+                valid: None,
+                monotonic: None,
+            },
+            provenance: None,
+            purpose: ImportPurpose::Background,
+            use_scope: UseScope::LongTerm,
+            availability: SourceAvailability {
+                raw: Availability::Available,
+                excerpt: unavailable.clone(),
+                transcript: unavailable.clone(),
+                image: unavailable.clone(),
+            },
+            processing: ProcessingState::Received,
+            lifecycle: SourceLifecycle::Active,
+            epochs: epochs.clone(),
+        };
+        producer_sources.accept(rec, text.as_bytes()).unwrap();
+        sr
+    };
+    let sr_ok = seed_source(res_ok, "rt-public.md", "公开音频与资料");
+    let sr_secret = seed_source(res_secret, "rt-secret.md", "受限机密录音");
+
+    let kb = root.kb_store_for_test();
+    let now = crate::kb_store::now_ms();
+    let today = crate::kb_context::current_shanghai_date();
+    kb.upsert_node(&crate::kb_store::StoredKbNode {
+        id: "node-rt".into(),
+        kind: "topic".into(),
+        title: "红队安全演练".into(),
+        summary: "测试权限边界隔离".into(),
+        tags: vec![],
+        aliases: vec![],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: true,
+        origin: "manual".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+
+    let eid_ok = EntityId::new();
+    let eid_secret = EntityId::new();
+    let eid_archived = EntityId::new();
+    let eid_sourceless_allowed = EntityId::new();
+    let eid_sourceless_denied = EntityId::new();
+    for (id, title, sref) in [
+        (eid_ok, "公开红队安全演练记录", Some(sr_ok.clone())),
+        (eid_secret, "机密红队安全演练记录", Some(sr_secret.clone())),
+        (eid_archived, "已归档红队安全演练记录", Some(sr_ok.clone())),
+        (eid_sourceless_allowed, "授权无源红队安全演练待办", None),
+        (eid_sourceless_denied, "越权无源红队安全演练待办", None),
+    ] {
+        kb.upsert_timeline_entry(&crate::kb_store::StoredTimelineEntry {
+            id,
+            entry_type: "todo".into(),
+            source_type: "manual".into(),
+            title: title.into(),
+            body: format!("{title} 详细内容"),
+            occurred_date: today.clone(),
+            occurred_time: "11:00".into(),
+            occurred_ms: now,
+            tags: vec![],
+            project_id: None,
+            person_ids: vec![],
+            todo_status: Some("open".into()),
+            source_ref: sref,
+            extra_source_refs: vec![],
+            source_label: None,
+            dedupe_key: None,
+            created_ms: now,
+            updated_ms: now,
+            deleted: false,
+        })
+        .unwrap();
+    }
+    kb.set_archive(
+        &[memoweave_desktop::KbArchiveTarget {
+            target_kind: "timeline".into(),
+            target_id: eid_archived.to_string(),
+        }],
+        true,
+        None,
+        Some("归档隔离"),
+    )
+    .unwrap();
+
+    kb.commit_kbg("seed_red_team_bookmarks", "test", |tx| {
+        for (bid, sid, tid, label) in [
+            ("rt-bm-ok", Some(sr_ok.idempotency_key()), Some(eid_ok.to_string()), "公开录音书签"),
+            ("rt-bm-secret-both", Some(sr_secret.idempotency_key()), Some(eid_secret.to_string()), "机密录音书签"),
+            ("rt-bm-secret-orphan", Some(sr_secret.idempotency_key()), None, "已撤销孤立书签"),
+            ("rt-bm-archived", Some(sr_ok.idempotency_key()), Some(eid_archived.to_string()), "已归档时间线书签"),
+            ("rt-bm-pending", Some("mobile-pending:999".into()), None, "未关联手机书签"),
+            ("rt-bm-sourceless-ok", None, Some(eid_sourceless_allowed.to_string()), "授权无源书签"),
+            ("rt-bm-sourceless-denied", None, Some(eid_sourceless_denied.to_string()), "越权无源书签"),
+        ] {
+            tx.execute(
+                "INSERT INTO kbg_audio_bookmarks(id,source_id,timeline_entry_id,offset_ms,label,category,note,created_at) VALUES(?1,?2,?3,2400,?4,'decision','',?5)",
+                rusqlite::params![bid, sid, tid, label, now],
+            )?;
+        }
+        Ok(json!({"seeded": 7}))
+    })
+    .unwrap();
+
+    // 1. Policy-only restriction (allowed_source_ids = None, permit_source denies rt-secret-doc):
+    //    list_voice_bookmarks MUST block denied sources, orphaned revoked sources, and archived timeline entries.
+    let mut cfg_policy = root.build_app_control_retrieval_config();
+    cfg_policy.sources = producer_sources.clone();
+    cfg_policy.allowed_source_ids = None;
+    cfg_policy.permit_source = Arc::new(|rec| rec.resource.id != "rt-secret-doc");
+
+    let bm_policy = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_voice_bookmarks" }),
+        &cfg_policy,
+    );
+    assert!(bm_policy.ok, "list_voice_bookmarks failed: {:?}", bm_policy.error);
+    let policy_bm_ids: BTreeSet<String> = bm_policy.result.unwrap()["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(policy_bm_ids.contains("rt-bm-ok"));
+    assert!(policy_bm_ids.contains("rt-bm-sourceless-ok"));
+    assert!(!policy_bm_ids.contains("rt-bm-secret-both"), "revoked bookmark must NOT leak");
+    assert!(!policy_bm_ids.contains("rt-bm-secret-orphan"), "revoked orphaned bookmark must NOT leak");
+    assert!(!policy_bm_ids.contains("rt-bm-archived"), "archived timeline bookmark must NOT leak");
+
+    // Direct targeted query for revoked source_id MUST return empty array
+    let bm_direct_secret = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({
+            "action": "list_voice_bookmarks",
+            "source_id": sr_secret.idempotency_key(),
+        }),
+        &cfg_policy,
+    );
+    assert!(bm_direct_secret.ok);
+    assert!(
+        bm_direct_secret.result.unwrap()["bookmarks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "targeted source_id query for revoked bookmark must return empty"
+    );
+
+    // 2. Strict allowlist restriction (P1 #2 + P2 #3):
+    //    Only sr_ok and "timeline:<eid_sourceless_allowed>" are authorized.
+    let mut cfg_allowlist = root.build_app_control_retrieval_config();
+    cfg_allowlist.sources = producer_sources.clone();
+    cfg_allowlist.allowed_source_ids = Some(BTreeSet::from([
+        sr_ok.idempotency_key(),
+        format!("timeline:{eid_sourceless_allowed}"),
+    ]));
+
+    let bm_allow = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_voice_bookmarks" }),
+        &cfg_allowlist,
+    );
+    assert!(bm_allow.ok);
+    let allow_bm_ids: BTreeSet<String> = bm_allow.result.unwrap()["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        allow_bm_ids,
+        BTreeSet::from(["rt-bm-ok".to_owned(), "rt-bm-sourceless-ok".to_owned()]),
+        "restricted allowlist must only return explicitly authorized bookmarks"
+    );
+
+    // Sourceless entries not listed as "timeline:<id>" MUST be blocked across digest, commitments & neighborhood
+    let dig_allow = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_daily_digest", "date": today, "days": 1 }),
+        &cfg_allowlist,
+    );
+    assert!(dig_allow.ok);
+    let dig_tl_ids: BTreeSet<String> = dig_allow.result.unwrap()["timeline_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(dig_tl_ids.contains(&eid_ok.to_string()));
+    assert!(dig_tl_ids.contains(&eid_sourceless_allowed.to_string()));
+    assert!(
+        !dig_tl_ids.contains(&eid_sourceless_denied.to_string()),
+        "sourceless entry outside allowed_source_ids must NOT leak in get_daily_digest"
+    );
+    assert!(!dig_tl_ids.contains(&eid_secret.to_string()));
+
+    let comm_allow = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_open_commitments", "status": "open" }),
+        &cfg_allowlist,
+    );
+    assert!(comm_allow.ok);
+    let comm_ids: BTreeSet<String> = comm_allow.result.unwrap()["commitments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(comm_ids.contains(&eid_sourceless_allowed.to_string()));
+    assert!(
+        !comm_ids.contains(&eid_sourceless_denied.to_string()),
+        "sourceless entry outside allowed_source_ids must NOT leak in list_open_commitments"
+    );
+
+    let neigh_allow = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_node_neighborhood", "node_id": "node-rt", "include_timeline": true }),
+        &cfg_allowlist,
+    );
+    assert!(neigh_allow.ok);
+    let neigh_ids: BTreeSet<String> = neigh_allow.result.unwrap()["linked_timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(neigh_ids.contains(&eid_sourceless_allowed.to_string()));
+    assert!(
+        !neigh_ids.contains(&eid_sourceless_denied.to_string()),
+        "sourceless entry outside allowed_source_ids must NOT leak in get_node_neighborhood"
+    );
+
+    // Empty allowlist must fail closed on sourceless entries & bookmarks
+    let mut cfg_empty = root.build_app_control_retrieval_config();
+    cfg_empty.sources = producer_sources;
+    cfg_empty.allowed_source_ids = Some(BTreeSet::new());
+    let bm_empty = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_voice_bookmarks" }),
+        &cfg_empty,
+    );
+    assert!(bm_empty.ok);
+    assert!(bm_empty.result.unwrap()["bookmarks"].as_array().unwrap().is_empty());
+
+    // 3. P2 #5: mic_self_check has dedicated approval_reason and ApprovalRequired tier
+    let mic_reason = AppControlRegistry::approval_reason(
+        "memoweave_capture_and_perception",
+        &json!({ "action": "mic_self_check" }),
+    );
+    assert!(
+        mic_reason.contains("麦克风自检"),
+        "expected dedicated mic_self_check approval reason, got: {mic_reason}"
+    );
 }

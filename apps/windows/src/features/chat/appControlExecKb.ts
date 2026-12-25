@@ -182,7 +182,7 @@ export async function executeKbControl(
         title: `已新建图谱节点「${node.label}」`,
         statusLabel: '已保存',
         tone: 'ok',
-        summary: `节点「${node.label}」已写入本机 SQLite 知识库并同步至知识图谱。`,
+        summary: `节点「${node.label}」已写入本机知识库并同步至知识图谱。`,
         ctaLabel: '前往知识图谱查看',
         ctaNavigate: 'graph',
       };

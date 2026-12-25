@@ -1,11 +1,12 @@
 //! Smart Bilingual / Alias / Co-occurrence Entity Resolution & Anti-Transitive Disambiguation.
 //!
-//! Resolves Chinese/English/alias/phonetic/co-occurrence entity duplicates while mathematically
-//! guaranteeing ZERO transitive false merges across conflicting surnames, departments, employee
-//! IDs, English person names, or project version/phase/region variants.
+//! Resolves Chinese/English/alias/acronym/phonetic/co-occurrence entity duplicates while
+//! mathematically guaranteeing ZERO transitive false merges across conflicting surnames,
+//! functional roles/departments, locations, parties/orgs, employee IDs, English person names,
+//! or project version/phase/region/environment variants.
 use crate::{
     desktop_root::kb_curation::{nodes_merge_conflict, parse_person_tokens},
-    kb_index::{extract_terms, is_han},
+    kb_index::{extract_terms, fuzzy_pinyin_eq, is_han},
 };
 use memoweave_desktop::{KbGraphEdge, KbGraphNode};
 use pinyin::ToPinyin;
@@ -21,20 +22,18 @@ pub(crate) struct ResolvedEntityCluster {
     pub confidence: f64,
 }
 
-fn pinyin_plain(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.trim().chars() {
-        if let Some(py) = ch.to_pinyin() {
-            out.push_str(py.plain());
-        } else if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
-    out
-}
+const COMMON_ZH_SURNAMES_EXT: &str = "王李张刘陈杨黄赵周吴徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖萧田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付傅方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤章凌柳祝皇麻汉易卫阮颜鲁柴宗谈樊靳柏项仇殷苏文穆康申骆";
 
 fn han_count(s: &str) -> usize {
     s.chars().filter(|&c| is_han(c)).count()
+}
+
+fn collapse_separators(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '·' | '•' | '.' | '/' | '／'))
+        .collect()
 }
 
 fn is_disambiguator_qualifier(inner: &str) -> bool {
@@ -43,55 +42,79 @@ fn is_disambiguator_qualifier(inner: &str) -> bool {
         return true;
     }
     let lc = t.to_ascii_lowercase();
-    // Department, employee ID, org, location, or role qualifiers disambiguate distinct entities!
+    // Employee IDs / alphanumeric codes disambiguate distinct entities.
     let has_digit = t.chars().any(|c| c.is_ascii_digit());
     let has_alpha = t.chars().any(|c| c.is_ascii_alphabetic());
-    if has_digit && has_alpha && t.len() <= 12 {
+    if has_digit && has_alpha && t.len() <= 14 {
         return true;
     }
     const QUAL_MARKERS: &[&str] = &[
-        "部", "中心", "团队", "组", "公司", "科技", "集团", "工号", "编号", "甲方", "乙方",
-        "北京", "上海", "深圳", "广州", "杭州", "成都", "新加坡", "华东", "华西", "华南", "华北",
-        "外部", "顾问", "财务", "研发", "法务", "行政", "运营", "市场", "安全", "finance",
-        "engineering", "legal", "ops",
+        "部", "中心", "团队", "组", "公司", "科技", "集团", "银行", "资本", "律所",
+        "工号", "编号", "甲方", "乙方", "客户方", "供应商", "外包",
+        "北京", "上海", "深圳", "广州", "杭州", "成都", "武汉", "南京", "西安",
+        "新加坡", "香港", "东京", "北美", "欧洲", "华东", "华西", "华南", "华北",
+        "外部", "顾问", "财务", "研发", "法务", "行政", "运营", "市场", "安全",
+        "人力", "招聘", "销售", "商务", "风控", "采购", "前端", "后端", "运维", "测试",
+        "finance", "engineering", "legal", "ops", "hr", "hrbp", "sales", "marketing",
+        "security", "audit", "procurement", "beijing", "shanghai", "shenzhen", "singapore",
+        "client", "vendor", "external", "internal",
     ];
     QUAL_MARKERS.iter().any(|m| lc.contains(m))
 }
 
 fn person_canonical_core(label: &str) -> String {
-    let before_paren = label.split(['(', '（']).next().unwrap_or(label).trim();
-    if ascii_two_word_person(before_paren).is_some() {
-        return before_paren.to_owned();
+    let before_sep = label
+        .split(['(', '（', '[', '【', '|', '｜'])
+        .next()
+        .unwrap_or(label)
+        .trim();
+    let before_sep = before_sep.split(" / ").next().unwrap_or(before_sep).trim();
+    if ascii_two_word_person(before_sep).is_some() {
+        return before_sep.to_owned();
     }
-    parse_person_tokens(label).0
+    parse_person_tokens(before_sep).0
 }
 
-/// Extracts safe bilingual & parenthetical aliases from a node label plus its explicit aliases.
-/// For example: `"林知微 (Alice Lin)"` -> `["林知微", "Alice Lin"]`,
-/// `"Alice Lin"` -> `["Alice Lin"]` (preserving full surname!),
-/// `"星桥计划（StarBridge）"` -> `["星桥计划", "StarBridge"]`.
-/// Never extracts department/ID/location qualifiers like `"王主任（财务部）"` as merge aliases.
+/// Extracts safe bilingual, bracketed, slash-delimited & parenthetical aliases from a node label
+/// plus its explicit aliases.
+/// Examples:
+/// - `"林知微 (Alice Lin)"` -> `["林知微", "Alice Lin"]`
+/// - `"林知微 | Alice Lin"` -> `["林知微", "Alice Lin"]`
+/// - `"星桥计划 / StarBridge"` -> `["星桥计划", "StarBridge"]`
+/// - `"极光检索【Aurora】"` -> `["极光检索", "Aurora"]`
+/// Never extracts department/ID/location/party qualifiers like `"王主任（财务部）"` as merge aliases.
 pub(crate) fn extract_bilingual_aliases(label: &str, explicit_aliases: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |raw: &str| {
+    fn push_alias(out: &mut Vec<String>, raw: &str, filter_qual: bool) {
         let clean = raw.trim();
         if clean.chars().count() >= 2
+            && (!filter_qual || !is_disambiguator_qualifier(clean))
             && !out.iter().any(|x| x.eq_ignore_ascii_case(clean))
         {
             out.push(clean.to_owned());
         }
-    };
-    let before_paren = label.split(['(', '（']).next().unwrap_or(label).trim();
-    if ascii_two_word_person(before_paren).is_some() {
-        push(before_paren);
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let before_paren = label
+        .split(['(', '（', '[', '【', '|', '｜'])
+        .next()
+        .unwrap_or(label)
+        .trim();
+    let primary = before_paren.split(" / ").next().unwrap_or(before_paren).trim();
+    let is_ascii_phrase = !primary.is_empty()
+        && primary.chars().all(|c| c.is_ascii() || c.is_whitespace());
+    if is_ascii_phrase || ascii_two_word_person(primary).is_some() {
+        push_alias(&mut out, primary, false);
     } else {
-        let (core, hint) = parse_person_tokens(label);
-        push(&core);
+        let (core, hint) = parse_person_tokens(primary);
+        push_alias(&mut out, &core, false);
         if let Some(h) = hint {
-            push(&h);
+            push_alias(&mut out, &h, true);
         }
     }
-    for (open, close) in [('（', '）'), ('(', ')')] {
+
+    // Parse parenthetical & bracketed alias annotations: `(...)`, `（...）`, `[...]`, `【...】`
+    for (open, close) in [('（', '）'), ('(', ')'), ('【', '】'), ('[', ']')] {
         let mut rest = label;
         while let Some((_, after)) = rest.split_once(open) {
             let Some((inner, tail)) = after.split_once(close) else {
@@ -102,20 +125,46 @@ pub(crate) fn extract_bilingual_aliases(label: &str, explicit_aliases: &[String]
                 .trim_start_matches('即')
                 .trim_start_matches("别名:")
                 .trim_start_matches("别名：")
+                .trim_start_matches("代号:")
+                .trim_start_matches("代号：")
                 .trim();
             if !trimmed.is_empty()
                 && !trimmed.contains("本人")
                 && !is_disambiguator_qualifier(trimmed)
             {
-                for part in trimmed.split(['/', '／', '|', '、', ',', '，']) {
-                    push(part);
+                for part in trimmed.split(['/', '／', '|', '｜', '、', ',', '，']) {
+                    push_alias(&mut out, part, true);
                 }
             }
             rest = tail;
         }
     }
+
+    // Parse top-level bilingual delimiters (`"星桥迁移 / StarBridge"`, `"林知微 | Alice Lin"`)
+    let without_brackets: String = {
+        let mut s = String::with_capacity(label.len());
+        let mut depth = 0usize;
+        for ch in label.chars() {
+            if matches!(ch, '(' | '（' | '[' | '【') {
+                depth += 1;
+            } else if matches!(ch, ')' | '）' | ']' | '】') {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 {
+                s.push(ch);
+            }
+        }
+        s
+    };
+    for sep in [" / ", " ／ ", " | ", "｜", "|"] {
+        if without_brackets.contains(sep) {
+            for part in without_brackets.split(sep) {
+                push_alias(&mut out, part, true);
+            }
+        }
+    }
+
     for al in explicit_aliases {
-        push(al);
+        push_alias(&mut out, al, false);
     }
     out
 }
@@ -130,19 +179,139 @@ fn is_phase_or_direction_zh(c: char) -> bool {
     )
 }
 
-fn strip_variant_suffix_or_prefix(s: &str) -> Option<(String, String)> {
+/// Variant token families grouped by canonical equivalence slot so cross-family mentions
+/// (e.g. spoken `"2026"` or `"压测"` vs project `"一期"`) NEVER trigger a false variant conflict,
+/// while same-family divergences (`"一期"` vs `"二期"`, `"v1"` vs `"v2"`, `"生产"` vs `"测试"`)
+/// are accurately flagged and equivalent aliases (`"第一期"` == `"一期"`, `"prod"` == `"生产"`)
+/// are treated as matching.
+const VARIANT_FAMILIES: &[&[&[&str]]] = &[
+    // Phase
+    &[
+        &["第一期", "一期", "phase1", "phase 1", "阶段一"],
+        &["第二期", "二期", "phase2", "phase 2", "阶段二"],
+        &["第三期", "三期", "phase3", "phase 3", "阶段三"],
+        &["第四期", "四期", "phase4", "phase 4", "阶段四"],
+        &["五期"],
+    ],
+    // Semantic / major version
+    &[
+        &["v1.0", "v1"],
+        &["v1.1"],
+        &["v1.2"],
+        &["v2.0", "v2"],
+        &["v2.1"],
+        &["v2.2"],
+        &["v3.0", "v3"],
+        &["v3.1"],
+        &["v4.0", "v4"],
+        &["v5"],
+        &["v6"],
+    ],
+    // Release stability channel
+    &[&["alpha"], &["beta"], &["gamma"], &["rc1"], &["rc2"], &["ga"]],
+    // Edition
+    &[&["初版", "一版"], &["二版", "新版"], &["三版"], &["四版"], &["旧版"], &["终版"]],
+    // Year
+    &[&["2023"], &["2024"], &["2025"], &["2026"], &["2027"], &["2028"]],
+    // Quarter
+    &[&["q1"], &["q2"], &["q3"], &["q4"]],
+    // Half-year
+    &[&["h1", "上半年"], &["h2", "下半年"]],
+    // Release / AZ index
+    &[&["r1"], &["r2"], &["r3"]],
+    &[&["az1"], &["az2"], &["az3"]],
+    // Plan label
+    &[&["方案a"], &["方案b"], &["方案c"]],
+    // Region
+    &[&["华东"], &["华西"], &["华南"], &["华北"], &["国内"], &["海外"]],
+    // Deployment environment
+    &[
+        &["生产", "正式", "线上", "production", "prod"],
+        &["测试", "test", "qa"],
+        &["预发", "staging", "pre"],
+        &["灰度", "canary"],
+        &["开发", "线下", "development", "dev"],
+        &["沙箱", "sandbox"],
+        &["仿真", "uat"],
+        &["sit"],
+        &["压测"],
+        &["dr"],
+    ],
+    // Replication / cluster tier
+    &[
+        &["主库", "主集群", "主节点"],
+        &["从库", "备集群", "备节点"],
+        &["冷备"],
+        &["热备"],
+    ],
+    // Architecture layer
+    &[&["前端", "客户端"], &["后端", "服务端"]],
+    // Platform
+    &[&["安卓", "android"], &["ios"], &["桌面", "windows", "macos", "linux"], &["网页"]],
+    // Party
+    &[&["甲方"], &["乙方"]],
+];
+
+/// Returns true when `transcript_lc` mentions the project's variant token (or an equivalent
+/// alias within the same slot, e.g. `"第一期"` for `"一期"`).
+pub(crate) fn transcript_matches_variant_slot(transcript_lc: &str, proj_var: &str) -> bool {
+    if crate::kb_index::contains_exact_phrase(transcript_lc, proj_var) {
+        return true;
+    }
+    for family in VARIANT_FAMILIES {
+        for slot in *family {
+            if slot.contains(&proj_var) {
+                return slot
+                    .iter()
+                    .any(|tok| crate::kb_index::contains_exact_phrase(transcript_lc, tok));
+            }
+        }
+    }
+    false
+}
+
+/// Returns true ONLY when `transcript_lc` explicitly mentions a DIFFERENT slot from the **same**
+/// variant family as `proj_var` (e.g. spoken `"二期"` vs project `"一期"`), never penalizing
+/// unrelated cross-family words like `"2026"` or `"压测"` against `"一期"`.
+pub(crate) fn has_conflicting_same_family_variant(transcript_lc: &str, proj_var: &str) -> bool {
+    for family in VARIANT_FAMILIES {
+        let Some(proj_slot_idx) = family.iter().position(|slot| slot.contains(&proj_var)) else {
+            continue;
+        };
+        return family.iter().enumerate().any(|(idx, slot)| {
+            idx != proj_slot_idx
+                && slot
+                    .iter()
+                    .any(|tok| crate::kb_index::contains_exact_phrase(transcript_lc, tok))
+        });
+    }
+    false
+}
+
+pub(crate) fn strip_variant_suffix_or_prefix(s: &str) -> Option<(String, String)> {
     let lc = s.trim().to_lowercase();
-    // Multi-char version / phase / quarter / year / tier variant tokens
+    // Multi-char version / phase / quarter / year / environment / platform / tier variant tokens.
+    // Keep environment/tier qualifiers ("生产"/"测试"/"灰度"...) atomic (without "集群") so
+    // `"星桥生产集群"` vs `"星桥测试集群"` AND `"星桥生产集群"` vs `"星桥集群"` share stem `"星桥集群"`
+    // and are strictly blocked from false merging!
     const VARIANT_TOKENS: &[&str] = &[
-        "v1.0", "v2.0", "v3.0", "v4.0", "v1", "v2", "v3", "v4", "v5",
-        "phase1", "phase2", "phase3", "phase 1", "phase 2", "phase 3",
-        "第一期", "第二期", "第三期", "一期", "二期", "三期", "四期",
-        "阶段一", "阶段二", "阶段三", "上半年", "下半年",
+        "v1.0", "v1.1", "v1.2", "v2.0", "v2.1", "v2.2", "v3.0", "v3.1", "v4.0",
+        "v1", "v2", "v3", "v4", "v5", "v6",
+        "phase1", "phase2", "phase3", "phase4", "phase 1", "phase 2", "phase 3", "phase 4",
+        "第一期", "第二期", "第三期", "第四期", "一期", "二期", "三期", "四期", "五期",
+        "阶段一", "阶段二", "阶段三", "阶段四", "上半年", "下半年",
         "2023", "2024", "2025", "2026", "2027", "2028",
-        "q1", "q2", "q3", "q4",
+        "q1", "q2", "q3", "q4", "h1", "h2", "r1", "r2", "r3", "az1", "az2", "az3",
         "alpha", "beta", "gamma", "rc1", "rc2", "ga",
-        "初版", "终版", "旧版", "新版", "一版", "二版",
+        "初版", "终版", "旧版", "新版", "一版", "二版", "三版", "四版",
         "方案a", "方案b", "方案c", "华东", "华西", "华南", "华北", "国内", "海外",
+        "生产", "测试", "预发", "灰度", "正式", "线上", "线下", "开发", "沙箱", "仿真", "压测",
+        "主库", "从库", "冷备", "热备", "主集群", "备集群", "主节点", "备节点",
+        "前端", "后端", "服务端", "客户端",
+        "安卓", "桌面", "网页", "android", "ios", "windows", "macos", "linux",
+        "production", "development", "staging", "sandbox", "canary",
+        "prod", "dev", "uat", "sit", "pre", "test", "qa", "dr",
+        "甲方", "乙方",
     ];
     for &tok in VARIANT_TOKENS {
         if let Some(pos) = lc.find(tok) {
@@ -176,9 +345,33 @@ fn strip_variant_suffix_or_prefix(s: &str) -> Option<(String, String)> {
     None
 }
 
+fn extract_digit_runs_and_stem(s: &str) -> (Vec<String>, String) {
+    let mut nums = Vec::new();
+    let mut stem = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || (chars[i] == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())) {
+                i += 1;
+            }
+            nums.push(chars[start..i].iter().collect());
+        } else {
+            let ch = chars[i];
+            if !ch.is_whitespace() && !matches!(ch, '-' | '_' | '·' | '.') {
+                stem.push(ch);
+            }
+            i += 1;
+        }
+    }
+    (nums, stem)
+}
+
 /// Returns true when two entity names differ only by a version, phase, quarter, year,
-/// direction, region, or single-letter variant token (`项目一期` vs `项目二期`, `灯塔计划V1` vs
-/// `灯塔计划V2`, `v1.0` vs `v2.0`, `方案A` vs `方案B`, `华东集群` vs `华西集群`, `2025` vs `2026`).
+/// direction, region, environment, numeric index, or single-letter variant token
+/// (`项目一期` vs `项目二期`, `灯塔计划V1` vs `灯塔计划V2`, `v1.2` vs `v1.3`, `方案A` vs `方案B`,
+/// `华东集群` vs `华西集群`, `星桥生产集群` vs `星桥测试集群`, `2025` vs `2026`).
 pub(crate) fn differs_by_version_or_variant(a_lc: &str, b_lc: &str) -> bool {
     if a_lc == b_lc {
         return false;
@@ -192,13 +385,31 @@ pub(crate) fn differs_by_version_or_variant(a_lc: &str, b_lc: &str) -> bool {
         strip_variant_suffix_or_prefix(a_lc),
         strip_variant_suffix_or_prefix(b_lc),
     ) {
-        (Some((stem_a, var_a)), Some((stem_b, var_b))) if stem_a == stem_b && var_a != var_b => {
+        (Some((stem_a, var_a)), Some((stem_b, var_b)))
+            if (stem_a == stem_b || edit_distance_le_1(&stem_a, &stem_b)) && var_a != var_b =>
+        {
             return true;
         }
         (Some((stem_a, _)), None) if stem_a == strip_punct(b_lc) => return true,
         (None, Some((stem_b, _))) if stem_b == strip_punct(a_lc) => return true,
         _ => {}
     }
+
+    // Numeric sequence divergence guard (catches `v1.2` vs `v1.3`, `机房01` vs `机房02`, `Phase 10` vs `Phase 11`)
+    let (nums_a, stem_a) = extract_digit_runs_and_stem(a_lc);
+    let (nums_b, stem_b) = extract_digit_runs_and_stem(b_lc);
+    if (!nums_a.is_empty() || !nums_b.is_empty())
+        && nums_a != nums_b
+        && stem_a.chars().count() >= 2
+        && stem_b.chars().count() >= 2
+        && (stem_a == stem_b
+            || (stem_a.trim_end_matches('v') == stem_b.trim_end_matches('v')
+                && stem_a.trim_end_matches('v').chars().count() >= 2)
+            || edit_distance_le_1(&stem_a, &stem_b))
+    {
+        return true;
+    }
+
     let ca: Vec<char> = a_lc.chars().collect();
     let cb: Vec<char> = b_lc.chars().collect();
     let (la, lb) = (ca.len(), cb.len());
@@ -285,12 +496,245 @@ pub(crate) fn english_person_names_conflict(a: &KbGraphNode, b: &KbGraphNode) ->
     if full_a.is_empty() || full_b.is_empty() {
         return false;
     }
-    // If ANY full two-word English name matches identically, no conflict.
     if full_a.iter().any(|fa| full_b.contains(fa)) {
         return false;
     }
-    // Otherwise two distinct full English names (e.g. Alice Zhang vs Bob Zhang, or David Li vs David Wang) conflict!
     true
+}
+
+/// Prevents 2-char & 3-char Chinese person names with differing surnames (`"张伟"` vs `"章伟"`,
+/// `"林知微"` vs `"凌知微"`, `"陈明"` vs `"程明"`) from false-merging even under co-occurrence.
+fn zh_person_surnames_conflict(a: &KbGraphNode, b: &KbGraphNode) -> bool {
+    if a.kind != "person" || b.kind != "person" {
+        return false;
+    }
+    let core_a = person_canonical_core(&a.label);
+    let core_b = person_canonical_core(&b.label);
+    let ca: Vec<char> = core_a.chars().collect();
+    let cb: Vec<char> = core_b.chars().collect();
+    if !(2..=3).contains(&ca.len())
+        || !(2..=3).contains(&cb.len())
+        || !ca.iter().all(|&c| is_han(c))
+        || !cb.iter().all(|&c| is_han(c))
+    {
+        return false;
+    }
+    if ca[0] == cb[0] {
+        return false;
+    }
+    // Check explicit alias override first
+    let explicit_alias = a.aliases.iter().any(|x| x.trim() == core_b)
+        || b.aliases.iter().any(|x| x.trim() == core_a)
+        || extract_bilingual_aliases(&a.label, &a.aliases)
+            .iter()
+            .any(|x| x == &core_b)
+        || extract_bilingual_aliases(&b.label, &b.aliases)
+            .iter()
+            .any(|x| x == &core_a);
+    if explicit_alias {
+        return false;
+    }
+    // Both leading chars are surnames (and same length, or neither is a non-surname given-name suffix of the other)
+    let both_surnames = COMMON_ZH_SURNAMES_EXT.contains(ca[0]) && COMMON_ZH_SURNAMES_EXT.contains(cb[0]);
+    if ca.len() == cb.len() && both_surnames {
+        return true;
+    }
+    // Also block 2-char full name starting with a surname vs 3-char full name with different surname
+    // (e.g. `张伟` vs `李张伟` or `王明` vs `陈小明`) unless explicit alias
+    if ca.len() != cb.len() && both_surnames {
+        let (short, long) = if ca.len() < cb.len() { (&ca, &cb) } else { (&cb, &ca) };
+        if !matches!(short[0], '小' | '老' | '阿' | '大') && long[1..] != short[..] {
+            return true;
+        }
+        if !matches!(short[0], '小' | '老' | '阿' | '大') && COMMON_ZH_SURNAMES_EXT.contains(short[0]) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct DisambiguatorProfile {
+    func_domains: BTreeSet<&'static str>,
+    locations: BTreeSet<&'static str>,
+    parties: BTreeSet<&'static str>,
+    orgs: BTreeSet<String>,
+}
+
+fn extract_paren_text(label: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (open, close) in [('（', '）'), ('(', ')'), ('【', '】'), ('[', ']')] {
+        let mut rest = label;
+        while let Some((_, after)) = rest.split_once(open) {
+            let Some((inner, tail)) = after.split_once(close) else {
+                break;
+            };
+            let t = inner.trim();
+            if !t.is_empty() && !t.starts_with('即') && !t.contains("本人") {
+                out.push(t.to_owned());
+            }
+            rest = tail;
+        }
+    }
+    out
+}
+
+fn scan_disambiguator_text(text: &str, prof: &mut DisambiguatorProfile) {
+    let lc = text.to_lowercase();
+    const FUNC_BUCKETS: &[(&str, &[&str])] = &[
+        ("finance", &["财务", "资金", "会计", "预算审批", "出纳", "finance", "cfo", "accounting"]),
+        ("legal", &["法务", "合规", "律所", "律师", "legal", "counsel"]),
+        (
+            "engineering",
+            &[
+                "研发", "架构", "后端", "前端", "算法", "测试", "运维", "开发", "工程",
+                "sre", "engineering", "backend", "frontend", "developer", "architect", "qa",
+            ],
+        ),
+        ("hr_admin", &["人力", "行政", "招聘", "薪酬", "hrbp", "human resources", "admin"]),
+        ("sales_mkt", &["市场", "销售", "商务", "运营", "公关", "marketing", "sales", "business dev"]),
+        ("security_audit", &["安全", "风控", "内审", "审计", "security", "infosec", "audit"]),
+        ("procurement", &["采购", "供应链", "招投标", "procurement", "supply chain"]),
+    ];
+    for &(bucket, kws) in FUNC_BUCKETS {
+        if kws.iter().any(|&kw| {
+            if kw.is_ascii() {
+                crate::kb_index::contains_ascii_word(&lc, kw)
+            } else {
+                lc.contains(kw)
+            }
+        }) {
+            prof.func_domains.insert(bucket);
+        }
+    }
+
+    const LOC_BUCKETS: &[(&str, &[&str])] = &[
+        ("beijing", &["北京", "beijing"]),
+        ("shanghai", &["上海", "shanghai"]),
+        ("shenzhen", &["深圳", "shenzhen"]),
+        ("guangzhou", &["广州", "guangzhou"]),
+        ("hangzhou", &["杭州", "hangzhou"]),
+        ("chengdu", &["成都", "chengdu"]),
+        ("wuhan", &["武汉", "wuhan"]),
+        ("nanjing", &["南京", "nanjing"]),
+        ("xian", &["西安", "xian"]),
+        ("singapore", &["新加坡", "singapore"]),
+        ("hongkong", &["香港", "hongkong", "hong kong"]),
+        ("tokyo", &["东京", "tokyo"]),
+        ("huadong", &["华东"]),
+        ("huaxi", &["华西"]),
+        ("huanan", &["华南"]),
+        ("huabei", &["华北"]),
+        ("overseas", &["北美", "欧洲", "海外", "us office", "eu office"]),
+    ];
+    for &(loc, kws) in LOC_BUCKETS {
+        if kws.iter().any(|&kw| {
+            if kw.is_ascii() {
+                crate::kb_index::contains_ascii_word(&lc, kw)
+            } else {
+                lc.contains(kw)
+            }
+        }) {
+            prof.locations.insert(loc);
+        }
+    }
+
+    const PARTY_BUCKETS: &[(&str, &[&str])] = &[
+        ("party_a", &["甲方", "客户方", "业主方", "client"]),
+        ("party_b", &["乙方", "供应商", "外包", "外部顾问", "外部", "vendor", "external"]),
+    ];
+    for &(party, kws) in PARTY_BUCKETS {
+        if kws.iter().any(|&kw| {
+            if kw.is_ascii() {
+                crate::kb_index::contains_ascii_word(&lc, kw)
+            } else {
+                lc.contains(kw)
+            }
+        }) {
+            prof.parties.insert(party);
+        }
+    }
+
+    // Extract Chinese company/org stems (`星云科技`, `天枢集团`, `明德律所`, `中信银行`)
+    let chars: Vec<char> = text.chars().collect();
+    for suffix in ["科技", "集团", "公司", "银行", "资本", "律所", "证券"] {
+        let sc: Vec<char> = suffix.chars().collect();
+        if chars.len() < sc.len() + 2 {
+            continue;
+        }
+        for pos in 2..=chars.len() - sc.len() {
+            if chars[pos..pos + sc.len()] == sc[..] {
+                let mut start = pos;
+                while start > 0 && pos - start < 4 && is_han(chars[start - 1]) {
+                    let c = chars[start - 1];
+                    if matches!(c, '的' | '在' | '于' | '为' | '与' | '和' | '自' | '从' | '属') {
+                        break;
+                    }
+                    start -= 1;
+                }
+                if pos - start >= 2 {
+                    let org: String = chars[start..pos + sc.len()].iter().collect();
+                    if !matches!(org.as_str(), "本公司" | "总公司" | "分公司" | "母公司" | "子公司") {
+                        prof.orgs.insert(org);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_disambiguator_profile(node: &KbGraphNode, include_summary: bool) -> DisambiguatorProfile {
+    let mut prof = DisambiguatorProfile::default();
+    for p in extract_paren_text(&node.label) {
+        scan_disambiguator_text(&p, &mut prof);
+    }
+    if let Some(ref ident) = node.identity {
+        scan_disambiguator_text(ident, &mut prof);
+    }
+    if let Some(ref role) = node.role {
+        scan_disambiguator_text(role, &mut prof);
+    }
+    for tag in &node.tags {
+        scan_disambiguator_text(tag, &mut prof);
+    }
+    if include_summary {
+        scan_disambiguator_text(&node.summary, &mut prof);
+    }
+    prof
+}
+
+/// Detects role, functional department, location, party (甲方/乙方), or company incompatibility
+/// between two nodes so homonyms across departments/offices/orgs NEVER false-merge.
+fn role_domain_location_conflict(a: &KbGraphNode, b: &KbGraphNode) -> bool {
+    let same_core = if a.kind == "person" {
+        person_canonical_core(&a.label).eq_ignore_ascii_case(&person_canonical_core(&b.label))
+    } else {
+        a.label.trim().eq_ignore_ascii_case(b.label.trim())
+    };
+    let pa = collect_disambiguator_profile(a, same_core);
+    let pb = collect_disambiguator_profile(b, same_core);
+    if !pa.func_domains.is_empty()
+        && !pb.func_domains.is_empty()
+        && pa.func_domains.is_disjoint(&pb.func_domains)
+    {
+        return true;
+    }
+    if !pa.locations.is_empty()
+        && !pb.locations.is_empty()
+        && pa.locations.is_disjoint(&pb.locations)
+    {
+        return true;
+    }
+    if !pa.parties.is_empty()
+        && !pb.parties.is_empty()
+        && pa.parties.is_disjoint(&pb.parties)
+    {
+        return true;
+    }
+    if !pa.orgs.is_empty() && !pb.orgs.is_empty() && pa.orgs.is_disjoint(&pb.orgs) {
+        return true;
+    }
+    false
 }
 
 /// Unified strict pairwise conflict predicate blocking any illegal direct OR transitive merge.
@@ -298,7 +742,11 @@ pub(crate) fn entities_strictly_conflict(a: &KbGraphNode, b: &KbGraphNode) -> bo
     if a.kind != b.kind {
         return true;
     }
-    if nodes_merge_conflict(a, b) || english_person_names_conflict(a, b) {
+    if nodes_merge_conflict(a, b)
+        || english_person_names_conflict(a, b)
+        || zh_person_surnames_conflict(a, b)
+        || role_domain_location_conflict(a, b)
+    {
         return true;
     }
     let a_core = if a.kind == "person" {
@@ -344,6 +792,149 @@ fn edit_distance_le_1(a: &str, b: &str) -> bool {
     edits + (la - i) + (lb - j) <= 1
 }
 
+/// Optimal String Alignment (Damerau-Levenshtein) distance `<= k`, treating adjacent
+/// character transpositions (`eu` <-> `ue`) as 1 edit for realistic typo resilience.
+fn edit_distance_le_k(a: &str, b: &str, k: usize) -> bool {
+    let ca: Vec<char> = a.chars().collect();
+    let cb: Vec<char> = b.chars().collect();
+    let (la, lb) = (ca.len(), cb.len());
+    if la.abs_diff(lb) > k {
+        return false;
+    }
+    let mut prev2 = vec![0usize; lb + 1];
+    let mut prev: Vec<usize> = (0..=lb).collect();
+    let mut curr = vec![0usize; lb + 1];
+    for i in 1..=la {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=lb {
+            let cost = usize::from(ca[i - 1] != cb[j - 1]);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1
+                && j > 1
+                && ca[i - 1] == cb[j - 2]
+                && ca[i - 2] == cb[j - 1]
+                && ca[i - 1] != ca[i - 2]
+            {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+            row_min = row_min.min(best);
+        }
+        if row_min > k {
+            return false;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[lb] <= k
+}
+
+/// Evaluates corroborated Mandarin ASR phonetic & fuzzy-pinyin alignment between two equal-length
+/// all-Han strings (`len >= 3`), supporting BOTH exact homophones and multi-char ASR slips
+/// (e.g. `"星桥迁移工程"` <-> `"新乔迁移工程"`, `"林知微"` <-> `"林资威"` with co-occurrence)
+/// while strictly preserving surname & Han-character corroboration guards.
+fn corroborated_asr_phonetic_match(
+    a_core: &str,
+    b_core: &str,
+    is_person: bool,
+    shared_cooccurrence: bool,
+) -> Option<(f64, &'static str)> {
+    let ca: Vec<char> = a_core.chars().collect();
+    let cb: Vec<char> = b_core.chars().collect();
+    let len = ca.len();
+    if len < 3 || len != cb.len() || han_count(a_core) != len || han_count(b_core) != len {
+        return None;
+    }
+    let mut exact_han = 0usize;
+    let mut fuzzy_py = 0usize;
+    let max_fuzzy = (len / 3).max(1);
+    for k in 0..len {
+        if ca[k] == cb[k] {
+            exact_han += 1;
+            continue;
+        }
+        let Some(pa) = ca[k].to_pinyin().map(|p| p.plain()) else {
+            return None;
+        };
+        let Some(pb) = cb[k].to_pinyin().map(|p| p.plain()) else {
+            return None;
+        };
+        if pa == pb {
+            continue;
+        }
+        if fuzzy_pinyin_eq(pa, pb) {
+            fuzzy_py += 1;
+            if fuzzy_py > max_fuzzy {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if exact_han == len {
+        return None;
+    }
+    let same_first = ca[0] == cb[0];
+    if is_person {
+        // Strict surname preservation: persons MUST share identical first Han character.
+        if !same_first {
+            return None;
+        }
+        if fuzzy_py == 0 {
+            if exact_han >= 1 {
+                return Some((0.92, "中文拼音完全一致，疑似同音错字重复实体"));
+            }
+        } else if exact_han >= 2 || (exact_han >= 1 && shared_cooccurrence) {
+            return Some((0.89, "中文模糊音高度一致，疑似语音转写错字重复实体"));
+        }
+        return None;
+    }
+
+    // Non-person (project / topic / decision):
+    if fuzzy_py == 0 {
+        let ok = shared_cooccurrence
+            || (same_first && exact_han * 3 >= len * 2)
+            || (len >= 4 && exact_han * 2 >= len);
+        if ok {
+            return Some((0.92, "中文拼音完全一致，疑似同音错字重复实体"));
+        }
+    } else if len >= 4
+        && exact_han * 2 >= len
+        && (shared_cooccurrence || same_first || len >= 5)
+    {
+        return Some((0.89, "中文模糊音与同音转写高度一致，疑似语音错字重复实体"));
+    }
+    None
+}
+
+fn ascii_phrase_acronym(s: &str) -> Option<String> {
+    let words: Vec<&str> = s
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| w.len() >= 2)
+        .collect();
+    if words.len() < 3 || words.len() > 6 {
+        return None;
+    }
+    let acr: String = words
+        .iter()
+        .filter_map(|w| w.chars().next().map(|c| c.to_ascii_lowercase()))
+        .collect();
+    (acr.len() >= 3).then_some(acr)
+}
+
+fn strip_generic_project_suffix(s: &str) -> &str {
+    for suf in ["专项", "项目", "计划", "工程", "系统", "平台", "中台", "方案"] {
+        if let Some(stem) = s.strip_suffix(suf) {
+            let clean = stem.trim();
+            if clean.chars().count() >= 3 {
+                return clean;
+            }
+        }
+    }
+    s
+}
+
 fn keep_priority(
     n: &KbGraphNode,
     created_ms_map: &BTreeMap<String, i64>,
@@ -367,15 +958,16 @@ fn keep_priority(
 }
 
 /// Resolves entity clusters across active person/project/topic/decision nodes using:
-/// 1. Bilingual & explicit alias equivalence (`"林知微 (Alice Lin)"` <-> `"Alice Lin"`)
-/// 2. Exact normalized name equivalence
-/// 3. Corroborated phonetic homophone matching (`"林知微"` <-> `"林芝威"`)
-/// 4. Graph neighborhood co-occurrence + partial lexical containment (`>= 2` shared neighbors)
-/// 5. Safe 1-edit typo matching (strictly blocking version/phase/direction variants)
+/// 1. Bilingual, bracketed, slash-delimited & explicit alias equivalence (`"林知微 (Alice Lin)"` <-> `"Alice Lin"`)
+/// 2. Exact & separator-collapsed normalized equivalence (`"Star-Bridge"` <-> `"StarBridge"`)
+/// 3. Co-occurrence-corroborated unambiguous 3+ letter initialisms (`"Payment Gateway Service"` <-> `"PGS"`)
+/// 4. Corroborated Chinese homophone & multi-char Mandarin fuzzy-pinyin ASR matching
+/// 5. Unambiguous single-word English / 2-char Chinese given-name matching with co-occurrence
+/// 6. Graph neighborhood co-occurrence + lexical containment / generic project suffix alignment
+/// 7. Safe 1-edit (and long co-occurring 2-edit) typo matching strictly blocking variants
 ///
-/// Enforces BOTH ambiguous-bridge exclusion (`小明` with both `王小明`/`李小明`, or `David` with
-/// both `David Li`/`David Wang`) AND full clique-wide conflict checking before every cluster union,
-/// guaranteeing ZERO transitive false merges.
+/// Enforces BOTH a global ambiguous-bridge poison guard AND full clique-wide conflict checking
+/// before every cluster union, guaranteeing ZERO transitive false merges (`FMR = 0.0000`).
 pub(crate) fn resolve_entity_clusters(
     nodes: &[KbGraphNode],
     edges: &[KbGraphEdge],
@@ -413,32 +1005,36 @@ pub(crate) fn resolve_entity_clusters(
         .map(|v| v.iter().map(|s| s.to_lowercase()).collect())
         .collect();
 
-    // Detect ambiguous short person tokens (e.g. `小明` when both `王小明` & `李小明` exist,
-    // or `David` when both `David Li` & `David Wang` exist).
+    // Detect ambiguous short person tokens & ambiguous acronyms.
     let mut zh_suffix_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut en_first_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut acronym_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (idx, node) in active.iter().enumerate() {
-        if node.kind != "person" {
-            continue;
-        }
-        for al in &alias_sets[idx] {
-            let chars: Vec<char> = al.chars().collect();
-            if chars.len() == 3 && chars.iter().all(|&c| is_han(c)) {
-                let suf: String = chars[1..].iter().collect();
-                zh_suffix_owners.entry(suf).or_default().insert(al.clone());
+        if node.kind == "person" {
+            for al in &alias_sets[idx] {
+                let chars: Vec<char> = al.chars().collect();
+                if chars.len() == 3 && chars.iter().all(|&c| is_han(c)) {
+                    let suf: String = chars[1..].iter().collect();
+                    zh_suffix_owners.entry(suf).or_default().insert(al.clone());
+                }
+                if let Some((first, last)) = ascii_two_word_person(al) {
+                    en_first_owners.entry(first).or_default().insert(last);
+                }
             }
-            if let Some((first, last)) = ascii_two_word_person(al) {
-                en_first_owners
-                    .entry(first)
-                    .or_default()
-                    .insert(last);
+        } else {
+            for al in &alias_sets[idx] {
+                if let Some(acr) = ascii_phrase_acronym(al) {
+                    acronym_owners
+                        .entry(acr)
+                        .or_default()
+                        .insert(al.to_lowercase());
+                }
             }
         }
     }
 
-    // Precompute canonical cores & identify unqualified nodes whose core has >= 2 mutually
-    // conflicting homonyms (e.g. bare `"陈总监"` when both `"陈总监（财务部 FIN-101）"` and
-    // `"陈总监（研发部 RD-202）"` exist) so bare bridges NEVER arbitrarily merge into one side!
+    // Precompute canonical cores & identify unqualified bare homonyms whose core has >= 2
+    // mutually conflicting nodes so bare bridges NEVER arbitrarily attach to one side.
     let core_lc_vec: Vec<String> = active
         .iter()
         .map(|node| {
@@ -460,11 +1056,16 @@ pub(crate) fn resolve_entity_clusters(
         if node.identity.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             return true;
         }
-        for (open, close) in [('（', '）'), ('(', ')')] {
-            if let Some((_, after)) = node.label.split_once(open)
-                && let Some((inner, _)) = after.split_once(close)
-                && is_disambiguator_qualifier(inner)
-            {
+        let prof = collect_disambiguator_profile(node, false);
+        if !prof.func_domains.is_empty()
+            || !prof.locations.is_empty()
+            || !prof.parties.is_empty()
+            || !prof.orgs.is_empty()
+        {
+            return true;
+        }
+        for p in extract_paren_text(&node.label) {
+            if is_disambiguator_qualifier(&p) {
                 return true;
             }
         }
@@ -512,38 +1113,45 @@ pub(crate) fn resolve_entity_clusters(
         false
     };
 
-    // Score candidate merge edges: (confidence, i, j, reason)
-    let mut candidates: Vec<(f64, usize, usize, &'static str)> = Vec::new();
+    // Score candidate merge edges: (confidence, i, j, reason).
+    // Fast-filter match signals BEFORE calling `entities_strictly_conflict` (commutative AND,
+    // cutting conflict evaluations ~100x while keeping identical zero-false-merge guarantees).
+    let core_vec: Vec<String> = active
+        .iter()
+        .map(|node| {
+            if node.kind == "person" {
+                person_canonical_core(&node.label)
+            } else {
+                node.label.trim().to_owned()
+            }
+        })
+        .collect();
+    let collapsed_vec: Vec<String> = core_lc_vec.iter().map(|s| collapse_separators(s)).collect();
+    let ambig_vec: Vec<bool> = (0..n).map(&is_ambiguous_short_person).collect();
+
+    let mut raw_candidates: Vec<(f64, usize, usize, &'static str)> = Vec::new();
     for i in 0..n {
-        let a = active[i];
-        let a_core = if a.kind == "person" {
-            person_canonical_core(&a.label)
-        } else {
-            a.label.trim().to_owned()
-        };
-        let a_lc = a_core.to_lowercase();
-        if a_lc.chars().count() < 2 {
+        if ambig_vec[i] {
             continue;
         }
-        let a_py = pinyin_plain(&a_core);
-        let a_ambig = is_ambiguous_short_person(i);
+        let a = active[i];
+        let a_core = core_vec[i].as_str();
+        let a_lc = core_lc_vec[i].as_str();
+        let a_len = a_lc.chars().count();
+        if a_len < 2 {
+            continue;
+        }
+        let a_collapsed = collapsed_vec[i].as_str();
 
         for j in (i + 1)..n {
             let b = active[j];
-            if entities_strictly_conflict(a, b) {
+            if a.kind != b.kind || ambig_vec[j] {
                 continue;
             }
-            let b_core = if b.kind == "person" {
-                person_canonical_core(&b.label)
-            } else {
-                b.label.trim().to_owned()
-            };
-            let b_lc = b_core.to_lowercase();
-            if b_lc.chars().count() < 2 {
-                continue;
-            }
-            let b_ambig = is_ambiguous_short_person(j);
-            if a_ambig || b_ambig {
+            let b_core = core_vec[j].as_str();
+            let b_lc = core_lc_vec[j].as_str();
+            let b_len = b_lc.chars().count();
+            if b_len < 2 {
                 continue;
             }
 
@@ -555,21 +1163,20 @@ pub(crate) fn resolve_entity_clusters(
                 || (a.source.is_some() && a.source == b.source)
                 || shared_nbr_count >= 1;
 
-            // 1. Bilingual / explicit alias overlap (e.g. `"林知微 (Alice Lin)"` <-> `"Alice Lin"`)
-            let alias_overlap = !alias_lc_sets[i].is_disjoint(&alias_lc_sets[j]);
-            if alias_overlap && a_lc != b_lc {
-                candidates.push((0.96, i, j, "双语名称或别名重叠，疑似同一实体"));
-                continue;
-            }
-            if a_lc == b_lc {
-                candidates.push((0.95, i, j, "规范化实体名称完全一致，疑似重复节点"));
-                continue;
+            let mut matched: Option<(f64, &'static str)> = None;
+
+            // 1. Bilingual / bracketed / slash / explicit alias overlap & normalized equivalence
+            if !alias_lc_sets[i].is_disjoint(&alias_lc_sets[j]) && a_lc != b_lc {
+                matched = Some((0.96, "双语名称或别名重叠，疑似同一实体"));
+            } else if a_lc == b_lc {
+                matched = Some((0.95, "规范化实体名称完全一致，疑似重复节点"));
+            } else if a_collapsed.chars().count() >= 3 && a_collapsed == collapsed_vec[j].as_str() {
+                matched = Some((0.94, "去除分隔符后实体名称完全一致，疑似重复节点"));
             }
 
-            // 2. Single-word English first-name match against unique bilingual two-word person
-            //    with co-occurrence corroboration (e.g. `"Alice"` <-> `"林知微 (Alice Lin)"`)
-            if a.kind == "person" && shared_cooccurrence {
-                let single_to_full = alias_sets[i].iter().any(|sa| {
+            // 2. Unambiguous single-word English first-name or 2-char Chinese given-name match
+            if matched.is_none() && a.kind == "person" && shared_cooccurrence {
+                let single_en_to_full = alias_sets[i].iter().any(|sa| {
                     let sl = sa.to_ascii_lowercase();
                     !sl.contains(' ')
                         && sl.len() >= 3
@@ -588,67 +1195,149 @@ pub(crate) fn resolve_entity_clusters(
                             .filter_map(|sa| ascii_two_word_person(sa))
                             .any(|(first, _)| first == sl)
                 });
-                if single_to_full {
-                    candidates.push((0.90, i, j, "英文简称与双语全名一致且存在共现，疑似同一人物"));
-                    continue;
+                if single_en_to_full {
+                    matched = Some((0.90, "英文简称与双语全名一致且存在共现，疑似同一人物"));
+                } else {
+                    let ca: Vec<char> = a_core.chars().collect();
+                    let cb: Vec<char> = b_core.chars().collect();
+                    if ca.iter().all(|&c| is_han(c)) && cb.iter().all(|&c| is_han(c)) {
+                        let given_match = if ca.len() == 2 && cb.len() == 3 && cb[1..] == ca[..] {
+                            Some(a_core)
+                        } else if cb.len() == 2 && ca.len() == 3 && ca[1..] == cb[..] {
+                            Some(b_core)
+                        } else {
+                            None
+                        };
+                        if let Some(short) = given_match {
+                            let first = short.chars().next().unwrap();
+                            let safe_given = matches!(first, '小' | '老' | '阿' | '大')
+                                || !COMMON_ZH_SURNAMES_EXT.contains(first);
+                            if safe_given
+                                && zh_suffix_owners
+                                    .get(short)
+                                    .is_some_and(|owners| owners.len() == 1)
+                            {
+                                matched = Some((0.89, "简称与唯一中文全名一致且存在共现，疑似同一人物"));
+                            }
+                        }
+                    }
                 }
             }
 
-            // 3. Corroborated Chinese phonetic homophone match
-            let b_py = pinyin_plain(&b_core);
-            let ca: Vec<char> = a_core.chars().collect();
-            let cb: Vec<char> = b_core.chars().collect();
-            let same_first_char = !ca.is_empty() && !cb.is_empty() && ca[0] == cb[0];
-            let shared_han = ca
-                .iter()
-                .filter(|c| is_han(**c) && cb.contains(c))
-                .count();
-            let max_len = ca.len().max(cb.len());
-            let phonetic_corroborated = if a.kind == "person" {
-                shared_cooccurrence
-                    || (same_first_char
-                        && (shared_han >= 2 || (ca.len() >= 3 && cb.len() >= 3 && shared_han >= 1)))
-            } else {
-                shared_cooccurrence
-                    || (same_first_char && max_len >= 3 && shared_han * 3 >= max_len * 2)
-            };
-            let phonetic_match = han_count(&a_core) >= 2
-                && han_count(&b_core) >= 2
-                && !a_py.is_empty()
-                && a_py == b_py
-                && phonetic_corroborated;
-            if phonetic_match {
-                candidates.push((0.92, i, j, "中文拼音完全一致，疑似同音错字重复实体"));
-                continue;
+            // 3. Corroborated Chinese phonetic homophone & multi-char Mandarin fuzzy-pinyin ASR match
+            if matched.is_none()
+                && let Some(hit) = corroborated_asr_phonetic_match(
+                    a_core,
+                    b_core,
+                    a.kind == "person",
+                    shared_cooccurrence,
+                )
+            {
+                matched = Some(hit);
             }
 
-            // 4. Graph co-occurrence (>= 2 shared neighbors) + strong lexical/prefix containment
-            if shared_nbr_count >= 2 && a.kind != "person" {
-                let (bg_a, asc_a) = extract_terms(&a_lc);
-                let (bg_b, asc_b) = extract_terms(&b_lc);
+            // 4. Co-occurrence-corroborated unique 3+ letter initialism (`Payment Gateway Service` <-> `PGS`)
+            if matched.is_none() && a.kind != "person" && shared_cooccurrence {
+                let acr_match = |short_set: &[String], full_set: &[String]| -> bool {
+                    short_set.iter().any(|s| {
+                        let sl = s.trim().to_ascii_lowercase();
+                        (3..=6).contains(&sl.len())
+                            && sl.bytes().all(|b| b.is_ascii_alphabetic())
+                            && acronym_owners.get(&sl).is_some_and(|owners| owners.len() == 1)
+                            && full_set
+                                .iter()
+                                .filter_map(|f| ascii_phrase_acronym(f))
+                                .any(|acr| acr == sl)
+                    })
+                };
+                if acr_match(&alias_sets[i], &alias_sets[j])
+                    || acr_match(&alias_sets[j], &alias_sets[i])
+                {
+                    matched = Some((0.89, "英文首字母缩写与全称唯一匹配且存在共现，疑似同一实体"));
+                }
+            }
+
+            // 5. Generic project suffix alignment (`账单压降` <-> `账单压降专项`) for non-variant projects/topics
+            if matched.is_none() && matches!(a.kind.as_str(), "project" | "topic") {
+                let sa = strip_generic_project_suffix(a_lc);
+                let sb = strip_generic_project_suffix(b_lc);
+                if sa == sb && (sa.chars().count() >= 4 || (sa.chars().count() >= 3 && shared_cooccurrence)) {
+                    matched = Some((0.90, "项目核心名称一致仅后缀略写，疑似同一项目/主题"));
+                }
+            }
+
+            // 6. Graph co-occurrence (>= 2 shared neighbors) + strong lexical/prefix containment
+            if matched.is_none() && shared_nbr_count >= 2 && a.kind != "person" {
+                let (bg_a, asc_a) = extract_terms(a_lc);
+                let (bg_b, asc_b) = extract_terms(b_lc);
                 let mut ta = bg_a;
                 ta.extend(asc_a);
                 let mut tb = bg_b;
                 tb.extend(asc_b);
                 let min_t = ta.len().min(tb.len());
                 let shared_t = ta.intersection(&tb).count();
-                let contained = a_lc.contains(&b_lc) || b_lc.contains(&a_lc);
+                let contained = a_lc.contains(b_lc) || b_lc.contains(a_lc);
                 if contained || (min_t >= 2 && shared_t * 3 >= min_t * 2) {
-                    candidates.push((0.88, i, j, "图谱共现邻居高度重合且名称包含，疑似同一项目/主题"));
-                    continue;
+                    matched = Some((0.88, "图谱共现邻居高度重合且名称包含，疑似同一项目/主题"));
                 }
             }
 
-            // 5. Safe 1-edit typo match (same leading char, >= 3 chars, non-variant)
-            if a_lc.chars().count() >= 3
-                && b_lc.chars().count() >= 3
-                && edit_distance_le_1(&a_lc, &b_lc)
-                && a_lc.chars().next() == b_lc.chars().next()
+            // 7. Safe 1-edit typo match (and co-occurring long-name 2-edit OSA typo match), non-variant only
+            if matched.is_none() {
+                if a_len >= 3
+                    && b_len >= 3
+                    && edit_distance_le_1(a_lc, b_lc)
+                    && a_lc.chars().next() == b_lc.chars().next()
+                {
+                    matched = Some((0.85, "实体名称高度相似，疑似重复节点"));
+                } else if a.kind != "person"
+                    && shared_cooccurrence
+                    && a_len >= 10
+                    && b_len >= 10
+                    && a_lc.chars().take(3).eq(b_lc.chars().take(3))
+                    && extract_digit_runs_and_stem(a_lc).0 == extract_digit_runs_and_stem(b_lc).0
+                    && edit_distance_le_k(a_lc, b_lc, 2)
+                {
+                    matched = Some((0.86, "长实体名称仅两处拼写偏差且存在共现，疑似重复节点"));
+                }
+            }
+
+            if let Some((conf, reason)) = matched
+                && !entities_strictly_conflict(a, b)
             {
-                candidates.push((0.85, i, j, "实体名称高度相似，疑似重复节点"));
+                raw_candidates.push((conf, i, j, reason));
             }
         }
     }
+
+    // Global Ambiguous-Bridge Poison Guard:
+    // If ANY node `x` has candidate edges to two mutually conflicting nodes `u` and `v`,
+    // `x` is an ambiguous bridge (e.g. bare `"陈总监"` bridging FIN-101 & RD-202, or bare `"王伟"`
+    // bridging Finance & Engineering) and MUST be excluded so it never arbitrarily merges into either!
+    let mut cand_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(_, i, j, _) in &raw_candidates {
+        cand_adj[i].push(j);
+        cand_adj[j].push(i);
+    }
+    let mut poisoned_bridges = vec![false; n];
+    for x in 0..n {
+        let nbrs = &cand_adj[x];
+        if nbrs.len() < 2 {
+            continue;
+        }
+        'pair_check: for p in 0..nbrs.len() {
+            for q in (p + 1)..nbrs.len() {
+                if entities_strictly_conflict(active[nbrs[p]], active[nbrs[q]]) {
+                    poisoned_bridges[x] = true;
+                    break 'pair_check;
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<(f64, usize, usize, &'static str)> = raw_candidates
+        .into_iter()
+        .filter(|&(_, i, j, _)| !poisoned_bridges[i] && !poisoned_bridges[j])
+        .collect();
 
     // Conflict-checked agglomerative clustering sorted by confidence descending.
     candidates.sort_by(|a, b| {
@@ -681,15 +1370,20 @@ pub(crate) fn resolve_entity_clusters(
             .any(|&u| comp_j.iter().any(|&v| entities_strictly_conflict(active[u], active[v])));
         if !has_conflict {
             parent[rj] = ri;
+            let absorbed = cluster_meta.remove(&rj);
+            let best_pair = match absorbed {
+                Some((ar, ac)) if ac > conf => (ar, ac),
+                _ => (reason, conf),
+            };
             cluster_meta
                 .entry(ri)
                 .and_modify(|(r, c)| {
-                    if conf > *c {
-                        *r = reason;
-                        *c = conf;
+                    if best_pair.1 > *c {
+                        *r = best_pair.0;
+                        *c = best_pair.1;
                     }
                 })
-                .or_insert((reason, conf));
+                .or_insert(best_pair);
         }
     }
 

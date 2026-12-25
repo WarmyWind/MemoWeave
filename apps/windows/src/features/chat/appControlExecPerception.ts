@@ -285,7 +285,7 @@ export async function executePerceptionControl(
         statusLabel: intent.enabled ? '已开启' : '已关闭',
         tone: 'ok',
         summary: intent.enabled
-          ? `已启用语音识别后热词纠偏（当前已配置 ${cur.hotwords.length} 条自定义词条，原始 ASR 文本仍完整保留）。`
+          ? `已启用语音识别后热词纠偏（当前已配置 ${cur.hotwords.length} 条自定义词条，原始识别文本仍完整保留）。`
           : '已停用热词同音纠偏，后续语音识别将直接保留原始转写文本（词条列表已保留）。',
         ctaLabel: '管理热词设置',
         ctaSettingsTarget: 'perception',

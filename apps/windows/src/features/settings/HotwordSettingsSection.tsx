@@ -197,7 +197,7 @@ export function HotwordSettingsSection({
             </span>
           </strong>
           <small>
-            语音识别后自动按显式映射、英文大小写与保守同音规则纠偏，原始 ASR 文本完整保留在元数据中。
+            语音识别后自动按显式映射、英文大小写与保守同音规则纠偏，原始识别文本完整保留在本地记录中。
           </small>
         </div>
         <UiSwitch

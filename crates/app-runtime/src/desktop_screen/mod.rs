@@ -27,12 +27,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+const ORDINARY_FRAME_COLD_START_DELAY: Duration = Duration::from_secs(15);
+const ORDINARY_FRAME_ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+const ORDINARY_FRAME_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 fn failed() -> UiError {
     error(
         "screen_input_unavailable",
@@ -84,7 +88,8 @@ pub(crate) struct DesktopScreen {
     stop_signals: Mutex<Vec<(Arc<AtomicBool>, Arc<AtomicBool>)>>,
     stale_empty_resources: Mutex<Vec<Resource>>,
     serial: Mutex<()>,
-    cleanup_stop: Arc<AtomicBool>,
+    cleanup_signal: Arc<(Mutex<bool>, Condvar)>,
+    active_capture_hint: Arc<AtomicBool>,
     cleanup_thread: Mutex<Option<JoinHandle<()>>>,
     schedule_allowed: Arc<AtomicBool>,
     perception: std::sync::OnceLock<Arc<crate::perception_policy::PerceptionStore>>,
@@ -114,20 +119,41 @@ impl DesktopScreen {
             )
             .map_err(|_| failed())?,
         );
-        let cleanup_stop = Arc::new(AtomicBool::new(false));
-        let stopped = cleanup_stop.clone();
+        let cleanup_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_capture_hint = Arc::new(AtomicBool::new(false));
+        let signal_worker = cleanup_signal.clone();
+        let active_hint_worker = active_capture_hint.clone();
         let weak = Arc::downgrade(&sources);
         let cleanup = std::thread::Builder::new()
             .name("ordinary-frame-expiry".into())
             .spawn(move || {
-                let mut due = Instant::now();
-                while !stopped.load(Ordering::Acquire) {
-                    if Instant::now() >= due {
-                        let Some(sources) = weak.upgrade() else { break };
-                        let _ = sources.sweep_binary_expiry(chrono::Utc::now().timestamp_millis());
-                        due = Instant::now() + Duration::from_secs(1);
+                let (lock, cv) = &*signal_worker;
+                let mut wait_dur = ORDINARY_FRAME_COLD_START_DELAY;
+                loop {
+                    let guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    if *guard {
+                        break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    let (guard, _) = match cv.wait_timeout(guard, wait_dur) {
+                        Ok(v) => v,
+                        Err(e) => e.into_inner(),
+                    };
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    let Some(sources) = weak.upgrade() else { break };
+                    let swept = sources
+                        .sweep_binary_expiry(chrono::Utc::now().timestamp_millis())
+                        .unwrap_or(0);
+                    wait_dur = if swept > 0 || active_hint_worker.load(Ordering::Acquire) {
+                        ORDINARY_FRAME_ACTIVE_SWEEP_INTERVAL
+                    } else {
+                        ORDINARY_FRAME_IDLE_SWEEP_INTERVAL
+                    };
                 }
             })
             .map_err(|_| failed())?;
@@ -149,7 +175,8 @@ impl DesktopScreen {
             stop_signals: Mutex::new(Vec::new()),
             stale_empty_resources: Mutex::new(Vec::new()),
             serial: Mutex::new(()),
-            cleanup_stop,
+            cleanup_signal,
+            active_capture_hint,
             cleanup_thread: Mutex::new(Some(cleanup)),
             schedule_allowed: Arc::new(AtomicBool::new(true)),
             perception: std::sync::OnceLock::new(),
@@ -293,7 +320,13 @@ impl Drop for DesktopScreen {
         {
             let _ = t.join();
         }
-        self.cleanup_stop.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.cleanup_signal;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+                cv.notify_all();
+            }
+        }
         if let Ok(mut cleanup) = self.cleanup_thread.lock()
             && let Some(t) = cleanup.take()
         {
@@ -307,7 +340,7 @@ mod worker;
 #[allow(unused_imports)]
 use control::{prepare_screen_start_grants, screen_source_status};
 #[allow(unused_imports)]
-use worker::{ScreenGates, run};
+use worker::{ScreenGates, run, should_refresh_screen_clock, verify_file_sha256_streaming};
 
 #[cfg(test)]
 mod tests;

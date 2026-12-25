@@ -390,9 +390,23 @@ impl DesktopScreen {
         };
         let worker_stop = stop.clone();
         let worker_tracker = self.episode_tracker.clone();
+        let worker_active_hint = self.active_capture_hint.clone();
+        let worker_cleanup_signal = self.cleanup_signal.clone();
         let thread = std::thread::Builder::new()
             .name("visible-window-capture-ocr".into())
             .spawn(move || {
+                struct ActiveHintGuard(Arc<AtomicBool>);
+                impl Drop for ActiveHintGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                worker_active_hint.store(true, Ordering::Release);
+                let _active_guard = ActiveHintGuard(worker_active_hint);
+                {
+                    let (_, cv) = &*worker_cleanup_signal;
+                    cv.notify_all();
+                }
                 let result = run(
                     window,
                     &binary,

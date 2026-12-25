@@ -176,6 +176,47 @@ internal class ProactiveVadTracker(
         }
     }
 
+    /**
+     * Bridges a brief hardware audio route handoff (e.g. Bluetooth earbuds disconnecting mid-sentence
+     * and switching to the phone's built-in microphone within ~220ms) WITHOUT invoking `finish(); reset()`.
+     * Preserves `active`, `segmentStart`, `voicedSamples`, and buffered pre-disconnect PCM in the ring
+     * so opening syllables (< 0.9s) are never discarded and ongoing sentences stay intact as one utterance.
+     */
+    fun onRouteHandoff(frameStart: Long, samples: Int): AudioSegment? {
+        val safeSamples = samples.coerceAtLeast(0)
+        if (safeSamples == 0) return null
+        val frameEnd = frameStart + safeSamples
+        if (!active) {
+            if (onsetSamples > 0) {
+                val span = frameEnd - (onsetStart ?: frameStart)
+                if (span > MAX_ROUTE_HANDOFF_SAMPLES) {
+                    onsetSamples = 0
+                    onsetStart = null
+                    onsetEnergySumSquares = 0.0
+                    onsetEnergySamples = 0L
+                }
+            }
+            return null
+        }
+        silenceSamples += safeSamples
+        if (silenceSamples >= silenceHangoverSamples) {
+            val seg = buildSegment(frameEnd, forced = false)
+            reset()
+            return seg
+        }
+        if (frameEnd - segmentStart >= maxSegmentSamples) {
+            val seg = buildSegment(frameEnd, forced = true)
+            segmentStart = frameEnd
+            lastVoiceEnd = frameEnd
+            voicedSamples = 0L
+            voicedEnergySumSquares = 0.0
+            voicedEnergySamples = 0L
+            silenceSamples = 0
+            return seg
+        }
+        return null
+    }
+
     fun finish(currentPosition: Long): AudioSegment? {
         if (!active) {
             reset()
@@ -234,6 +275,7 @@ internal class ProactiveVadTracker(
         const val DEFAULT_SYNTHETIC_SPEECH_RMS = 0.05f      // Default synthetic speech level for timing-only tests
         const val DEFAULT_SILENCE_HANGOVER_SAMPLES = 16_000 // 1000 ms
         const val DEFAULT_MAX_SEGMENT_SAMPLES = 192_000     // 12 s
+        const val MAX_ROUTE_HANDOFF_SAMPLES = 12_800L       // 800 ms max bridgeable route swap gap
         const val ONSET_RMS_MARGIN = 0.72f                  // Soft consonant margin below minSpeechRms
         const val MAX_ACTIVE_RMS_STEP = 0.004f              // Smooth per-frame RMS threshold step while speaking
         const val MAX_ACTIVE_PROB_STEP = 0.02f              // Smooth per-frame probability threshold step while speaking
@@ -338,6 +380,59 @@ class AudioPipeline(
     fun beginAt(utcMs:Long,elapsedMs:Long,uncertaintyMs:Long) {
         require(position==0L && valid==0 && startUtc==null && elapsedMs>=0 && uncertaintyMs in 0..60000)
         startUtc=Instant.ofEpochMilli(utcMs).toString();startElapsedMs=elapsedMs;clockUncertaintyMs=uncertaintyMs
+    }
+
+    /**
+     * Seamlessly bridges a transient microphone route handoff (e.g. Bluetooth earbuds disconnecting
+     * mid-sentence -> fallback to phone built-in mic). Preserves all buffered PCM and active VAD
+     * utterance state inside [ring] without discarding < 0.9s opening syllables or prematurely
+     * splitting the sentence, while resetting Silero LSTM state and ambient noise floor for the new mic.
+     */
+    fun bridgeRouteHandoffGap(gapMs: Long) {
+        if (closed) return
+        if (startUtc == null) beginAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), 1000)
+        // Flush any partial frame cleanly with zero-padding rather than marking unavailableFrame=true.
+        if (valid > 0) {
+            for (i in valid until 512) frame[i] = 0
+            val from = position
+            for (i in 0 until 512) ring[((position + i) % ring.size).toInt()] = frame[i]
+            position += 512
+            if (proactiveVad) {
+                val wasSpeaking = vadTracker.active
+                val emitted = vadTracker.onRouteHandoff(from, 512)
+                if (wasSpeaking != vadTracker.active) onSpeechStateChanged(vadTracker.active)
+                if (emitted != null && emitted.quality != "too_short") submit(emitted)
+            } else {
+                segmenter.push(VadFrame(from, 512, 0f)).forEach { seg ->
+                    if (seg.quality != "too_short") submit(seg)
+                }
+            }
+            valid = 0
+            frame.fill(0)
+            unavailableFrame = false
+        }
+        // Reset recurrent Silero state + noise floor so the fallback mic starts with clean acoustic calibration.
+        vad.reset()
+        noiseFloor.reset()
+
+        val clampedMs = gapMs.coerceIn(32L, MAX_ROUTE_HANDOFF_MS)
+        val gapFrames = ((clampedMs * 16L) / 512L).coerceIn(1L, MAX_ROUTE_HANDOFF_FRAMES).toInt()
+        repeat(gapFrames) {
+            val from = position
+            for (i in 0 until 512) ring[((position + i) % ring.size).toInt()] = 0
+            position += 512
+            if (proactiveVad) {
+                val wasSpeaking = vadTracker.active
+                val emitted = vadTracker.onRouteHandoff(from, 512)
+                if (wasSpeaking != vadTracker.active) onSpeechStateChanged(vadTracker.active)
+                if (emitted != null && emitted.quality != "too_short") submit(emitted)
+            } else {
+                segmenter.push(VadFrame(from, 512, 0f)).forEach { seg ->
+                    if (seg.quality != "too_short") submit(seg)
+                }
+            }
+        }
+        while (gaps.firstOrNull()?.let { it.last < position - ring.size } == true) gaps.removeFirst()
     }
     /** Drops buffered PCM and resets Silero/tracker state without emitting any segment (used on schedule sleep). */
     fun discardAndResetForSleep() {
@@ -582,6 +677,8 @@ class AudioPipeline(
     }
     companion object {
         internal const val ENCODER_QUEUE_CAPACITY = 16
+        internal const val MAX_ROUTE_HANDOFF_MS = 800L
+        internal const val MAX_ROUTE_HANDOFF_FRAMES = 25L
         internal const val ENCODER_THREAD_NAME = "memoweave-opus"
         private val encoderThreadId = AtomicLong(-1L)
         private val inEncoderTask = ThreadLocal<Boolean>()

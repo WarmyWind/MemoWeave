@@ -17,6 +17,9 @@ export interface LocalMcpStatus {
   bind_url?: string;
   discovery_path: string;
   token_hint?: string;
+  python_path?: string;
+  mcp_script_path?: string;
+  capabilities?: string[];
 }
 
 export type UiControlAction =
@@ -50,6 +53,9 @@ export async function getLocalMcpStatus(): Promise<LocalMcpStatus> {
     bind_url: v.bind_url,
     discovery_path: v.discovery_path,
     token_hint: v.token_hint,
+    python_path: v.python_path,
+    mcp_script_path: v.mcp_script_path,
+    capabilities: v.capabilities,
   };
 }
 
@@ -62,5 +68,8 @@ export async function setLocalMcpEnabled(enabled: boolean): Promise<LocalMcpStat
     bind_url: v.bind_url,
     discovery_path: v.discovery_path,
     token_hint: v.token_hint,
+    python_path: v.python_path,
+    mcp_script_path: v.mcp_script_path,
+    capabilities: v.capabilities,
   };
 }

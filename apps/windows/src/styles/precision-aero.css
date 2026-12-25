@@ -1054,6 +1054,83 @@ dialog.feedback-dialog[open] {
   gap: 8px;
 }
 
+/* ==================== 7b. Cross-View Return Trail Pill & 1024x720 Compact Ergonomics ==================== */
+.nav-return-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent) 9%, var(--paper));
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 180ms var(--mw-ease-spring), border-color 180ms var(--mw-ease-spring), transform 180ms var(--mw-ease-spring);
+}
+.nav-return-pill:hover {
+  background: color-mix(in srgb, var(--accent) 15%, var(--paper));
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-subtle));
+  transform: translateX(-1px);
+}
+.nav-return-pill:active {
+  transform: translateX(0);
+}
+.nav-return-pill:focus-visible {
+  outline: 2px solid var(--accent-fill);
+  outline-offset: 2px;
+}
+:root[data-appearance-mode="dark"] .nav-return-pill {
+  background: color-mix(in srgb, var(--accent) 16%, rgba(16, 22, 34, 0.92));
+  border-color: color-mix(in srgb, var(--accent) 34%, rgba(255, 255, 255, 0.1));
+  color: color-mix(in srgb, var(--accent) 78%, #FFFFFF);
+}
+:root[data-appearance-mode="dark"] .nav-return-pill:hover {
+  background: color-mix(in srgb, var(--accent) 24%, rgba(16, 22, 34, 0.96));
+}
+
+.conversation-toolbar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.graph-heading-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+@media (max-width: 1120px) {
+  .nav-return-pill {
+    padding: 0 8px 0 7px;
+    font-size: 11.5px;
+    max-width: 118px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .top .date-stepper .date {
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  .top .timeline-views button {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .top .btn-refresh-label {
+    display: none;
+  }
+  .task-drawer {
+    width: min(500px, 92vw);
+  }
+}
+
 /* ==================== 8. Reduced Motion Accessibility ==================== */
 @media (prefers-reduced-motion: reduce) {
   .living-perception-rim,
@@ -1073,6 +1150,7 @@ dialog.feedback-dialog[open] {
   .scroll-latest-wrap .builtin-latest,
   .scroll-latest-live-dot,
   .chat-followup-chip,
+  .nav-return-pill,
   .kb-modal,
   .graph-detail-drawer {
     animation: none !important;

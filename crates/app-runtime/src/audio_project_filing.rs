@@ -221,14 +221,16 @@ fn score_project_against_transcript(
     t_syns: &BTreeSet<usize>,
     t_vec: &[f32],
     fts_boost: f32,
-) -> f32 {
+) -> (f32, Option<String>) {
     let mut best: f32 = 0.0;
+    let mut exact_phrase_hit: Option<String> = None;
 
     // 1. Exact / word-boundary substring match on project title, bilingual parenthetical aliases, or explicit aliases.
     let title_lc = project.title.to_lowercase();
     let title_chars = title_lc.chars().count();
     if title_chars >= 2 && kb_index::contains_exact_phrase(transcript_lc, &title_lc) {
         best = best.max(if title_chars >= 4 { 0.90 } else { 0.80 });
+        exact_phrase_hit = Some(title_lc.clone());
     }
     let all_aliases =
         crate::kb_context::dedup_resolver::extract_bilingual_aliases(&project.title, &project.aliases);
@@ -237,14 +239,42 @@ fn score_project_against_transcript(
         let ac = al.chars().count();
         if ac >= 2 && al != title_lc && kb_index::contains_exact_phrase(transcript_lc, &al) {
             best = best.max(if ac >= 4 { 0.86 } else { 0.76 });
+            if exact_phrase_hit
+                .as_ref()
+                .is_none_or(|prev| ac > prev.chars().count())
+            {
+                exact_phrase_hit = Some(al);
+            }
         }
     }
 
-    // 1b. Corroborated ASR phonetic homophone match (e.g. "星乔迁移工程" -> "星桥迁移工程", "北极星带号" -> "北极星代号").
+    // 1b. Corroborated ASR phonetic / Mandarin fuzzy-pinyin match (e.g. "星乔迁移工程" / "新桥迁移工程" -> "星桥迁移工程").
     if best < 0.72 {
         let ph = kb_index::phonetic_title_match_score(transcript, &project.title, &all_aliases);
         if ph >= 0.70 {
             best = best.max((0.68 + (ph as f32 - 0.70) * 0.45).min(0.82));
+        }
+    }
+
+    // 1c. Same-family version / phase / environment variant-token alignment guard:
+    //     boost when the project's variant slot is explicitly spoken, and penalize ONLY when the
+    //     transcript explicitly names a DIFFERENT token from the SAME variant family (e.g. spoken
+    //     "二期" vs project "一期"), never penalizing unrelated cross-family words ("2026"/"压测").
+    if let Some((_, proj_var)) =
+        crate::kb_context::dedup_resolver::strip_variant_suffix_or_prefix(&title_lc)
+    {
+        if crate::kb_context::dedup_resolver::transcript_matches_variant_slot(
+            transcript_lc,
+            &proj_var,
+        ) {
+            if best >= 0.40 {
+                best = (best + 0.08).clamp(0.0, 0.99);
+            }
+        } else if crate::kb_context::dedup_resolver::has_conflicting_same_family_variant(
+            transcript_lc,
+            &proj_var,
+        ) {
+            best = (best - 0.18).max(0.0);
         }
     }
 
@@ -294,7 +324,160 @@ fn score_project_against_transcript(
         best = semantic_blend;
     }
 
-    best.clamp(0.0, 1.0)
+    (best.clamp(0.0, 1.0), exact_phrase_hit)
+}
+
+/// Finds active, strictly unambiguous `person` nodes explicitly mentioned in `transcript`.
+/// Refuses to link any person core shared by >= 2 active homonyms (e.g. two `"王主任"`s) or
+/// ambiguous 2-char Chinese suffixes (`"小明"` when both `"王小明"` & `"李小明"` exist),
+/// guaranteeing zero false merges or homonym mis-attributions.
+fn find_unambiguous_mentioned_person_ids(kb: &KbStore, transcript: &str) -> Vec<String> {
+    let t_lc = transcript.trim().to_lowercase();
+    if t_lc.chars().count() < 2 {
+        return Vec::new();
+    }
+    let archives = kb.list_archives().unwrap_or_default();
+    let merges = kb.list_merges().unwrap_or_default();
+    let overrides = kb.list_overrides().unwrap_or_default();
+    let active_persons = kb
+        .list_active_nodes_by_kind(&["person"], 256)
+        .unwrap_or_default();
+
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    let mut alias_owner_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut zh_suffix_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for p in active_persons {
+        if KbStore::resolve_merge_target(&merges, &p.id) != p.id
+            || archives
+                .get(&("node".into(), p.id.clone()))
+                .is_some_and(|a| a.archived)
+            || overrides.get(&p.id).is_some_and(|o| o.deleted)
+        {
+            continue;
+        }
+        let title = overrides
+            .get(&p.id)
+            .and_then(|o| o.title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&p.title);
+        let raw_aliases = overrides
+            .get(&p.id)
+            .and_then(|o| o.aliases.as_deref())
+            .unwrap_or(&p.aliases);
+        let aliases =
+            crate::kb_context::dedup_resolver::extract_bilingual_aliases(title, raw_aliases);
+        for al in &aliases {
+            let al_lc = al.to_lowercase();
+            *alias_owner_counts.entry(al_lc).or_default() += 1;
+            let chars: Vec<char> = al.chars().collect();
+            if chars.len() == 3 && chars.iter().all(|&c| kb_index::is_han(c)) {
+                let suf: String = chars[1..].iter().collect();
+                zh_suffix_owners.entry(suf).or_default().insert(al.clone());
+            }
+        }
+        entries.push((p.id, aliases));
+    }
+
+    let mut matched = Vec::new();
+    let q_py_runs = if transcript.chars().filter(|&c| kb_index::is_han(c)).take(3).count() >= 3 {
+        kb_index::han_pinyin_runs_for_query(transcript)
+    } else {
+        Vec::new()
+    };
+    for (id, aliases) in entries {
+        let exact_hit = aliases.iter().any(|al| {
+            let al_lc = al.to_lowercase();
+            if al_lc.chars().count() < 2 {
+                return false;
+            }
+            if alias_owner_counts.get(&al_lc).copied().unwrap_or(0) > 1 {
+                return false;
+            }
+            let chars: Vec<char> = al.chars().collect();
+            if chars.len() == 2
+                && chars.iter().all(|&c| kb_index::is_han(c))
+                && zh_suffix_owners
+                    .get(al)
+                    .is_some_and(|owners| owners.len() > 1)
+            {
+                return false;
+            }
+            kb_index::contains_exact_phrase(&t_lc, &al_lc)
+        });
+        // Strictly unambiguous 3+ char ASR phonetic person hit (same surname, zero homonyms)
+        let phonetic_hit = !exact_hit
+            && !q_py_runs.is_empty()
+            && aliases.iter().any(|al| {
+                let chars: Vec<char> = al.chars().collect();
+                let al_lc = al.to_lowercase();
+                chars.len() >= 3
+                    && chars.iter().all(|&c| kb_index::is_han(c))
+                    && alias_owner_counts.get(&al_lc).copied().unwrap_or(0) == 1
+                    && q_py_runs.iter().any(|(qc, _)| qc.contains(&chars[0]))
+                    && kb_index::phonetic_title_match_score_with_runs(&q_py_runs, al, &[]) >= 0.74
+            });
+        if (exact_hit || phonetic_hit) && !matched.contains(&id) {
+            matched.push(id);
+            if matched.len() >= 8 {
+                break;
+            }
+        }
+    }
+    matched
+}
+
+/// Computes cross-modal person->project KG co-occurrence signals for strictly unambiguous persons
+/// mentioned in the voice transcript (`owner`/`assigned_to` stronger than `participant`/`belongs_to`).
+fn compute_person_project_cooccurrence_boosts(
+    kb: &KbStore,
+    mentioned_person_ids: &[String],
+    project_ids: &BTreeSet<&str>,
+) -> BTreeMap<String, f32> {
+    let mut boosts: BTreeMap<String, f32> = BTreeMap::new();
+    if mentioned_person_ids.is_empty() || project_ids.is_empty() {
+        return boosts;
+    }
+    let merges = kb.list_merges().unwrap_or_default();
+    let person_set: BTreeSet<&str> = mentioned_person_ids.iter().map(String::as_str).collect();
+    let mut person_to_projects: BTreeMap<String, Vec<(String, f32)>> = BTreeMap::new();
+
+    for edge in kb.list_edges(false).unwrap_or_default() {
+        if edge.deleted {
+            continue;
+        }
+        let u = KbStore::resolve_merge_target(&merges, &edge.from_id);
+        let v = KbStore::resolve_merge_target(&merges, &edge.to_id);
+        let rel = edge.relation.trim().to_ascii_lowercase();
+        let weight = match rel.as_str() {
+            "owner" | "assigned_to" | "lead" => 0.20f32,
+            "participant" | "belongs_to" | "project" | "related_work" => 0.12f32,
+            _ => continue,
+        };
+        if person_set.contains(u.as_str()) && project_ids.contains(v.as_str()) {
+            person_to_projects.entry(u).or_default().push((v, weight));
+        } else if person_set.contains(v.as_str()) && project_ids.contains(u.as_str()) {
+            person_to_projects.entry(v).or_default().push((u, weight));
+        }
+    }
+
+    for (_, links) in person_to_projects {
+        // Unique project link for a mentioned person carries full disambiguation clarity;
+        // multi-project owners distribute damped weight so ties never false-link.
+        let unique_projects: BTreeSet<&str> = links.iter().map(|(pid, _)| pid.as_str()).collect();
+        let scale = if unique_projects.len() == 1 {
+            1.0f32
+        } else {
+            1.0 / (unique_projects.len() as f32).sqrt()
+        };
+        for (pid, w) in links {
+            boosts
+                .entry(pid)
+                .and_modify(|cur| *cur = (*cur + w * scale).min(0.24))
+                .or_insert((w * scale).min(0.24));
+        }
+    }
+    boosts
 }
 
 fn attach_audio_to_project(
@@ -302,6 +485,7 @@ fn attach_audio_to_project(
     source_id: &str,
     timeline_entry_id: Option<EntityId>,
     project_id: &str,
+    mentioned_person_ids: &[String],
     ts: i64,
 ) {
     let from_id = if let Some(eid) = timeline_entry_id {
@@ -336,6 +520,11 @@ fn attach_audio_to_project(
     {
         entry.project_id = Some(project_id.to_owned());
         entry.tags.retain(|t| t != "独立存档");
+        for pid in mentioned_person_ids {
+            if !entry.person_ids.contains(pid) {
+                entry.person_ids.push(pid.clone());
+            }
+        }
         entry.updated_ms = ts;
         let _ = kb.upsert_timeline_entry(&entry);
     }
@@ -438,16 +627,22 @@ pub(crate) fn evaluate_and_file_audio(
     }
 
     let _ = kb.ensure_index_synced(64);
+    let cleaned_asr = kb_index::strip_asr_spoken_fillers(clean);
+    let scoring_text = if cleaned_asr.trim().chars().count() >= 2 {
+        cleaned_asr.as_str()
+    } else {
+        clean
+    };
     let transcript_lc = clean.to_lowercase();
-    let (bg, ascii) = kb_index::extract_terms(clean);
+    let (bg, ascii) = kb_index::extract_terms(scoring_text);
     let mut t_terms = bg;
     t_terms.extend(ascii);
     let t_syns = kb_index::match_synonym_groups(&transcript_lc);
-    let t_vec = kb_index::compute_node_vector(clean, &[], &[], "");
+    let t_vec = kb_index::compute_node_vector(scoring_text, &[], &[], "");
 
     // Optional FTS5 boost map using encoded KBG FTS5 tokens (`a_`/`h<hex>`/`s_`).
     let mut fts_scores: BTreeMap<String, f32> = BTreeMap::new();
-    let fts_query = kb_index::build_query_fts_expr(clean);
+    let fts_query = kb_index::build_query_fts_expr(scoring_text);
     if !fts_query.is_empty()
         && let Ok(hits) = kb.search_fts_candidates(&fts_query, 16)
     {
@@ -457,11 +652,16 @@ pub(crate) fn evaluate_and_file_audio(
         }
     }
 
-    let mut scored: Vec<StoredCandidate> = projects
+    let mentioned_persons = find_unambiguous_mentioned_person_ids(kb, clean);
+    let active_proj_ids: BTreeSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+    let cooccur_boosts =
+        compute_person_project_cooccurrence_boosts(kb, &mentioned_persons, &active_proj_ids);
+
+    let mut raw_scored: Vec<(StoredCandidate, Option<String>)> = projects
         .iter()
         .map(|p| {
             let boost = fts_scores.get(&p.id).copied().unwrap_or(0.0);
-            let confidence = score_project_against_transcript(
+            let (mut confidence, exact_hit) = score_project_against_transcript(
                 p,
                 clean,
                 &transcript_lc,
@@ -470,13 +670,49 @@ pub(crate) fn evaluate_and_file_audio(
                 &t_vec,
                 boost,
             );
-            StoredCandidate {
-                project_id: p.id.clone(),
-                project_title: p.title.clone(),
-                confidence,
+            // Cross-modal person->project co-occurrence boost applies ONLY when transcript
+            // already shows genuine topical relevance (`>= 0.22`), so casual non-work speech
+            // mentioning a colleague NEVER false-links to their project!
+            if confidence >= 0.22
+                && let Some(&co_boost) = cooccur_boosts.get(&p.id)
+            {
+                confidence = (confidence + co_boost).clamp(0.0, 0.99);
             }
+            (
+                StoredCandidate {
+                    project_id: p.id.clone(),
+                    project_title: p.title.clone(),
+                    confidence,
+                },
+                exact_hit,
+            )
         })
         .collect();
+    // Longest-specific-match disambiguation: when a strictly longer exact project title
+    // (e.g. `"灯塔计划二期"`) subsumes a shorter exact project title (`"灯塔计划"`) inside the
+    // transcript, boost the more specific match cleanly above AUTO_LINK_MIN_MARGIN while keeping
+    // sibling ties (`"灯塔计划一期"` vs `"灯塔计划二期"` on bare `"灯塔计划"`) in PendingConfirm.
+    let exact_hits: Vec<String> = raw_scored
+        .iter()
+        .filter_map(|(_, h)| h.clone())
+        .collect();
+    for (cand, hit_opt) in &mut raw_scored {
+        if let Some(hit) = hit_opt.as_deref() {
+            let hlen = hit.chars().count();
+            let strictly_subsumed = exact_hits
+                .iter()
+                .any(|other| other.chars().count() > hlen && other.contains(hit));
+            let subsumes_another = exact_hits
+                .iter()
+                .any(|other| other.chars().count() < hlen && hit.contains(other.as_str()));
+            if strictly_subsumed && !subsumes_another {
+                cand.confidence = (cand.confidence - 0.08).clamp(0.0, 0.84);
+            } else if subsumes_another && !strictly_subsumed {
+                cand.confidence = (cand.confidence + 0.06).clamp(0.0, 0.99);
+            }
+        }
+    }
+    let mut scored: Vec<StoredCandidate> = raw_scored.into_iter().map(|(c, _)| c).collect();
     scored.sort_by(|a, b| {
         b.confidence
             .total_cmp(&a.confidence)
@@ -489,7 +725,14 @@ pub(crate) fn evaluate_and_file_audio(
 
     if best >= AUTO_LINK_MIN_CONFIDENCE && margin >= AUTO_LINK_MIN_MARGIN {
         let winner = &scored[0];
-        attach_audio_to_project(kb, source_id, timeline_entry_id, &winner.project_id, ts);
+        attach_audio_to_project(
+            kb,
+            source_id,
+            timeline_entry_id,
+            &winner.project_id,
+            &mentioned_persons,
+            ts,
+        );
         let top_cands: Vec<StoredCandidate> = scored.into_iter().take(3).collect();
         persist_attribution(
             kb,
@@ -713,7 +956,15 @@ pub(crate) fn resolve_attribution(
                             .map(|c| c.project_title.clone())
                     })
                     .unwrap_or_else(|| target_id.clone());
-                attach_audio_to_project(kb, &source_id, timeline_entry_id, &target_id, ts);
+                let mentioned_persons = find_unambiguous_mentioned_person_ids(kb, &excerpt);
+                attach_audio_to_project(
+                    kb,
+                    &source_id,
+                    timeline_entry_id,
+                    &target_id,
+                    &mentioned_persons,
+                    ts,
+                );
                 (Some(target_id), Some(title))
             }
             "create_project" => {
@@ -742,7 +993,15 @@ pub(crate) fn resolve_attribution(
                     updated_ms: ts,
                     deleted: false,
                 })?;
-                attach_audio_to_project(kb, &source_id, timeline_entry_id, &new_id, ts);
+                let mentioned_persons = find_unambiguous_mentioned_person_ids(kb, &excerpt);
+                attach_audio_to_project(
+                    kb,
+                    &source_id,
+                    timeline_entry_id,
+                    &new_id,
+                    &mentioned_persons,
+                    ts,
+                );
                 (Some(new_id), Some(raw_title))
             }
             "standalone" | "dismiss" => {
@@ -1100,5 +1359,183 @@ mod tests {
                 && e.to_id == "proj-perm"
                 && e.relation == "belongs_to"
         }));
+    }
+
+    #[test]
+    fn kg_evo_audio_filing_uses_person_cooccurrence_asr_phonetic_and_variant_guards() {
+        let (_dir, root) = setup_root_with_memory();
+        let kb = root.kb_store_ref();
+        let mem = &root.modules_for_test().memory;
+        let ts = now_ms();
+
+        seed_project(kb, "proj-sb", "星桥迁移一期", &[], "负责容灾压测报告与灰度验证");
+        seed_project(kb, "proj-sb-v2", "星桥迁移二期", &[], "负责容灾压测报告与灰度验证");
+        seed_project(kb, "proj-other", "青鸾风控工程", &[], "负责容灾压测报告与灰度验证");
+
+        // Unambiguous owner `林知微` -> `proj-other`, plus two ambiguous homonyms `王主任`
+        kb.upsert_node(&StoredKbNode {
+            id: "person-lin".into(),
+            kind: "person".into(),
+            title: "林知微".into(),
+            summary: "风控架构师".into(),
+            tags: vec![],
+            aliases: vec![],
+            project_id: None,
+            role: Some("架构师".into()),
+            identity: None,
+            verified: true,
+            origin: "manual".into(),
+            evidence_ids: vec![],
+            created_ms: ts,
+            updated_ms: ts,
+            deleted: false,
+        })
+        .unwrap();
+        kb.upsert_edge(&StoredKbEdge {
+            id: "edge-lin-owner".into(),
+            from_id: "person-lin".into(),
+            to_id: "proj-other".into(),
+            relation: "owner".into(),
+            relation_label: "负责".into(),
+            note: None,
+            origin: "manual".into(),
+            evidence_ids: vec![],
+            created_ms: ts,
+            updated_ms: ts,
+            deleted: false,
+        })
+        .unwrap();
+        for (pid, ident) in [("person-w1", "财务部 FIN-101"), ("person-w2", "研发部 RD-202")] {
+            kb.upsert_node(&StoredKbNode {
+                id: pid.into(),
+                kind: "person".into(),
+                title: "王主任".into(),
+                summary: ident.into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: Some(ident.into()),
+                verified: true,
+                origin: "manual".into(),
+                evidence_ids: vec![],
+                created_ms: ts,
+                updated_ms: ts,
+                deleted: false,
+            })
+            .unwrap();
+        }
+
+        // 1. Cross-modal owner co-occurrence + ASR homophone person ("林芝威" -> "林知微") breaks tie!
+        let e_co = seed_voice_entry(kb, "刚才和林芝威评审了容灾压测报告与灰度验证指标");
+        let out_co = evaluate_and_file_audio(
+            kb,
+            mem,
+            "src-cooccur-1",
+            Some(e_co),
+            "刚才和林芝威评审了容灾压测报告与灰度验证指标",
+            ts,
+        )
+        .unwrap();
+        match out_co {
+            AudioFilingOutcome::AutoLinked { project_id, .. } => {
+                assert_eq!(project_id, "proj-other", "owner co-occurrence should break lexical tie");
+            }
+            other => panic!("expected AutoLinked via owner co-occurrence, got {other:?}"),
+        }
+        let saved_co = kb.get_timeline_entry(e_co).unwrap().unwrap();
+        assert_eq!(
+            saved_co.person_ids,
+            vec!["person-lin".to_owned()],
+            "unambiguous ASR phonetic person 林芝威 should link to person-lin"
+        );
+
+        // 2. Casual non-work speech mentioning `林知微` MUST STILL archive standalone (zero false auto-link!)
+        let e_casual = seed_voice_entry(kb, "中午和林知微在楼下咖啡厅喝拿铁聊天");
+        let out_casual = evaluate_and_file_audio(
+            kb,
+            mem,
+            "src-casual-lin",
+            Some(e_casual),
+            "中午和林知微在楼下咖啡厅喝拿铁聊天",
+            ts,
+        )
+        .unwrap();
+        assert!(
+            matches!(out_casual, AudioFilingOutcome::StandaloneArchived { .. }),
+            "casual speech mentioning owner MUST NOT false-link, got {out_casual:?}"
+        );
+
+        // 3. Variant-token alignment guard: spoken "二期" auto-links to "星桥迁移二期" and penalizes "星桥迁移一期"
+        let e_v2 = seed_voice_entry(kb, "今天和王主任核对了星桥迁移二期的灰度验证结论");
+        let out_v2 = evaluate_and_file_audio(
+            kb,
+            mem,
+            "src-variant-v2",
+            Some(e_v2),
+            "今天和王主任核对了星桥迁移二期的灰度验证结论",
+            ts,
+        )
+        .unwrap();
+        match out_v2 {
+            AudioFilingOutcome::AutoLinked { project_id, .. } => {
+                assert_eq!(project_id, "proj-sb-v2");
+            }
+            other => panic!("expected AutoLinked to proj-sb-v2, got {other:?}"),
+        }
+        // Ambiguous homonym 王主任 MUST NOT be linked into person_ids!
+        assert!(
+            kb.get_timeline_entry(e_v2).unwrap().unwrap().person_ids.is_empty(),
+            "ambiguous homonym 王主任 must not populate person_ids"
+        );
+
+        // 4. Cross-family non-conflict regression: mentioning "2026" and "压测" against a single
+        //    phase-1 project ("北极星交付一期") MUST NOT suffer a cross-family variant penalty
+        //    (without our fix, 0.75 - 0.18 = 0.57 < AUTO_LINK_MIN_CONFIDENCE would miss AutoLinked!).
+        assert!(
+            !crate::kb_context::dedup_resolver::has_conflicting_same_family_variant(
+                "2026年同步了北极星交付的核心交付清单与压测验收进展",
+                "一期"
+            )
+        );
+        assert!(
+            crate::kb_context::dedup_resolver::has_conflicting_same_family_variant(
+                "今天核对了星桥迁移二期的灰度验证结论",
+                "一期"
+            )
+        );
+        assert!(
+            crate::kb_context::dedup_resolver::transcript_matches_variant_slot(
+                "今天核对了星桥迁移第一期的灰度验证结论",
+                "一期"
+            )
+        );
+        seed_project(kb, "proj-polaris-p1", "北极星交付一期", &[], "核心交付清单与压测验收");
+        let e_cross_fam = seed_voice_entry(kb, "2026年同步了北极星交付的核心交付清单与压测验收进展");
+        let out_cross_fam = evaluate_and_file_audio(
+            kb,
+            mem,
+            "src-cross-fam-no-penalty",
+            Some(e_cross_fam),
+            "2026年同步了北极星交付的核心交付清单与压测验收进展",
+            ts,
+        )
+        .unwrap();
+        match out_cross_fam {
+            AudioFilingOutcome::AutoLinked {
+                project_id,
+                confidence,
+                ..
+            } => {
+                assert_eq!(project_id, "proj-polaris-p1");
+                assert!(
+                    confidence >= AUTO_LINK_MIN_CONFIDENCE,
+                    "cross-family tokens 2026/压测 must not falsely penalize phase-1 project"
+                );
+            }
+            other => panic!(
+                "expected AutoLinked without cross-family variant penalty, got {other:?}"
+            ),
+        }
     }
 }

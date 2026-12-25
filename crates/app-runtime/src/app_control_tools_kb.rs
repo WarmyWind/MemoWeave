@@ -115,7 +115,10 @@ fn source_allowed_by_cfg(
 ) -> bool {
     let refs = entry.all_source_refs();
     if refs.is_empty() {
-        return true;
+        return cfg
+            .allowed_source_ids
+            .as_ref()
+            .is_none_or(|allow| allow.contains(&format!("timeline:{}", entry.id)));
     }
     refs.iter().all(|sr| source_ref_permitted(cfg, sr))
 }
@@ -703,7 +706,7 @@ fn exec_get_daily_digest(
         .get("days")
         .and_then(Value::as_u64)
         .unwrap_or(1)
-        .clamp(1, 7) as i64;
+        .clamp(1, 14) as i64;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -715,7 +718,56 @@ fn exec_get_daily_digest(
     let date_to = target_date.format("%Y-%m-%d").to_string();
     let ref_now = now_ms();
     let archives = kb.list_archives()?;
+    let merges = kb.list_merges()?;
+    let overrides = kb.list_overrides()?;
 
+    let mut active_nodes: Vec<Value> = Vec::new();
+    let mut node_titles: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_resolved_nodes: BTreeSet<String> = BTreeSet::new();
+    let mut all_nodes = kb.list_nodes(false)?;
+    all_nodes.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+    for raw in all_nodes {
+        let resolved_id = KbStore::resolve_merge_target(&merges, &raw.id);
+        if resolved_id != raw.id || !seen_resolved_nodes.insert(resolved_id) {
+            continue;
+        }
+        let is_arch = archives
+            .get(&("node".into(), raw.id.clone()))
+            .is_some_and(|a| a.archived);
+        let Some(node) = apply_node_override(raw.clone(), overrides.get(&raw.id)) else {
+            continue;
+        };
+        node_titles.insert(node.id.clone(), node.title.clone());
+        if is_arch {
+            continue;
+        }
+        let Some(wd) = format_work_date(node.updated_ms) else {
+            continue;
+        };
+        if wd >= date_from && wd <= date_to && active_nodes.len() < limit {
+            active_nodes.push(json!({
+                "id": node.id,
+                "kind": node.kind,
+                "title": node.title,
+                "summary": truncate_chars(&node.summary, 200),
+                "tags": node.tags,
+                "work_date": wd,
+                "recency_status": compute_recency_status(&node.tags, node.updated_ms, ref_now),
+            }));
+        }
+    }
+
+    #[derive(Default)]
+    struct ProjectRollupAcc {
+        timeline_count: usize,
+        open_commitment_count: usize,
+        overdue_commitment_count: usize,
+        voice_bookmark_count: usize,
+        recent_titles: Vec<String>,
+    }
+
+    let mut project_acc: BTreeMap<Option<String>, ProjectRollupAcc> = BTreeMap::new();
+    let mut timeline_project_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut timeline_items: Vec<Value> = Vec::new();
     let mut by_entry_type: BTreeMap<String, usize> = BTreeMap::new();
     let mut open_commitments: Vec<Value> = Vec::new();
@@ -730,21 +782,44 @@ fn exec_get_daily_digest(
         if is_arch {
             continue;
         }
-        allowed_timeline_ids.insert(entry.id.to_string());
-        if is_open_todo_status(&entry.entry_type, entry.todo_status.as_deref())
-            && open_commitments.len() < 12
-        {
-            open_commitments.push(json!({
-                "id": entry.id,
-                "title": entry.title,
-                "occurred_date": entry.occurred_date,
-                "project_id": entry.project_id,
-                "todo_status": entry.todo_status.clone().unwrap_or_else(|| "open".into()),
-                "overdue": !entry.occurred_date.is_empty() && entry.occurred_date < today,
-            }));
+        let canonical_pid = entry
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| KbStore::resolve_merge_target(&merges, p));
+        let eid_str = entry.id.to_string();
+        allowed_timeline_ids.insert(eid_str.clone());
+        timeline_project_map.insert(eid_str, canonical_pid.clone());
+        if is_open_todo_status(&entry.entry_type, entry.todo_status.as_deref()) {
+            let overdue = !entry.occurred_date.is_empty() && entry.occurred_date < today;
+            let acc = project_acc.entry(canonical_pid.clone()).or_default();
+            acc.open_commitment_count += 1;
+            if overdue {
+                acc.overdue_commitment_count += 1;
+            }
+            if open_commitments.len() < 20 {
+                open_commitments.push(json!({
+                    "id": entry.id,
+                    "title": entry.title,
+                    "occurred_date": entry.occurred_date,
+                    "project_id": canonical_pid,
+                    "todo_status": entry.todo_status.clone().unwrap_or_else(|| "open".into()),
+                    "overdue": overdue,
+                }));
+            }
         }
         if entry.occurred_date >= date_from && entry.occurred_date <= date_to {
             *by_entry_type.entry(entry.entry_type.clone()).or_insert(0) += 1;
+            let acc = project_acc.entry(canonical_pid.clone()).or_default();
+            acc.timeline_count += 1;
+            let clean_title = entry.title.trim();
+            if !clean_title.is_empty()
+                && acc.recent_titles.len() < 4
+                && !acc.recent_titles.iter().any(|t| t == clean_title)
+            {
+                acc.recent_titles.push(truncate_chars(clean_title, 96));
+            }
             if timeline_items.len() < limit {
                 timeline_items.push(json!({
                     "id": entry.id,
@@ -753,7 +828,7 @@ fn exec_get_daily_digest(
                     "body_preview": truncate_chars(&entry.body, 220),
                     "occurred_date": entry.occurred_date,
                     "occurred_time": entry.occurred_time,
-                    "project_id": entry.project_id,
+                    "project_id": canonical_pid,
                     "todo_status": entry.todo_status,
                     "tags": entry.tags,
                     "source_label": entry.source_label,
@@ -764,58 +839,80 @@ fn exec_get_daily_digest(
         }
     }
 
-    let merges = kb.list_merges()?;
-    let overrides = kb.list_overrides()?;
-    let mut active_nodes: Vec<Value> = Vec::new();
-    let mut seen_resolved_nodes: BTreeSet<String> = BTreeSet::new();
-    let mut all_nodes = kb.list_nodes(false)?;
-    all_nodes.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
-    for raw in all_nodes {
-        let resolved_id = KbStore::resolve_merge_target(&merges, &raw.id);
-        if resolved_id != raw.id || !seen_resolved_nodes.insert(resolved_id) {
-            continue;
-        }
-        let is_arch = archives
-            .get(&("node".into(), raw.id.clone()))
-            .is_some_and(|a| a.archived);
-        if is_arch {
-            continue;
-        }
-        let Some(node) = apply_node_override(raw.clone(), overrides.get(&raw.id)) else {
-            continue;
-        };
-        let Some(wd) = format_work_date(node.updated_ms) else {
-            continue;
-        };
-        if wd >= date_from && wd <= date_to {
-            active_nodes.push(json!({
-                "id": node.id,
-                "kind": node.kind,
-                "title": node.title,
-                "summary": truncate_chars(&node.summary, 200),
-                "tags": node.tags,
-                "work_date": wd,
-                "recency_status": compute_recency_status(&node.tags, node.updated_ms, ref_now),
-            }));
-            if active_nodes.len() >= limit {
-                break;
+    let mut voice_bookmark_rollup: BTreeMap<String, usize> = BTreeMap::new();
+    let mut voice_bookmarks: Vec<Value> = Vec::new();
+    if let Ok(DesktopView::VoiceBookmarks { bookmarks }) = root.list_voice_bookmarks_impl(None, None) {
+        for bm in bookmarks {
+            if !format_work_date(bm.created_at)
+                .is_some_and(|d| d >= date_from && d <= date_to)
+                || !bookmark_allowed_by_cfg(&bm, cfg, &allowed_timeline_ids)
+            {
+                continue;
+            }
+            let cat = if bm.category.trim().is_empty() {
+                "highlight".to_owned()
+            } else {
+                bm.category.trim().to_ascii_lowercase()
+            };
+            *voice_bookmark_rollup.entry(cat).or_insert(0) += 1;
+            let bm_pid = bm
+                .timeline_entry_id
+                .as_deref()
+                .and_then(|tid| timeline_project_map.get(tid))
+                .cloned()
+                .flatten();
+            project_acc.entry(bm_pid).or_default().voice_bookmark_count += 1;
+            if voice_bookmarks.len() < limit
+                && let Ok(v) = serde_json::to_value(&bm)
+            {
+                voice_bookmarks.push(v);
             }
         }
     }
 
-    let voice_bookmarks: Vec<Value> = match root.list_voice_bookmarks_impl(None, None) {
-        Ok(DesktopView::VoiceBookmarks { bookmarks }) => bookmarks
-            .into_iter()
-            .filter(|bm| {
-                format_work_date(bm.created_at)
-                    .is_some_and(|d| d >= date_from && d <= date_to)
-                    && bookmark_allowed_by_cfg(bm, cfg, &allowed_timeline_ids)
+    let mut rollup_rows: Vec<(Option<String>, String, ProjectRollupAcc)> = project_acc
+        .into_iter()
+        .filter(|(_, a)| {
+            a.timeline_count > 0 || a.open_commitment_count > 0 || a.voice_bookmark_count > 0
+        })
+        .map(|(pid, acc)| {
+            let title = match pid.as_deref() {
+                Some(id) => node_titles
+                    .get(id)
+                    .cloned()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| id.to_owned()),
+                None => "未归属项目".to_owned(),
+            };
+            (pid, title, acc)
+        })
+        .collect();
+    rollup_rows.sort_by(|(pa, ta, aa), (pb, tb, ab)| {
+        let a_grouped = pa.is_some();
+        let b_grouped = pb.is_some();
+        let a_activity = aa.timeline_count + aa.open_commitment_count + aa.voice_bookmark_count;
+        let b_activity = ab.timeline_count + ab.open_commitment_count + ab.voice_bookmark_count;
+        b_grouped
+            .cmp(&a_grouped)
+            .then_with(|| b_activity.cmp(&a_activity))
+            .then_with(|| ab.overdue_commitment_count.cmp(&aa.overdue_commitment_count))
+            .then_with(|| ta.cmp(tb))
+    });
+    let project_rollups: Vec<Value> = rollup_rows
+        .into_iter()
+        .take(16)
+        .map(|(pid, title, acc)| {
+            json!({
+                "project_id": pid,
+                "project_title": title,
+                "timeline_count": acc.timeline_count,
+                "open_commitment_count": acc.open_commitment_count,
+                "overdue_commitment_count": acc.overdue_commitment_count,
+                "voice_bookmark_count": acc.voice_bookmark_count,
+                "recent_titles": acc.recent_titles,
             })
-            .take(limit)
-            .filter_map(|bm| serde_json::to_value(bm).ok())
-            .collect(),
-        _ => Vec::new(),
-    };
+        })
+        .collect();
 
     Ok(json!({
         "current_date": today,
@@ -833,6 +930,8 @@ fn exec_get_daily_digest(
         "active_nodes": active_nodes,
         "open_commitments": open_commitments,
         "voice_bookmarks": voice_bookmarks,
+        "project_rollups": project_rollups,
+        "voice_bookmark_rollup": voice_bookmark_rollup,
     }))
 }
 
@@ -1084,9 +1183,36 @@ pub(crate) fn exec_kb_query_with_cfg(
             serde_json::to_value(view).map_err(|_| error("serialize_failed", "序列化结果失败。"))
         }
         "list_voice_bookmarks" => {
+            let cfg = resolve_cfg();
             let source_id = args.get("source_id").and_then(Value::as_str);
             let timeline_entry_id = args.get("timeline_entry_id").and_then(Value::as_str);
-            let view = root.list_voice_bookmarks_impl(source_id, timeline_entry_id)?;
+            let kb = root.kb_store_ref();
+            let archives = kb.list_archives()?;
+            let mut allowed_timeline_ids: BTreeSet<String> = BTreeSet::new();
+            for entry in kb.list_timeline_entries(false)? {
+                if !source_allowed_by_cfg(&entry, &cfg) {
+                    continue;
+                }
+                let is_arch = archives
+                    .get(&("timeline".into(), entry.id.to_string()))
+                    .is_some_and(|a| a.archived);
+                if is_arch {
+                    continue;
+                }
+                allowed_timeline_ids.insert(entry.id.to_string());
+            }
+            let view = match root.list_voice_bookmarks_impl(source_id, timeline_entry_id)? {
+                DesktopView::VoiceBookmarks { bookmarks } => {
+                    let filtered = bookmarks
+                        .into_iter()
+                        .filter(|bm| bookmark_allowed_by_cfg(bm, &cfg, &allowed_timeline_ids))
+                        .collect();
+                    DesktopView::VoiceBookmarks {
+                        bookmarks: filtered,
+                    }
+                }
+                other => other,
+            };
             serde_json::to_value(view).map_err(|_| error("serialize_failed", "序列化结果失败。"))
         }
         "get_node_neighborhood" => {
@@ -1718,8 +1844,8 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                     "days": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 7,
-                        "description": "Number of days ending on date for get_daily_digest (default 1)."
+                        "maximum": 14,
+                        "description": "Number of days ending on date for get_daily_digest (1-14, default 1). Includes per-project rollups, open commitments, and voice bookmark rollups."
                     },
                     "project_id": {
                         "type": "string",

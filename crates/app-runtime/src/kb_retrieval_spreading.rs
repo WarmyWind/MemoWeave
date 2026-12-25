@@ -5,11 +5,11 @@
 //! `project`, `decision`, etc.), amplifying multi-seed bridge nodes and query-relevant neighbors
 //! while strictly preserving abstention (`FP = 0`) and temporal filters.
 use crate::{
-    kb_context::{MIN_VALID_WORK_MS, node_is_historical},
+    kb_context::{MIN_VALID_WORK_MS, dedup_resolver, node_is_historical},
     kb_index::{
-        compute_node_vector, compute_query_vector, contains_ascii_word, contains_exact_phrase,
-        cosine_similarity, count_matching_synonym_groups, extract_distinctive_terms, extract_terms,
-        match_synonym_groups,
+        compute_node_vector, compute_query_vector, contains_ascii_word_or_camel,
+        contains_exact_phrase, cosine_similarity, count_matching_synonym_groups,
+        extract_distinctive_terms, extract_terms, fast_lowercase, match_synonym_groups,
     },
     kb_store::StoredKbEdge,
 };
@@ -32,6 +32,8 @@ pub(crate) struct SpreadingConfig {
     pub hop1_damping: f64,
     /// Hop-2 propagation damping factor.
     pub hop2_damping: f64,
+    /// Hop-3 high-conductance propagation damping factor (for relational/bridge 3-hop chains).
+    pub hop3_damping: f64,
     /// Sub-linear degree exponent `gamma` (`1 / deg^gamma`) suppressing noisy mega-hubs.
     pub hub_degree_exponent: f64,
     /// Multiplicative boost per additional distinct seed reaching a bridge node.
@@ -49,6 +51,7 @@ impl Default for SpreadingConfig {
         Self {
             hop1_damping: 0.72,
             hop2_damping: 0.45,
+            hop3_damping: 0.30,
             hub_degree_exponent: 0.65,
             bridge_boost_per_seed: 0.35,
             exclude_historical: false,
@@ -84,8 +87,25 @@ pub(crate) fn relation_conductance(relation: &str) -> f64 {
     }
 }
 
-fn edge_effective_weight(edge: &StoredKbEdge, cfg: &SpreadingConfig) -> f64 {
-    let base = relation_conductance(&edge.relation);
+fn edge_effective_weight(
+    edge: &StoredKbEdge,
+    cfg: &SpreadingConfig,
+    target_relations: &[&'static str],
+) -> f64 {
+    let rel_lc = edge.relation.trim().to_ascii_lowercase();
+    let mut base = relation_conductance(&rel_lc);
+    if !target_relations.is_empty() {
+        let matches_target = (target_relations.contains(&"depends_on") && rel_lc == "depends_on")
+            || (target_relations.contains(&"belongs_to")
+                && matches!(rel_lc.as_str(), "belongs_to" | "project" | "part_of"))
+            || (target_relations.contains(&"owner")
+                && matches!(rel_lc.as_str(), "owner" | "assigned_to" | "lead"));
+        if matches_target {
+            base *= 2.5;
+        } else if matches!(rel_lc.as_str(), "mentioned_in" | "observed_in" | "related_work") {
+            base *= 0.35;
+        }
+    }
     if !cfg.explicit_period
         && cfg.ref_now_ms >= MIN_VALID_WORK_MS
         && edge.updated_ms >= MIN_VALID_WORK_MS
@@ -97,10 +117,13 @@ fn edge_effective_weight(edge: &StoredKbEdge, cfg: &SpreadingConfig) -> f64 {
     }
 }
 
-/// Lightweight query affinity for 1-hop / 2-hop neighbor prioritization so dense hubs surface
-/// query-relevant neighbors instead of arbitrary SQL row-order neighbors.
+/// Lightweight query affinity for 1-3 hop neighbor prioritization so dense hubs surface
+/// query-relevant neighbors instead of arbitrary SQL row-order neighbors. Reuses precomputed
+/// `cached_vec` from `kbg_node_vectors` when present to avoid redundant SHA-256 vectorization.
+#[allow(clippy::too_many_arguments)]
 fn compute_neighbor_query_affinity(
     node: &SpreadingNodeView<'_>,
+    cached_vec: Option<&[f32]>,
     q_bigrams: &BTreeSet<String>,
     q_ascii: &BTreeSet<String>,
     dist_bg: &BTreeSet<String>,
@@ -108,17 +131,23 @@ fn compute_neighbor_query_affinity(
     q_syns: &BTreeSet<usize>,
     q_vec: &[f32],
 ) -> f64 {
-    let title_lc = node.title.trim().to_lowercase();
+    let title_trim = node.title.trim();
+    let title_lc = fast_lowercase(title_trim);
     let short_sum: String = node.summary.chars().take(480).collect();
-    let sum_lc = short_sum.to_lowercase();
-    let mut head = title_lc.clone();
+    let sum_lc = fast_lowercase(&short_sum);
+    let mut head_orig = title_trim.to_owned();
+    let mut head = title_lc;
     for a in node.aliases {
+        head_orig.push(' ');
+        head_orig.push_str(a);
         head.push(' ');
-        head.push_str(&a.to_lowercase());
+        head.push_str(&fast_lowercase(a));
     }
     for t in node.tags {
+        head_orig.push(' ');
+        head_orig.push_str(t);
         head.push(' ');
-        head.push_str(&t.to_lowercase());
+        head.push_str(&fast_lowercase(t));
     }
     let mut score = 0.0f64;
     for bg in q_bigrams {
@@ -131,9 +160,9 @@ fn compute_neighbor_query_affinity(
     }
     for w in q_ascii {
         let wt = if dist_asc.contains(w) { 1.2 } else { 0.5 };
-        if contains_ascii_word(&head, w) {
+        if contains_ascii_word_or_camel(&head_orig, &head, w) {
             score += 0.22 * wt;
-        } else if contains_ascii_word(&sum_lc, w) {
+        } else if contains_ascii_word_or_camel(&short_sum, &sum_lc, w) {
             score += 0.12 * wt;
         }
     }
@@ -141,9 +170,15 @@ fn compute_neighbor_query_affinity(
         let hits = count_matching_synonym_groups(&head, &sum_lc, q_syns);
         score += (hits as f64) * 0.14;
     }
-    let vec_sum: String = short_sum.chars().take(220).collect();
-    let n_vec = compute_node_vector(node.title, node.aliases, node.tags, &vec_sum);
-    let cos = cosine_similarity(q_vec, &n_vec).max(0.0) as f64;
+    let cos = if let Some(cv) = cached_vec
+        && cv.len() == q_vec.len()
+    {
+        cosine_similarity(q_vec, cv).max(0.0) as f64
+    } else {
+        let vec_sum: String = short_sum.chars().take(220).collect();
+        let n_vec = compute_node_vector(node.title, node.aliases, node.tags, &vec_sum);
+        cosine_similarity(q_vec, &n_vec).max(0.0) as f64
+    };
     score += cos * 0.25;
     // Slight structural preference for concrete knowledge objects over generic workspace roots.
     if node.tags.iter().any(|t| t == "工作区") {
@@ -154,12 +189,13 @@ fn compute_neighbor_query_affinity(
     score.min(1.5)
 }
 
-/// Computes 1-2 hop hub-damped Typed Personalized PageRank / Spreading Activation over
+/// Computes 1-3 hop hub-damped Typed Personalized PageRank / Spreading Activation over
 /// the retrieved neighborhood graph starting strictly from grounded query seeds.
 pub(crate) fn compute_spreading_activation(
     seeds: &[(String, f64)],
     edges: &[StoredKbEdge],
     nodes: &BTreeMap<String, SpreadingNodeView<'_>>,
+    cached_vecs: Option<&BTreeMap<String, Vec<f32>>>,
     query: &str,
     max_hops: usize,
     cfg: &SpreadingConfig,
@@ -178,6 +214,8 @@ pub(crate) fn compute_spreading_activation(
         }
     };
 
+    let rel_intent = detect_relational_query_intent(query);
+
     // 1. Build undirected weighted adjacency list over allowed nodes.
     let mut adj: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
     let mut weighted_deg: BTreeMap<String, f64> = BTreeMap::new();
@@ -189,7 +227,7 @@ pub(crate) fn compute_spreading_activation(
         if !is_allowed(&e.from_id) || !is_allowed(&e.to_id) {
             continue;
         }
-        let w = edge_effective_weight(e, cfg);
+        let w = edge_effective_weight(e, cfg, &rel_intent.target_relations);
         let key = if e.from_id < e.to_id {
             (e.from_id.clone(), e.to_id.clone())
         } else {
@@ -301,21 +339,75 @@ pub(crate) fn compute_spreading_activation(
         }
     }
 
-    // 5. Merge activation masses, seed sources, multi-seed bridge boosts, and query affinities.
-    let q_lc = query.trim().to_lowercase();
-    let (q_bg, q_asc) = extract_terms(&q_lc);
-    let (dist_bg, dist_asc) = extract_distinctive_terms(&q_lc);
-    let q_syns = match_synonym_groups(&q_lc);
-    let q_vec = compute_query_vector(&q_lc);
+    // 4b. Narrow high-conductance Hop-3 spreading activation from top-12 Hop-2 frontier
+    //     (enables 3-hop relational chains like `person -> project -> service -> infra` or
+    //     `person -> team -> project -> program` without expanding noisy hub edges).
+    let mut hop3_mass: BTreeMap<String, f64> = BTreeMap::new();
+    let mut hop3_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if max_hops >= 3 && !hop2_mass.is_empty() {
+        let mut hop2_ranked: Vec<(&String, f64)> = hop2_mass
+            .iter()
+            .filter(|(id, m2)| **m2 > 1e-6 && !seed_mass.contains_key(*id))
+            .map(|(id, m2)| (id, *m2))
+            .collect();
+        hop2_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        for (mid_id, m2) in hop2_ranked.into_iter().take(12) {
+            let Some(nbrs) = adj.get(mid_id) else {
+                continue;
+            };
+            let deg = weighted_deg.get(mid_id).copied().unwrap_or(1.0).max(1e-6);
+            let hub_damp = deg.powf(cfg.hub_degree_exponent).max(1.0);
+            let sum_w: f64 = nbrs.iter().map(|(_, w)| *w).sum::<f64>().max(1e-6);
+            let scale = (deg / sum_w).min(1.0) / hub_damp;
+            let mid_srcs = hop2_sources.get(mid_id);
+            for (nbr, w) in nbrs {
+                // Only traverse high-conductance typed edges on Hop 3 (skip noisy `mentioned_in`).
+                if *w < 0.95 || seed_mass.contains_key(nbr) {
+                    continue;
+                }
+                let delta = cfg.hop3_damping * m2 * ((*w) * scale);
+                *hop3_mass.entry(nbr.clone()).or_default() += delta;
+                if let Some(srcs) = mid_srcs {
+                    hop3_sources
+                        .entry(nbr.clone())
+                        .or_default()
+                        .extend(srcs.iter().cloned());
+                }
+                out.min_hop.entry(nbr.clone()).or_insert(3);
+            }
+        }
+    }
 
+    // 5. Merge activation masses, seed sources, multi-seed bridge boosts, and query affinities.
     let mut all_ids: BTreeSet<String> = BTreeSet::new();
     all_ids.extend(seed_mass.keys().cloned());
     all_ids.extend(hop1_mass.keys().cloned());
     all_ids.extend(hop2_mass.keys().cloned());
+    all_ids.extend(hop3_mass.keys().cloned());
+
+    let has_non_seed = all_ids.iter().any(|id| !seed_mass.contains_key(id));
+    let (q_bg, q_asc, dist_bg, dist_asc, q_syns, q_vec) = if has_non_seed {
+        let q_lc = query.trim().to_lowercase();
+        let (qb, qa) = extract_terms(&q_lc);
+        let (db, da) = extract_distinctive_terms(&q_lc);
+        let qs = match_synonym_groups(&q_lc);
+        let qv = compute_query_vector(&q_lc);
+        (qb, qa, db, da, qs, qv)
+    } else {
+        (
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            [0.0f32; crate::kb_index::HASH_VEC_DIMS],
+        )
+    };
 
     for id in all_ids {
         let m1 = hop1_mass.get(&id).copied().unwrap_or(0.0);
         let m2 = hop2_mass.get(&id).copied().unwrap_or(0.0);
+        let m3 = hop3_mass.get(&id).copied().unwrap_or(0.0);
         let srcs = out.seed_sources.entry(id.clone()).or_default();
         if let Some(s1) = hop1_sources.get(&id) {
             srcs.extend(s1.iter().cloned());
@@ -323,13 +415,12 @@ pub(crate) fn compute_spreading_activation(
         if let Some(s2) = hop2_sources.get(&id) {
             srcs.extend(s2.iter().cloned());
         }
+        if let Some(s3) = hop3_sources.get(&id) {
+            srcs.extend(s3.iter().cloned());
+        }
         // Distinct external seeds reaching this node (excluding self for seed nodes).
         let distinct_seeds = srcs.len();
-        let is_bridge = if seed_mass.contains_key(&id) {
-            distinct_seeds >= 2
-        } else {
-            distinct_seeds >= 2
-        };
+        let is_bridge = distinct_seeds >= 2;
         if is_bridge {
             out.bridge_nodes.insert(id.clone());
         }
@@ -338,15 +429,16 @@ pub(crate) fn compute_spreading_activation(
         } else {
             1.0
         };
-        let mut act = (m1 + m2) * bridge_mult;
+        let mut act = (m1 + m2 + m3) * bridge_mult;
         if !seed_mass.contains_key(&id)
             && let Some(nv) = nodes.get(&id)
         {
+            let cv = cached_vecs.and_then(|m| m.get(&id)).map(Vec::as_slice);
             let aff = compute_neighbor_query_affinity(
-                nv, &q_bg, &q_asc, &dist_bg, &dist_asc, &q_syns, &q_vec,
+                nv, cv, &q_bg, &q_asc, &dist_bg, &dist_asc, &q_syns, &q_vec,
             );
             out.neighbor_query_affinity.insert(id.clone(), aff);
-            // Multiply & additively blend query affinity so query-relevant 1-hop / 2-hop neighbors
+            // Multiply & additively blend query affinity so query-relevant 1-3 hop neighbors
             // decisively outrank noisy incidental hub neighbors.
             act = act * (1.0 + aff * 1.4) + aff * 0.08;
         }
@@ -473,12 +565,14 @@ pub(crate) fn prioritize_edges(
 }
 
 /// Structured relational target intent extracted from explicit wh-questions (`"依赖什么"`,
-/// `"哪位负责人"`, `"通过哪个项目关联"`). Empty for bare entity lookups or direct fact queries.
+/// `"哪位负责人"`, `"通过哪个项目关联"`, `"张伟答应了哪些还没完成的事"`). Empty for bare entity
+/// lookups or direct fact queries.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RelationalQueryIntent {
     pub target_relations: Vec<&'static str>,
     pub target_kinds: Vec<&'static str>,
     pub bridge_intent: bool,
+    pub commitment_intent: bool,
 }
 
 pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryIntent {
@@ -512,8 +606,10 @@ pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryInte
     }
 
     const DEPENDS_CUES: &[&str] = &[
-        "依赖什么", "依赖哪", "底层基础设施", "依赖的基础设施", "依赖的底层",
-        "什么基础设施", "什么多活", "什么集群", "depends on what", "what infrastructure",
+        "依赖什么", "依赖哪", "最终依赖", "底层依赖", "上游依赖", "下游依赖", "底层基础设施",
+        "依赖的基础设施", "依赖的底层", "什么基础设施", "哪个基础设施", "什么服务", "哪个服务",
+        "什么多活", "什么集群", "哪个集群", "什么平台", "depends on", "what infrastructure",
+        "what service", "which service",
     ];
     if DEPENDS_CUES.iter().any(|c| lc.contains(c)) {
         intent.target_relations.push("depends_on");
@@ -524,16 +620,38 @@ pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryInte
         }
     }
 
-    const OWNER_CUES: &[&str] = &[
-        "哪位负责人", "谁负责", "谁主导", "负责人是谁", "由谁负责", "由谁主导",
-        "由哪位", "关联哪位负责人", "关联谁", "who owns", "who leads",
+    const BELONGS_CUES: &[&str] = &[
+        "隶属哪", "隶属于", "所属项目", "所属部门", "所属专项", "所属计划", "归属哪",
+        "属于哪个", "属于什么", "最终归属", "最终属于", "哪个大项目", "哪个专项", "哪个计划",
+        "belongs to", "which program", "which project",
     ];
-    if !intent.target_relations.contains(&"depends_on") && OWNER_CUES.iter().any(|c| lc.contains(c))
-    {
+    if !intent.bridge_intent && BELONGS_CUES.iter().any(|c| lc.contains(c)) {
+        intent.target_relations.push("belongs_to");
+        for k in ["project", "topic"] {
+            if !intent.target_kinds.contains(&k) {
+                intent.target_kinds.push(k);
+            }
+        }
+    }
+
+    const OWNER_CUES: &[&str] = &[
+        "哪位总负责人", "总负责人", "哪位负责人", "谁负责", "谁主导", "谁牵头", "负责人是谁",
+        "谁是总负责人", "主责人", "牵头人", "由谁负责", "由谁主导", "由哪位", "向上关联",
+        "向上追溯", "追溯到哪位", "关联哪位负责人", "关联哪位", "关联谁", "who owns", "who leads",
+        "who is the lead", "who is responsible",
+    ];
+    if intent.target_relations.is_empty() && OWNER_CUES.iter().any(|c| lc.contains(c)) {
         intent.target_relations.push("owner");
         if !intent.target_kinds.contains(&"person") {
             intent.target_kinds.push("person");
         }
+    }
+
+    if !intent.bridge_intent
+        && intent.target_relations.is_empty()
+        && crate::kb_context::intel::query_has_commitment_intent(active)
+    {
+        intent.commitment_intent = true;
     }
 
     intent
@@ -541,8 +659,9 @@ pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryInte
 
 /// Computes principled Rank-1 promotion scores for grounded relational/bridge answer nodes when
 /// the user explicitly asks a wh-relational question (e.g. `"X依赖什么基础设施？"`,
-/// `"X关联哪位负责人？"`, `"A和B通过哪个核心项目关联？"`). Strictly excludes explicitly named
-/// anchor entities already mentioned verbatim in the query and is a no-op on non-relational queries.
+/// `"X关联哪位负责人？"`, `"A和B通过哪个核心项目关联？"`, `"张伟答应了哪些还没完成的事"`).
+/// Strictly excludes explicitly named anchor entities already mentioned verbatim in the query
+/// and is a no-op on non-relational queries.
 pub(crate) fn compute_relational_target_promotions(
     query: &str,
     visited: &BTreeMap<String, usize>,
@@ -551,7 +670,7 @@ pub(crate) fn compute_relational_target_promotions(
     spreading: &SpreadingOutput,
 ) -> BTreeMap<String, f64> {
     let intent = detect_relational_query_intent(query);
-    if !intent.bridge_intent && intent.target_relations.is_empty() {
+    if !intent.bridge_intent && intent.target_relations.is_empty() && !intent.commitment_intent {
         return BTreeMap::new();
     }
     let q_lc = query.trim().to_lowercase();
@@ -559,6 +678,14 @@ pub(crate) fn compute_relational_target_promotions(
         let t_lc = n.title.trim().to_lowercase();
         if t_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc, &t_lc) {
             return true;
+        }
+        let has_paren = n.title.contains('(') || n.title.contains('（') || n.title.contains('即');
+        if has_paren {
+            let bilingual = dedup_resolver::extract_bilingual_aliases(n.title, n.aliases);
+            return bilingual.iter().any(|al| {
+                let al_lc = al.trim().to_lowercase();
+                al_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc, &al_lc)
+            });
         }
         n.aliases.iter().any(|al| {
             let al_lc = al.trim().to_lowercase();
@@ -595,8 +722,31 @@ pub(crate) fn compute_relational_target_promotions(
         }
     }
 
-    // 2. Typed relation-hop endpoint promotion (`depends_on` target / `owner` person)
+    // 2. Typed relation-hop endpoint promotion (`depends_on` / `belongs_to` terminal target / `owner` person)
     if !intent.target_relations.is_empty() {
+        let has_outgoing_dep: BTreeSet<&str> = edges
+            .iter()
+            .filter(|e| {
+                !e.deleted
+                    && visited.contains_key(&e.from_id)
+                    && visited.contains_key(&e.to_id)
+                    && e.relation.eq_ignore_ascii_case("depends_on")
+            })
+            .map(|e| e.from_id.as_str())
+            .collect();
+        let has_outgoing_belongs: BTreeSet<&str> = edges
+            .iter()
+            .filter(|e| {
+                !e.deleted
+                    && visited.contains_key(&e.from_id)
+                    && visited.contains_key(&e.to_id)
+                    && matches!(
+                        e.relation.trim().to_ascii_lowercase().as_str(),
+                        "belongs_to" | "project" | "part_of"
+                    )
+            })
+            .map(|e| e.from_id.as_str())
+            .collect();
         for e in edges {
             if e.deleted || !visited.contains_key(&e.from_id) || !visited.contains_key(&e.to_id) {
                 continue;
@@ -615,7 +765,41 @@ pub(crate) fn compute_relational_target_promotions(
                         .get(target_id)
                         .copied()
                         .unwrap_or(0.0);
-                    let sc = 1.6 + act + aff * 0.8;
+                    let hop = visited.get(target_id).copied().unwrap_or(1);
+                    let terminal_bonus = if !has_outgoing_dep.contains(target_id.as_str()) {
+                        0.28 + 0.08 * (hop.min(3) as f64)
+                    } else {
+                        0.0
+                    };
+                    let sc = 1.6 + terminal_bonus + act + aff * 0.8;
+                    scores
+                        .entry(target_id.clone())
+                        .and_modify(|old| *old = old.max(sc))
+                        .or_insert(sc);
+                }
+            }
+            if intent.target_relations.contains(&"belongs_to")
+                && matches!(rel.as_str(), "belongs_to" | "project" | "part_of")
+            {
+                let target_id = &e.to_id;
+                if let Some(nv) = nodes.get(target_id)
+                    && !is_named_anchor(nv)
+                    && nv.kind != "person"
+                    && (intent.target_kinds.is_empty() || intent.target_kinds.contains(&nv.kind))
+                {
+                    let act = spreading.activation.get(target_id).copied().unwrap_or(0.0);
+                    let aff = spreading
+                        .neighbor_query_affinity
+                        .get(target_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let hop = visited.get(target_id).copied().unwrap_or(1);
+                    let terminal_bonus = if !has_outgoing_belongs.contains(target_id.as_str()) {
+                        0.28 + 0.08 * (hop.min(3) as f64)
+                    } else {
+                        0.0
+                    };
+                    let sc = 1.6 + terminal_bonus + act + aff * 0.8;
                     scores
                         .entry(target_id.clone())
                         .and_modify(|old| *old = old.max(sc))
@@ -643,6 +827,80 @@ pub(crate) fn compute_relational_target_promotions(
                             .or_insert(sc);
                     }
                 }
+            }
+        }
+    }
+
+    // 3. Person -> Open-Commitment / Task promotion (`"张伟答应了哪些还没完成的事"`):
+    //    Promote concrete open `task`/`todo` nodes first; fall back to `project`/`decision`
+    //    only when no open `task`/`todo` node is linked to the named person.
+    if intent.commitment_intent {
+        let named_persons: BTreeSet<&str> = visited
+            .keys()
+            .filter_map(|id| {
+                let nv = nodes.get(id)?;
+                (nv.kind == "person" && is_named_anchor(nv)).then_some(id.as_str())
+            })
+            .collect();
+        if !named_persons.is_empty() {
+            let mut task_promos: BTreeMap<String, f64> = BTreeMap::new();
+            let mut fallback_promos: BTreeMap<String, f64> = BTreeMap::new();
+            for e in edges {
+                if e.deleted || !visited.contains_key(&e.from_id) || !visited.contains_key(&e.to_id)
+                {
+                    continue;
+                }
+                let rel = e.relation.trim().to_ascii_lowercase();
+                if !matches!(
+                    rel.as_str(),
+                    "assigned_to" | "owner" | "work_action" | "participant" | "lead"
+                ) {
+                    continue;
+                }
+                let peer_id = if named_persons.contains(e.from_id.as_str()) {
+                    &e.to_id
+                } else if named_persons.contains(e.to_id.as_str()) {
+                    &e.from_id
+                } else {
+                    continue;
+                };
+                if let Some(nv) = nodes.get(peer_id)
+                    && !is_named_anchor(nv)
+                    && !nv.title.contains("已完成")
+                    && !nv.title.contains("已取消")
+                {
+                    let act = spreading.activation.get(peer_id).copied().unwrap_or(0.0);
+                    let aff = spreading
+                        .neighbor_query_affinity
+                        .get(peer_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    if matches!(nv.kind, "task" | "todo") {
+                        let sc = 1.95 + act + aff * 0.5;
+                        task_promos
+                            .entry(peer_id.clone())
+                            .and_modify(|old| *old = old.max(sc))
+                            .or_insert(sc);
+                    } else if matches!(nv.kind, "project" | "decision") {
+                        let kind_boost = if nv.kind == "project" { 0.15 } else { 0.05 };
+                        let sc = 1.5 + kind_boost + act + aff * 0.5;
+                        fallback_promos
+                            .entry(peer_id.clone())
+                            .and_modify(|old| *old = old.max(sc))
+                            .or_insert(sc);
+                    }
+                }
+            }
+            let chosen = if !task_promos.is_empty() {
+                task_promos
+            } else {
+                fallback_promos
+            };
+            for (id, sc) in chosen {
+                scores
+                    .entry(id)
+                    .and_modify(|old| *old = old.max(sc))
+                    .or_insert(sc);
             }
         }
     }

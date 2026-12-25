@@ -11,19 +11,94 @@ import android.service.quicksettings.TileService
 import memoweave.MainActivity
 import memoweave.R
 import memoweave.sync.PhoneControls
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 object CaptureQuickActions {
     const val EXTRA_QUICK_ACTION = "memoweave.extra.QUICK_ACTION"
+    const val EXTRA_QUICK_ACTION_TOKEN = "memoweave.extra.QUICK_ACTION_TOKEN"
     const val ACTION_START_RECORD = "start_record"
     const val ACTION_VOICE_MEMO = "voice_memo"
     const val ACTION_OPEN_CAPTURE = "open_capture"
+
+    private const val TOKEN_PREFS = "memoweave-quick-action-auth"
+    private const val KEY_TOKEN = "token_hex"
+    private val ALLOWED_ACTIONS = setOf(ACTION_START_RECORD, ACTION_VOICE_MEMO, ACTION_OPEN_CAPTURE)
+    private val tokenLock = Any()
+
+    internal fun generateQuickActionTokenHex(random: SecureRandom = SecureRandom()): String {
+        val bytes = ByteArray(16)
+        random.nextBytes(bytes)
+        val sb = StringBuilder(32)
+        for (b in bytes) {
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b.toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+
+    internal fun verifyQuickActionTokenConstantTime(expected: String?, provided: String?): Boolean {
+        if (expected.isNullOrBlank() || provided.isNullOrBlank()) return false
+        val expectedBytes = expected.toByteArray(Charsets.UTF_8)
+        val providedBytes = provided.toByteArray(Charsets.UTF_8)
+        if (expectedBytes.size != providedBytes.size) return false
+        return MessageDigest.isEqual(expectedBytes, providedBytes)
+    }
+
+    internal fun resolveVerifiedQuickAction(
+        rawAction: String?,
+        expectedToken: String?,
+        providedToken: String?,
+    ): String? {
+        val action = rawAction?.trim().orEmpty()
+        if (action !in ALLOWED_ACTIONS) return null
+        if (!verifyQuickActionTokenConstantTime(expectedToken, providedToken)) return null
+        return action
+    }
+
+    fun getOrCreateAppPrivateToken(context: Context): String = synchronized(tokenLock) {
+        val prefs = context.applicationContext.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_TOKEN, null)?.trim()
+        if (!existing.isNullOrEmpty() && existing.length == 32) {
+            return@synchronized existing
+        }
+        val fresh = generateQuickActionTokenHex()
+        prefs.edit().putString(KEY_TOKEN, fresh).commit()
+        fresh
+    }
+
+    fun verifyIntentToken(context: Context, providedToken: String?): Boolean {
+        val expected = synchronized(tokenLock) {
+            context.applicationContext
+                .getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_TOKEN, null)
+                ?.trim()
+        }
+        return verifyQuickActionTokenConstantTime(expected, providedToken)
+    }
 
     fun buildMainActivityIntent(context: Context, quickAction: String): Intent =
         Intent(context.applicationContext, MainActivity::class.java).apply {
             action = Intent.ACTION_MAIN
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(EXTRA_QUICK_ACTION, quickAction)
+            putExtra(EXTRA_QUICK_ACTION_TOKEN, getOrCreateAppPrivateToken(context))
         }
+
+    fun extractVerifiedQuickAction(context: Context, intent: Intent?): String? {
+        if (intent == null) return null
+        val rawAction = intent.getStringExtra(EXTRA_QUICK_ACTION)
+        val providedToken = intent.getStringExtra(EXTRA_QUICK_ACTION_TOKEN)
+        intent.removeExtra(EXTRA_QUICK_ACTION)
+        intent.removeExtra(EXTRA_QUICK_ACTION_TOKEN)
+        if (rawAction.isNullOrBlank()) return null
+        val expected = synchronized(tokenLock) {
+            context.applicationContext
+                .getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_TOKEN, null)
+                ?.trim()
+        }
+        return resolveVerifiedQuickAction(rawAction, expected, providedToken)
+    }
 
     /**
      * On Android 14+ (API 34 / UPSIDE_DOWN_CAKE), starting a `microphone` foreground service from a

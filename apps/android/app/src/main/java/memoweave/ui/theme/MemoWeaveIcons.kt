@@ -887,4 +887,27 @@ object MemoWeaveIcons {
             }
         }
     }
+
+    val Share: ImageVector by lazy {
+        strokeIcon("Share") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 12f)
+                verticalLineTo(19f)
+                arcToRelative(2f, 2f, 0f, false, false, 2f, 2f)
+                horizontalLineTo(18f)
+                arcToRelative(2f, 2f, 0f, false, false, 2f, -2f)
+                verticalLineTo(12f)
+                moveTo(16f, 6f)
+                lineTo(12f, 2f)
+                lineTo(8f, 6f)
+                moveTo(12f, 2f)
+                verticalLineTo(15f)
+            }
+        }
+    }
 }

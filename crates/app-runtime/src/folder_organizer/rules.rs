@@ -47,6 +47,9 @@ pub(super) const NOISE_FILE_EXTS: &[&str] = &[
     "db-shm", "sqlite", "bin", "dat", "wasm", "map", "lock", "whl", "egg", "ico", "ttf", "woff",
     "woff2", "eot", "svg", "css", "js", "ts", "tsx", "jsx", "py", "pyi", "rs", "go", "java",
     "class", "jar",
+    // Office / editor / browser transient temp, swap, backup & partial-download artifacts
+    "swp", "swo", "swn", "crdownload", "part", "partial", "download", "downloading", "wbk", "asd",
+    "xlk", "orig", "rej", "lck", "lockfile",
 ];
 
 pub(super) const DATA_DUMP_EXTS: &[&str] = &[
@@ -237,15 +240,66 @@ pub(super) fn is_noise_dir_name(name: &str) -> bool {
     NOISE_DIR_NAMES.iter().any(|&n| low == n)
 }
 
-pub(super) fn is_noise_file_name(file_name: &str, ext: &str) -> bool {
+pub(super) const TRANSIENT_TEMP_EXTS: &[&str] = &[
+    "tmp",
+    "bak",
+    "swp",
+    "swo",
+    "swn",
+    "crdownload",
+    "part",
+    "partial",
+    "download",
+    "downloading",
+    "wbk",
+    "asd",
+    "xlk",
+    "orig",
+    "rej",
+    "lck",
+    "lockfile",
+];
+
+/// Identifies transient Office/WPS/editor/browser/OS temp, lock, swap, backup &
+/// partial-download files. These are quarantined individually (`is_noise = true`)
+/// WITHOUT counting toward engineering code-subtree ratios so temp files in a real
+/// business project folder can never cause the whole business folder to be quarantined.
+pub(super) fn is_transient_temp_file_name(file_name: &str, ext: &str) -> bool {
     let low = file_name.to_ascii_lowercase();
     if low.starts_with("~$")
         || low.starts_with(".~")
+        || low.starts_with(".#")
+        || low.starts_with(".syncthing.")
+        || (low.starts_with('#') && low.ends_with('#') && low.len() > 2)
+        || low.ends_with('~')
+        || low.contains(".tmp.")
+        || (low.starts_with('~')
+            && (low.starts_with("~wrl")
+                || matches!(
+                    ext,
+                    "tmp"
+                        | "doc"
+                        | "docx"
+                        | "xls"
+                        | "xlsx"
+                        | "ppt"
+                        | "pptx"
+                        | "wps"
+                        | "et"
+                        | "dps"
+                        | "pdf"
+                        | "md"
+                        | "txt"
+                )))
         || matches!(low.as_str(), "thumbs.db" | ".ds_store" | "desktop.ini")
     {
         return true;
     }
-    NOISE_FILE_EXTS.contains(&ext)
+    TRANSIENT_TEMP_EXTS.contains(&ext)
+}
+
+pub(super) fn is_noise_file_name(file_name: &str, ext: &str) -> bool {
+    is_transient_temp_file_name(file_name, ext) || NOISE_FILE_EXTS.contains(&ext)
 }
 
 pub(super) fn is_parseable_ext(ext: &str) -> bool {

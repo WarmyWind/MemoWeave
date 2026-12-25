@@ -202,7 +202,7 @@ pub(super) fn analyze_folder_readonly_with_cap(
     let mut d2_counts: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new(); // (total, code_like, pure_docs)
     for item in &raw_items {
         let dir_depth = item.rel_components.len().saturating_sub(1);
-        if dir_depth < 2 {
+        if dir_depth < 2 || is_transient_temp_file_name(&item.file_name, &item.ext) {
             continue;
         }
         let is_code_like = item.in_noise_dir
@@ -237,7 +237,7 @@ pub(super) fn analyze_folder_readonly_with_cap(
     let mut d1_counts: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new();
     for item in &raw_items {
         let dir_depth = item.rel_components.len().saturating_sub(1);
-        if dir_depth < 1 {
+        if dir_depth < 1 || is_transient_temp_file_name(&item.file_name, &item.ext) {
             continue;
         }
         if dir_depth >= 2 && noise_subtrees.contains(&item.rel_components[..2].join("\\")) {

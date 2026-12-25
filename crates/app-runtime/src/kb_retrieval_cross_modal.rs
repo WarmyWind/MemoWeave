@@ -5,13 +5,16 @@ use crate::{
         MIN_VALID_WORK_MS, format_work_date, node_is_historical, query_centered_summary,
     },
     kb_index::{
-        compute_node_vector, compute_query_vector, contains_ascii_word, contains_exact_phrase,
-        cosine_similarity, count_matching_synonym_groups, extract_distinctive_terms, extract_terms,
+        compute_node_vector, compute_query_vector, contains_ascii_word,
+        contains_ascii_word_or_camel, contains_exact_phrase, cosine_similarity,
+        count_matching_synonym_groups, extract_distinctive_terms, extract_terms, fast_lowercase,
         match_synonym_groups,
     },
     kb_store::{KbStore, StoredTimelineEntry},
     perception_policy::PerceptionStore,
 };
+use memoweave_domain::{EntityId, SourceRef};
+use memoweave_storage::rusqlite;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,6 +61,19 @@ pub(crate) struct CrossModalIntelMeta {
     pub full_body: String,
     pub tags: Vec<String>,
     pub todo_status: Option<String>,
+    pub person_ids: Vec<String>,
+}
+
+/// Allowed anchor-linked closure record that fell outside top-K `items` (reused for zero-cost
+/// commitment closure reconciliation without extra SQLite scans).
+#[derive(Debug, Clone)]
+pub(crate) struct CrossModalClosureRecord {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub occurred_date: Option<String>,
+    pub occurred_ms: i64,
+    pub person_ids: Vec<String>,
 }
 
 /// Caller-supplied privacy/scope guard applied during cross-modal evidence fusion so restricted
@@ -75,6 +91,7 @@ pub(crate) struct CrossModalFusionResult {
     pub items: Vec<CrossModalEvidenceItem>,
     pub links: Vec<CrossModalLink>,
     pub raw_intel_meta: BTreeMap<String, CrossModalIntelMeta>,
+    pub extra_closures: Vec<CrossModalClosureRecord>,
 }
 
 /// Lightweight node anchor supplied by `kb_context` for cross-modal correlation.
@@ -157,6 +174,7 @@ fn entry_matches_period(e_date: &str, e_ms: i64, year: Option<i32>, month: u32) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_query_text_affinity(
     query: &str,
     q_bg: &BTreeSet<String>,
@@ -167,9 +185,10 @@ fn score_query_text_affinity(
     q_vec: &[f32],
     title: &str,
     body: &str,
+    title_lc: &str,
+    body_lc: &str,
+    is_linked: bool,
 ) -> (f64, usize) {
-    let title_lc = title.to_lowercase();
-    let body_lc = body.to_lowercase();
     let mut score = 0.0f64;
     let mut dist_hits = 0usize;
     let mut total_hits = 0usize;
@@ -192,13 +211,13 @@ fn score_query_text_affinity(
     }
     for w in q_asc {
         let is_dist = dist_asc.contains(w);
-        if contains_ascii_word(&title_lc, w) {
+        if contains_ascii_word_or_camel(title, title_lc, w) {
             score += if is_dist { 0.36 } else { 0.16 };
             total_hits += 1;
             if is_dist {
                 dist_hits += 1;
             }
-        } else if contains_ascii_word(&body_lc, w) {
+        } else if contains_ascii_word_or_camel(body, body_lc, w) {
             score += if is_dist { 0.24 } else { 0.10 };
             total_hits += 1;
             if is_dist {
@@ -207,17 +226,289 @@ fn score_query_text_affinity(
         }
     }
     if !q_syns.is_empty() {
-        let sh = count_matching_synonym_groups(&title_lc, &body_lc, q_syns);
+        let sh = count_matching_synonym_groups(title_lc, body_lc, q_syns);
         score += (sh as f64) * 0.14;
     }
     let _ = query;
-    if total_hits > 0 {
-        let truncated_body: String = body.chars().take(1200).collect();
+    if total_hits > 0 && score < 0.90 && (is_linked || dist_hits > 0) {
+        let truncated_body: String = body.chars().take(600).collect();
         let dv = compute_node_vector(title, &[], &[], &truncated_body);
         let cos = cosine_similarity(q_vec, &dv).max(0.0) as f64;
         score += cos * 0.22;
     }
     (score.min(1.6), dist_hits)
+}
+
+fn map_timeline_row_local(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTimelineEntry> {
+    let raw_id: String = r.get(0)?;
+    let id = uuid::Uuid::parse_str(&raw_id)
+        .ok()
+        .and_then(|u| EntityId::try_from(u).ok())
+        .unwrap_or_else(EntityId::new);
+    let raw_sr: Option<String> = r.get(12)?;
+    let (source_ref, extra_source_refs) = match raw_sr
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    {
+        Some(serde_json::Value::Array(arr)) => {
+            let mut parsed: Vec<SourceRef> = arr
+                .into_iter()
+                .filter_map(|v| serde_json::from_value(v).ok())
+                .take(64)
+                .collect();
+            if parsed.is_empty() {
+                (None, Vec::new())
+            } else {
+                let primary = parsed.remove(0);
+                (Some(primary), parsed)
+            }
+        }
+        Some(val) => (serde_json::from_value(val).ok(), Vec::new()),
+        None => (None, Vec::new()),
+    };
+    Ok(StoredTimelineEntry {
+        id,
+        entry_type: r.get(1)?,
+        source_type: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        occurred_date: r.get(5)?,
+        occurred_time: r.get(6)?,
+        occurred_ms: r.get(7)?,
+        tags: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        project_id: r.get(9)?,
+        person_ids: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+        todo_status: r.get(11)?,
+        source_ref,
+        extra_source_refs,
+        source_label: r.get(13)?,
+        dedupe_key: r.get(14)?,
+        created_ms: r.get(15)?,
+        updated_ms: r.get(16)?,
+        deleted: r.get::<_, i32>(17)? != 0,
+    })
+}
+
+/// Anchor-scoped SQLite prefilter for `kbg_timeline_entries`: fetches ALL anchor-project/person
+/// linked rows (eliminating the 256-row cutoff on Q1–Q3 meetings), plus keyword/period matches,
+/// paired `±45 min` episode neighbors of older anchor rows, and the newest 64 active entries.
+#[allow(clippy::too_many_arguments)]
+fn load_scoped_timeline_entries(
+    kb: &KbStore,
+    anchors: &[SubgraphAnchor<'_>],
+    merges: &BTreeMap<String, String>,
+    target_period: Option<(Option<i32>, u32)>,
+    dist_asc: &BTreeSet<String>,
+    empty_anchor_needles: &[String],
+    broad_recency: bool,
+    has_cm_cue: bool,
+) -> Vec<StoredTimelineEntry> {
+    const TL_COLS: &str = "id,entry_type,source_type,title,body,occurred_date,occurred_time,occurred_ms,tags_json,project_id,person_ids_json,todo_status,source_ref_json,source_label,dedupe_key,created_ms,updated_ms,deleted";
+    // Empty-anchor negative/standalone fast path: prefilter directly in SQLite via distinctive
+    // query tokens instead of loading & scoring 64 unrelated recent rows on every negative trap!
+    if anchors.is_empty() && !empty_anchor_needles.is_empty() {
+        let mut clauses = Vec::new();
+        let mut pats: Vec<String> = Vec::new();
+        for (idx, needle) in empty_anchor_needles.iter().take(4).enumerate() {
+            let p = idx + 1;
+            clauses.push(format!("(title LIKE ?{p} OR body LIKE ?{p})"));
+            pats.push(format!("%{needle}%"));
+        }
+        let sql = format!(
+            "SELECT {TL_COLS} FROM kbg_timeline_entries
+             WHERE deleted=0 AND entry_type!='tombstone' AND ({})
+             ORDER BY occurred_ms DESC LIMIT 24",
+            clauses.join(" OR ")
+        );
+        let params: Vec<&dyn rusqlite::ToSql> =
+            pats.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        return kb
+            .storage_reader()
+            .query(|db| db.query_map(&sql, params.as_slice(), map_timeline_row_local))
+            .unwrap_or_default();
+    }
+    let mut expanded_ids: BTreeSet<String> = anchors.iter().map(|a| a.id.to_owned()).collect();
+    for (src, dst) in merges {
+        if expanded_ids.contains(dst) {
+            expanded_ids.insert(src.clone());
+        }
+    }
+    let anchor_id_list: Vec<String> = expanded_ids.into_iter().take(40).collect();
+    let person_ids: Vec<String> = anchors
+        .iter()
+        .filter(|a| a.kind == "person")
+        .map(|a| a.id.to_owned())
+        .take(4)
+        .collect();
+    let mut title_needles: Vec<String> = Vec::new();
+    for a in anchors.iter().take(3) {
+        let primary = a
+            .title
+            .split(['(', '（'])
+            .next()
+            .unwrap_or(a.title)
+            .trim();
+        if primary.chars().count() >= 2 && !title_needles.iter().any(|x| x == primary) {
+            title_needles.push(primary.to_owned());
+        }
+    }
+    for w in dist_asc.iter().take(2) {
+        if w.len() >= 3 && !title_needles.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+            title_needles.push(w.clone());
+        }
+    }
+
+    let mut out: Vec<StoredTimelineEntry> = Vec::new();
+    let mut seen: BTreeSet<EntityId> = BTreeSet::new();
+    let mut anchor_linked_times: Vec<i64> = Vec::new();
+
+    let _ = kb.storage_reader().query(|db| {
+        // 1. Combined anchor project_id + person_ids query (1 SQL round-trip; zero 256-row cutoff!)
+        if !anchor_id_list.is_empty() || !person_ids.is_empty() {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut owned_params: Vec<String> = Vec::new();
+            if !anchor_id_list.is_empty() {
+                let start = owned_params.len() + 1;
+                owned_params.extend(anchor_id_list.iter().cloned());
+                let ph = (start..=owned_params.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                clauses.push(format!("project_id IN ({ph})"));
+            }
+            for pid in &person_ids {
+                let idx = owned_params.len() + 1;
+                owned_params.push(format!("%\"{pid}\"%"));
+                clauses.push(format!("person_ids_json LIKE ?{idx}"));
+            }
+            let sql = format!(
+                "SELECT {TL_COLS} FROM kbg_timeline_entries
+                 WHERE deleted=0 AND entry_type!='tombstone' AND ({})
+                 ORDER BY occurred_ms DESC LIMIT 80",
+                clauses.join(" OR ")
+            );
+            let params: Vec<&dyn rusqlite::ToSql> = owned_params
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            if let Ok(rows) = db.query_map(&sql, params.as_slice(), map_timeline_row_local) {
+                for e in rows {
+                    if seen.insert(e.id) {
+                        if e.occurred_ms >= MIN_VALID_WORK_MS && anchor_linked_times.len() < 16 {
+                            anchor_linked_times.push(e.occurred_ms);
+                        }
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        // 2. Anchor-title / concrete-ASCII text mentions ONLY when Query 1 returned 0 rows OR
+        //    query explicitly requests cross-modal / ASCII evidence (avoids unnecessary LIKE scans!)
+        if !title_needles.is_empty() && (out.is_empty() || has_cm_cue || !dist_asc.is_empty()) {
+            let mut clauses = Vec::new();
+            let mut pats: Vec<String> = Vec::new();
+            for (idx, needle) in title_needles.iter().take(4).enumerate() {
+                let p = idx + 1;
+                clauses.push(format!("(title LIKE ?{p} OR body LIKE ?{p})"));
+                pats.push(format!("%{needle}%"));
+            }
+            let sql = format!(
+                "SELECT {TL_COLS} FROM kbg_timeline_entries
+                 WHERE deleted=0 AND entry_type!='tombstone' AND ({})
+                 ORDER BY occurred_ms DESC LIMIT 32",
+                clauses.join(" OR ")
+            );
+            let params: Vec<&dyn rusqlite::ToSql> =
+                pats.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            if let Ok(rows) = db.query_map(&sql, params.as_slice(), map_timeline_row_local) {
+                for e in rows {
+                    if seen.insert(e.id) {
+                        if e.occurred_ms >= MIN_VALID_WORK_MS && anchor_linked_times.len() < 16 {
+                            anchor_linked_times.push(e.occurred_ms);
+                        }
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        // 3. Target period slice (when query specifies e.g. "2026年3月")
+        if let Some((y_opt, m)) = target_period {
+            let pat = match y_opt {
+                Some(y) => format!("{y:04}-{m:02}-%"),
+                None => format!("%-{m:02}-%"),
+            };
+            let sql = format!(
+                "SELECT {TL_COLS} FROM kbg_timeline_entries
+                 WHERE deleted=0 AND entry_type!='tombstone' AND occurred_date LIKE ?1
+                 ORDER BY occurred_ms DESC LIMIT 32"
+            );
+            if let Ok(rows) = db.query_map(&sql, [pat], map_timeline_row_local) {
+                for e in rows {
+                    if seen.insert(e.id) {
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        // 4. Compact recent window (16 rows when anchors are present & non-broad, 64 otherwise)
+        let recent_limit = if anchors.is_empty() || broad_recency {
+            64
+        } else {
+            16
+        };
+        let sql_recent = format!(
+            "SELECT {TL_COLS} FROM kbg_timeline_entries
+             WHERE deleted=0 AND entry_type!='tombstone'
+             ORDER BY occurred_ms DESC LIMIT {recent_limit}"
+        );
+        let mut oldest_recent_ms = i64::MAX;
+        if let Ok(rows) = db.query_map(&sql_recent, [], map_timeline_row_local) {
+            for e in rows {
+                if e.occurred_ms < oldest_recent_ms {
+                    oldest_recent_ms = e.occurred_ms;
+                }
+                if seen.insert(e.id) {
+                    out.push(e);
+                }
+            }
+        }
+        // 5. Paired `±45 min` temporal neighbors for older anchor episodes (captures unlinked
+        //    Q1-Q3 Screen OCR slides paired with a project-linked voice meeting!)
+        let older_times: Vec<i64> = anchor_linked_times
+            .into_iter()
+            .filter(|&t| t < oldest_recent_ms)
+            .take(10)
+            .collect();
+        if !older_times.is_empty() {
+            let mut clauses = Vec::new();
+            let mut bounds: Vec<i64> = Vec::with_capacity(older_times.len() * 2);
+            for (idx, t) in older_times.into_iter().enumerate() {
+                let p1 = idx * 2 + 1;
+                let p2 = p1 + 1;
+                clauses.push(format!("(occurred_ms BETWEEN ?{p1} AND ?{p2})"));
+                bounds.push(t.saturating_sub(CROSS_MODAL_WINDOW_MS));
+                bounds.push(t.saturating_add(CROSS_MODAL_WINDOW_MS));
+            }
+            let sql = format!(
+                "SELECT {TL_COLS} FROM kbg_timeline_entries
+                 WHERE deleted=0 AND entry_type!='tombstone' AND ({})
+                 ORDER BY occurred_ms DESC LIMIT 24",
+                clauses.join(" OR ")
+            );
+            let params: Vec<&dyn rusqlite::ToSql> =
+                bounds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            if let Ok(rows) = db.query_map(&sql, params.as_slice(), map_timeline_row_local) {
+                for e in rows {
+                    if seen.insert(e.id) {
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    out.sort_by(|a, b| b.occurred_ms.cmp(&a.occurred_ms).then_with(|| a.id.cmp(&b.id)));
+    out
 }
 
 struct LoadedBookmark {
@@ -226,31 +517,134 @@ struct LoadedBookmark {
     cand: RawCandidate,
 }
 
-fn load_audio_bookmarks(kb: &KbStore) -> Vec<LoadedBookmark> {
-    let rows = kb
-        .storage_reader()
-        .query(|db| {
-            db.query_map(
+fn load_audio_bookmarks_scoped(
+    kb: &KbStore,
+    loaded_tl_ids: &[String],
+    episode_times: &[i64],
+    empty_anchor_needles: &[String],
+    include_recent_fallback: bool,
+) -> Vec<LoadedBookmark> {
+    let mut rows: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+        String,
+        i64,
+    )> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let map_bm = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, i64>(7)?,
+        ))
+    };
+    let _ = kb.storage_reader().query(|db| {
+        if !empty_anchor_needles.is_empty() {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut str_params: Vec<String> = Vec::new();
+            if !loaded_tl_ids.is_empty() {
+                let cap_ids: Vec<&String> = loaded_tl_ids.iter().take(24).collect();
+                let ph = (1..=cap_ids.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                clauses.push(format!("timeline_entry_id IN ({ph})"));
+                str_params.extend(cap_ids.into_iter().cloned());
+            }
+            for needle in empty_anchor_needles.iter().take(4) {
+                let p = str_params.len() + 1;
+                str_params.push(format!("%{needle}%"));
+                clauses.push(format!("(label LIKE ?{p} OR note LIKE ?{p})"));
+            }
+            let sql = format!(
+                "SELECT id, source_id, timeline_entry_id, offset_ms, label, category, note, created_at
+                 FROM kbg_audio_bookmarks
+                 WHERE {}
+                 ORDER BY created_at DESC LIMIT 16",
+                clauses.join(" OR ")
+            );
+            let params: Vec<&dyn rusqlite::ToSql> =
+                str_params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            if let Ok(found) = db.query_map(&sql, params.as_slice(), map_bm) {
+                for row in found {
+                    if seen.insert(row.0.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !loaded_tl_ids.is_empty() || !episode_times.is_empty() {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut str_params: Vec<String> = Vec::new();
+            let mut int_params: Vec<i64> = Vec::new();
+            if !loaded_tl_ids.is_empty() {
+                let cap_ids: Vec<&String> = loaded_tl_ids.iter().take(40).collect();
+                let ph = (1..=cap_ids.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                clauses.push(format!("timeline_entry_id IN ({ph})"));
+                str_params.extend(cap_ids.into_iter().cloned());
+            }
+            let base = str_params.len();
+            for (idx, &t) in episode_times.iter().take(10).enumerate() {
+                let p1 = base + idx * 2 + 1;
+                let p2 = p1 + 1;
+                clauses.push(format!("(created_at BETWEEN ?{p1} AND ?{p2})"));
+                int_params.push(t.saturating_sub(CROSS_MODAL_WINDOW_MS));
+                int_params.push(t.saturating_add(CROSS_MODAL_WINDOW_MS));
+            }
+            let sql = format!(
+                "SELECT id, source_id, timeline_entry_id, offset_ms, label, category, note, created_at
+                 FROM kbg_audio_bookmarks
+                 WHERE {}
+                 ORDER BY created_at DESC LIMIT 32",
+                clauses.join(" OR ")
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity(str_params.len() + int_params.len());
+            for s in &str_params {
+                params.push(s as &dyn rusqlite::ToSql);
+            }
+            for v in &int_params {
+                params.push(v as &dyn rusqlite::ToSql);
+            }
+            if let Ok(found) = db.query_map(&sql, params.as_slice(), map_bm) {
+                for row in found {
+                    if seen.insert(row.0.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        if include_recent_fallback || rows.is_empty() {
+            let cap = if include_recent_fallback { 32 } else { 12 };
+            let sql = format!(
                 "SELECT id, source_id, timeline_entry_id, offset_ms, label, category, note, created_at
                  FROM kbg_audio_bookmarks
                  ORDER BY created_at DESC
-                 LIMIT 128",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, i64>(7)?,
-                    ))
-                },
-            )
-        })
-        .unwrap_or_default();
+                 LIMIT {cap}"
+            );
+            if let Ok(found) = db.query_map(&sql, [], map_bm) {
+                for row in found {
+                    if seen.insert(row.0.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
 
     rows.into_iter()
         .filter_map(|(id, src_id, tl_id, offset_ms, label, category, note, created_at)| {
@@ -296,69 +690,209 @@ fn load_audio_bookmarks(kb: &KbStore) -> Vec<LoadedBookmark> {
         .collect()
 }
 
-fn load_screen_visuals(
+#[allow(clippy::too_many_arguments)]
+fn load_screen_visuals_scoped(
     kb: &KbStore,
     perception: Option<&PerceptionStore>,
-    allow_sqlite_fallback: bool,
+    use_sqlite_scoped: bool,
+    loaded_tl_ids: &BTreeSet<String>,
+    episode_times: &[i64],
+    anchor_needles: &[String],
+    dist_asc: &BTreeSet<String>,
+    empty_anchor_needles: &[String],
+    include_kw_and_recent: bool,
 ) -> Vec<RawCandidate> {
     let mut out = Vec::new();
-    if let Some(pcp) = perception
-        && let Ok(visuals) = pcp.list_event_visuals()
-    {
-        for (_, v) in visuals {
-            let summary = v.visual_summary.unwrap_or_default();
-            let label = v.window_label.unwrap_or_else(|| "屏幕画面".into());
-            if summary.trim().is_empty() && label.trim().is_empty() {
-                continue;
+    // Prefer the fast scoped SQLite `WHERE` query on `pcp_event_visuals` whenever the shared
+    // profile DB holds `pcp_event_visuals` rows (avoiding loading all 100+ visuals into a fresh
+    // `BTreeMap` via `pcp.list_event_visuals()` on every query); fall back to `PerceptionStore`
+    // only when `pcp` resides in a separate DB without rows in `kb`.
+    if !use_sqlite_scoped {
+        let matches_time_or_text =
+            |ev_id: &str, updated_ms: i64, label: &str, summary: &str| -> bool {
+                if loaded_tl_ids.contains(ev_id) {
+                    return true;
+                }
+                if updated_ms >= MIN_VALID_WORK_MS
+                    && episode_times
+                        .iter()
+                        .any(|&t| (t - updated_ms).abs() <= CROSS_MODAL_WINDOW_MS)
+                {
+                    return true;
+                }
+                if anchor_needles.is_empty() && dist_asc.is_empty() {
+                    return true;
+                }
+                let hay_lc = format!("{} {}", fast_lowercase(label), fast_lowercase(summary));
+                anchor_needles
+                    .iter()
+                    .any(|n| hay_lc.contains(&fast_lowercase(n)))
+                    || dist_asc.iter().any(|w| contains_ascii_word(&hay_lc, w))
+            };
+        if let Some(pcp) = perception
+            && let Ok(visuals) = pcp.list_event_visuals()
+        {
+            for (_, v) in visuals {
+                let summary = v.visual_summary.unwrap_or_default();
+                let label = v.window_label.unwrap_or_else(|| "屏幕画面".into());
+                if summary.trim().is_empty() && label.trim().is_empty() {
+                    continue;
+                }
+                if !matches_time_or_text(&v.event_id, v.updated_ms, &label, &summary) {
+                    continue;
+                }
+                let date = format_work_date(v.updated_ms);
+                let time =
+                    crate::folder_organizer::shanghai_ymd_hm(v.updated_ms).map(|(_, _, _, _, hm)| hm);
+                out.push(RawCandidate {
+                    id: format!("screen:{}", v.event_id),
+                    modality: "screen",
+                    entry_type: "screen".into(),
+                    title: label.clone(),
+                    body: summary,
+                    occurred_date: date,
+                    occurred_time: time,
+                    occurred_ms: v.updated_ms,
+                    source_label: format!("屏幕感知 · {label}"),
+                    tags: vec!["屏幕OCR".into()],
+                    todo_status: None,
+                    project_id: None,
+                    person_ids: Vec::new(),
+                    linked_timeline_id: Some(format!("timeline:{}", v.event_id)),
+                });
             }
-            let date = format_work_date(v.updated_ms);
-            let time = crate::folder_organizer::shanghai_ymd_hm(v.updated_ms).map(|(_, _, _, _, hm)| hm);
-            out.push(RawCandidate {
-                id: format!("screen:{}", v.event_id),
-                modality: "screen",
-                entry_type: "screen".into(),
-                title: label.clone(),
-                body: summary,
-                occurred_date: date,
-                occurred_time: time,
-                occurred_ms: v.updated_ms,
-                source_label: format!("屏幕感知 · {label}"),
-                tags: vec!["屏幕OCR".into()],
-                todo_status: None,
-                project_id: None,
-                person_ids: Vec::new(),
-                linked_timeline_id: Some(format!("timeline:{}", v.event_id)),
-            });
         }
         return out;
     }
 
-    if !allow_sqlite_fallback {
-        return out;
-    }
-
-    // Fallback: read `pcp_event_visuals` directly from the shared SQLite profile if present.
-    let rows = kb
-        .storage_reader()
-        .query(|db| {
-            db.query_map(
+    // Fallback: single combined anchor-scoped SQLite query on `pcp_event_visuals` (linked
+    // event_ids + paired ±45m windows + optional keyword/ASCII matches) so Q1-Q3 slides never
+    // drop past a row cap AND per-query overhead stays <1ms!
+    let mut rows: Vec<(String, Option<String>, Option<String>, i64)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let map_vis = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    };
+    let _ = kb.storage_reader().query(|db| {
+        if !empty_anchor_needles.is_empty() {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut str_params: Vec<String> = Vec::new();
+            if !loaded_tl_ids.is_empty() {
+                let cap_ids: Vec<&String> = loaded_tl_ids.iter().take(24).collect();
+                let ph = (1..=cap_ids.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                clauses.push(format!("event_id IN ({ph})"));
+                str_params.extend(cap_ids.into_iter().cloned());
+            }
+            for needle in empty_anchor_needles.iter().take(4) {
+                let p = str_params.len() + 1;
+                str_params.push(format!("%{needle}%"));
+                clauses.push(format!("(window_label LIKE ?{p} OR visual_summary LIKE ?{p})"));
+            }
+            let sql = format!(
+                "SELECT event_id, window_label, visual_summary, updated_ms
+                 FROM pcp_event_visuals
+                 WHERE visual_summary IS NOT NULL AND TRIM(visual_summary) != ''
+                   AND ({})
+                 ORDER BY updated_ms DESC LIMIT 16",
+                clauses.join(" OR ")
+            );
+            let params: Vec<&dyn rusqlite::ToSql> =
+                str_params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            if let Ok(found) = db.query_map(&sql, params.as_slice(), map_vis) {
+                for row in found {
+                    if seen.insert(row.0.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        let mut str_params: Vec<String> = Vec::new();
+        let mut int_params: Vec<i64> = Vec::new();
+        if !loaded_tl_ids.is_empty() {
+            let cap_ids: Vec<&String> = loaded_tl_ids.iter().take(40).collect();
+            let ph = (1..=cap_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            clauses.push(format!("event_id IN ({ph})"));
+            str_params.extend(cap_ids.into_iter().cloned());
+        }
+        if include_kw_and_recent || !dist_asc.is_empty() {
+            for n in anchor_needles.iter().take(2) {
+                let p = str_params.len() + 1;
+                str_params.push(format!("%{n}%"));
+                clauses.push(format!("(window_label LIKE ?{p} OR visual_summary LIKE ?{p})"));
+            }
+            for w in dist_asc.iter().take(2) {
+                if w.len() >= 3 {
+                    let p = str_params.len() + 1;
+                    str_params.push(format!("%{w}%"));
+                    clauses.push(format!("(window_label LIKE ?{p} OR visual_summary LIKE ?{p})"));
+                }
+            }
+        }
+        let base = str_params.len();
+        for (idx, &t) in episode_times.iter().take(10).enumerate() {
+            let p1 = base + idx * 2 + 1;
+            let p2 = p1 + 1;
+            clauses.push(format!("(updated_ms BETWEEN ?{p1} AND ?{p2})"));
+            int_params.push(t.saturating_sub(CROSS_MODAL_WINDOW_MS));
+            int_params.push(t.saturating_add(CROSS_MODAL_WINDOW_MS));
+        }
+        if !clauses.is_empty() {
+            let sql = format!(
+                "SELECT event_id, window_label, visual_summary, updated_ms
+                 FROM pcp_event_visuals
+                 WHERE visual_summary IS NOT NULL AND TRIM(visual_summary) != ''
+                   AND ({})
+                 ORDER BY updated_ms DESC LIMIT 32",
+                clauses.join(" OR ")
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity(str_params.len() + int_params.len());
+            for s in &str_params {
+                params.push(s as &dyn rusqlite::ToSql);
+            }
+            for v in &int_params {
+                params.push(v as &dyn rusqlite::ToSql);
+            }
+            if let Ok(found) = db.query_map(&sql, params.as_slice(), map_vis) {
+                for row in found {
+                    if seen.insert(row.0.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        if include_kw_and_recent || rows.is_empty() {
+            let cap = if include_kw_and_recent { 24 } else { 12 };
+            let sql = format!(
                 "SELECT event_id, window_label, visual_summary, updated_ms
                  FROM pcp_event_visuals
                  WHERE visual_summary IS NOT NULL AND TRIM(visual_summary) != ''
                  ORDER BY updated_ms DESC
-                 LIMIT 96",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-        })
-        .unwrap_or_default();
+                 LIMIT {cap}"
+            );
+            if let Ok(found) = db.query_map(&sql, [], map_vis) {
+                for row in found {
+                    if seen.insert(row.0.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
 
     for (event_id, window_label, visual_summary, updated_ms) in rows {
         let summary = visual_summary.unwrap_or_default();
@@ -415,27 +949,81 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         allow_screen && scope.is_none_or(|s| s.allow_sqlite_screen_fallback);
 
     // Single-query fast existence pre-check (1 SQLite round-trip instead of 4 when empty).
-    let (has_timeline, has_bookmarks, has_pcp_table) = kb
+    let (has_timeline, has_bookmarks, has_pcp_table, has_tl_archives) = kb
         .storage_reader()
         .query(|db| {
             db.query_row(
                 "SELECT
                     EXISTS(SELECT 1 FROM kbg_timeline_entries WHERE deleted=0 LIMIT 1),
                     EXISTS(SELECT 1 FROM kbg_audio_bookmarks LIMIT 1),
-                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pcp_event_visuals')",
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pcp_event_visuals'),
+                    EXISTS(SELECT 1 FROM kbg_archives WHERE target_kind='timeline' AND archived=1 LIMIT 1)",
                 [],
-                |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                },
             )
         })
-        .unwrap_or((false, false, false));
-    let has_pcp_visuals =
-        allow_screen && (perception.is_some() || (allow_sqlite_screen && has_pcp_table));
+        .unwrap_or((false, false, false, false));
+    let has_kb_pcp_rows = has_pcp_table
+        && allow_screen
+        && (allow_sqlite_screen || perception.is_some())
+        && kb
+            .storage_reader()
+            .query(|db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pcp_event_visuals WHERE visual_summary IS NOT NULL AND TRIM(visual_summary) != '' LIMIT 1)",
+                    [],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+            })
+            .unwrap_or(false);
+    let has_pcp_visuals = allow_screen && (has_kb_pcp_rows || perception.is_some());
 
     if !has_timeline && !has_bookmarks && !has_pcp_visuals {
         return CrossModalFusionResult::default();
     }
 
-    let archives = if has_timeline {
+    let q_lc = query.trim().to_lowercase();
+    let weekly_scope = crate::kb_context::query_has_weekly_scope(query);
+    let broad_recency = crate::kb_context::is_broad_recency_work_query(query);
+    let has_cm_cue = crate::kb_context::query_has_cross_modal_cue(query);
+    let (q_bg, q_asc) = extract_terms(&q_lc);
+    let (dist_bg, dist_asc) = extract_distinctive_terms(&q_lc);
+    let empty_anchor_needles: Vec<String> = if anchors.is_empty()
+        && !broad_recency
+        && target_period.is_none()
+    {
+        let mut ns: Vec<String> = Vec::with_capacity(4);
+        for w in dist_asc.iter().take(2) {
+            if w.len() >= 2 {
+                ns.push(w.clone());
+            }
+        }
+        for bg in dist_bg.iter() {
+            if ns.len() >= 4 {
+                break;
+            }
+            if !ns.iter().any(|x| x == bg) {
+                ns.push(bg.clone());
+            }
+        }
+        if ns.is_empty() {
+            for bg in q_bg.iter().take(3) {
+                ns.push(bg.clone());
+            }
+        }
+        ns
+    } else {
+        Vec::new()
+    };
+
+    let archives = if has_timeline && has_tl_archives {
         kb.list_archives().unwrap_or_default()
     } else {
         BTreeMap::new()
@@ -444,8 +1032,20 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
     let mut allowed_timeline_ids: BTreeSet<String> = BTreeSet::new();
     let mut denied_timeline_ids: BTreeSet<String> = BTreeSet::new();
     let mut timeline: Vec<StoredTimelineEntry> = Vec::new();
+    let mut anchor_episode_times: Vec<i64> = Vec::new();
     if has_timeline {
-        for e in kb.list_timeline_entries(false).unwrap_or_default() {
+        let raw_tls = load_scoped_timeline_entries(
+            kb,
+            anchors,
+            merges,
+            target_period,
+            &dist_asc,
+            &empty_anchor_needles,
+            broad_recency,
+            has_cm_cue,
+        );
+        let anchor_id_set: BTreeSet<&str> = anchors.iter().map(|a| a.id).collect();
+        for e in raw_tls {
             if e.deleted
                 || e.entry_type == "tombstone"
                 || archives
@@ -460,8 +1060,17 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
                 denied_timeline_ids.insert(e.id.to_string());
                 continue;
             }
-            allowed_timeline_ids.insert(e.id.to_string());
-            if timeline.len() < 256 {
+            let tid_str = e.id.to_string();
+            allowed_timeline_ids.insert(tid_str);
+            if e.occurred_ms >= MIN_VALID_WORK_MS
+                && anchor_episode_times.len() < 24
+                && e.project_id
+                    .as_deref()
+                    .is_some_and(|p| anchor_id_set.contains(KbStore::resolve_merge_target(merges, p).as_str()))
+            {
+                anchor_episode_times.push(e.occurred_ms);
+            }
+            if timeline.len() < 160 {
                 timeline.push(e);
             }
         }
@@ -500,9 +1109,17 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         });
     }
 
+    let loaded_tl_vec: Vec<String> = allowed_timeline_ids.iter().cloned().collect();
+    let need_recent_fallback = anchors.is_empty() || broad_recency;
     if has_bookmarks {
         let allow_bm_pred = scope.and_then(|s| s.allow_bookmark);
-        for bm in load_audio_bookmarks(kb) {
+        for bm in load_audio_bookmarks_scoped(
+            kb,
+            &loaded_tl_vec,
+            &anchor_episode_times,
+            &empty_anchor_needles,
+            need_recent_fallback,
+        ) {
             if bm
                 .raw_timeline_entry_id
                 .as_deref()
@@ -526,7 +1143,25 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         }
     }
     if has_pcp_visuals {
-        for vis in load_screen_visuals(kb, perception, allow_sqlite_screen) {
+        let anchor_needles: Vec<String> = anchors
+            .iter()
+            .take(4)
+            .filter_map(|a| {
+                let p = a.title.split(['(', '（']).next().unwrap_or(a.title).trim();
+                (p.chars().count() >= 2).then(|| p.to_owned())
+            })
+            .collect();
+        for vis in load_screen_visuals_scoped(
+            kb,
+            perception,
+            has_kb_pcp_rows,
+            &allowed_timeline_ids,
+            &anchor_episode_times,
+            &anchor_needles,
+            &dist_asc,
+            &empty_anchor_needles,
+            need_recent_fallback || has_cm_cue,
+        ) {
             if exclude_historical && node_is_historical(&vis.tags, vis.occurred_ms, ref_now_ms) {
                 continue;
             }
@@ -538,9 +1173,6 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         return CrossModalFusionResult::default();
     }
 
-    let q_lc = query.trim().to_lowercase();
-    let (q_bg, q_asc) = extract_terms(&q_lc);
-    let (dist_bg, dist_asc) = extract_distinctive_terms(&q_lc);
     let q_syns = match_synonym_groups(&q_lc);
     let q_vec = compute_query_vector(&q_lc);
 
@@ -597,7 +1229,10 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
                 reasons.push("关联人物共现".into());
             }
         }
-        let hay_lc = format!("{} {}", cand.title.to_lowercase(), cand.body.to_lowercase());
+        let title_lc = fast_lowercase(&cand.title);
+        let body_lc = fast_lowercase(&cand.body);
+        let hay_orig = format!("{} {}", cand.title, cand.body);
+        let hay_lc = format!("{title_lc} {body_lc}");
         let mut entity_hits = 0usize;
         for (aid, akind, title, phrase_lc) in &anchor_phrases {
             if contains_exact_phrase(&hay_lc, phrase_lc) {
@@ -619,7 +1254,8 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
             }
         }
 
-        // Signal C: Direct query match
+        // Signal C: Direct query match (reusing pre-lowercased title/body; skips vectorization
+        // on unlinked candidates with 0 distinctive hits)
         let (q_aff, dist_hits) = score_query_text_affinity(
             query,
             &q_bg,
@@ -630,6 +1266,9 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
             &q_vec,
             &cand.title,
             &cand.body,
+            &title_lc,
+            &body_lc,
+            !linked_nodes.is_empty(),
         );
         score += q_aff * 0.48;
         if let Some((y_opt, m)) = target_period
@@ -642,17 +1281,28 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         {
             score += 0.18;
             reasons.push("目标时段匹配".into());
+        } else if weekly_scope && cand.occurred_ms >= MIN_VALID_WORK_MS {
+            if ref_now_ms.saturating_sub(cand.occurred_ms) <= crate::kb_context::WEEKLY_WINDOW_MS {
+                score += 0.18;
+                reasons.push("本周动态".into());
+            } else {
+                score = (score - 0.08).max(0.0);
+            }
         }
 
         let total_dist = dist_bg.len() + dist_asc.len();
         let unmatched_concrete_ascii = !dist_asc.is_empty()
             && !dist_asc
                 .iter()
-                .any(|w| contains_ascii_word(&hay_lc, w));
+                .any(|w| contains_ascii_word_or_camel(&hay_orig, &hay_lc, w));
         let direct_grounded = if !linked_nodes.is_empty() {
-            !unmatched_concrete_ascii
+            !unmatched_concrete_ascii || has_cm_cue
         } else if unmatched_concrete_ascii {
             false
+        } else if anchors.is_empty() && total_dist >= 5 {
+            dist_hits >= 2
+                && (dist_hits as f64 / total_dist as f64) >= 0.28
+                && q_aff >= 0.42
         } else if total_dist >= 2 {
             dist_hits >= 2 && q_aff >= 0.42
         } else if total_dist == 1 {
@@ -712,7 +1362,20 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
             } else {
                 None
             };
-            let within_episode = delta_ms.is_some_and(|d| d <= CROSS_MODAL_WINDOW_MS);
+            let proj_i = scored[i]
+                .cand
+                .project_id
+                .as_deref()
+                .map(|p| KbStore::resolve_merge_target(merges, p));
+            let proj_j = scored[j]
+                .cand
+                .project_id
+                .as_deref()
+                .map(|p| KbStore::resolve_merge_target(merges, p));
+            let conflicting_projects =
+                matches!((proj_i.as_deref(), proj_j.as_deref()), (Some(a), Some(b)) if a != b);
+            let within_episode =
+                !conflicting_projects && delta_ms.is_some_and(|d| d <= CROSS_MODAL_WINDOW_MS);
 
             let shared_nodes: Vec<String> = scored[i]
                 .linked_nodes
@@ -753,11 +1416,28 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
                         let decay = delta_min
                             .map(|m| (-(m as f64) / 30.0).exp())
                             .unwrap_or(1.0);
-                        let boost = if explicit_parent { 0.42 } else { 0.30 * decay };
+                        let boost = if explicit_parent {
+                            0.42
+                        } else if delta_min.is_some_and(|m| m <= 30) {
+                            (0.36 * decay).max(0.24)
+                        } else {
+                            0.30 * decay
+                        };
                         temporal_boosts.push((j, boost, reason, scored[i].linked_nodes.clone()));
                     } else if scored[j].direct_grounded {
                         // Cross-modal corroboration bonus when two grounded modalities agree!
-                        temporal_boosts.push((j, 0.14, "跨模态相互印证".into(), Vec::new()));
+                        // If a paired modality (e.g. a Screen OCR slide within +/-45 min of a
+                        // project-linked voice meeting) has no explicit node links yet, inherit
+                        // the paired episode's node anchors so cross-modal contradiction detection
+                        // groups Document + Screen + Voice under the same canonical project.
+                        let inherited = if (explicit_parent || within_episode)
+                            && scored[j].linked_nodes.is_empty()
+                        {
+                            scored[i].linked_nodes.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        temporal_boosts.push((j, 0.14, "跨模态相互印证".into(), inherited));
                     }
                 }
             }
@@ -822,8 +1502,8 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
     let mut chosen_ids: BTreeSet<String> = BTreeSet::new();
     let mut items: Vec<CrossModalEvidenceItem> = Vec::with_capacity(chosen_indices.len());
     let mut raw_intel_meta: BTreeMap<String, CrossModalIntelMeta> = BTreeMap::new();
-    for idx in chosen_indices {
-        let s = &grounded[idx];
+    for idx in &chosen_indices {
+        let s = &grounded[*idx];
         chosen_ids.insert(s.cand.id.clone());
         raw_intel_meta.insert(
             s.cand.id.clone(),
@@ -832,6 +1512,7 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
                 full_body: s.cand.body.clone(),
                 tags: s.cand.tags.clone(),
                 todo_status: s.cand.todo_status.clone(),
+                person_ids: s.cand.person_ids.clone(),
             },
         );
         let citation_tag = format_citation_tag(
@@ -856,6 +1537,30 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         });
     }
 
+    // Collect up to 16 allowed, anchor-linked closure records outside top-K `items` so completed
+    // commitments stay accurately reconciled even when >= 6 other timeline items outrank them.
+    let mut extra_closures: Vec<CrossModalClosureRecord> = Vec::new();
+    for (idx, s) in grounded.iter().enumerate() {
+        if extra_closures.len() >= 16 {
+            break;
+        }
+        if chosen_indices.contains(&idx) || s.linked_nodes.is_empty() {
+            continue;
+        }
+        if crate::kb_context::intel::is_completion_or_cancel_statement(&s.cand.body)
+            || crate::kb_context::intel::is_completion_or_cancel_statement(&s.cand.title)
+        {
+            extra_closures.push(CrossModalClosureRecord {
+                id: s.cand.id.clone(),
+                title: s.cand.title.clone(),
+                body: s.cand.body.clone(),
+                occurred_date: s.cand.occurred_date.clone(),
+                occurred_ms: s.cand.occurred_ms,
+                person_ids: s.cand.person_ids.clone(),
+            });
+        }
+    }
+
     links.retain(|l| chosen_ids.contains(&l.item_a_id) && chosen_ids.contains(&l.item_b_id));
     links.truncate(8);
 
@@ -863,5 +1568,6 @@ pub(crate) fn fuse_cross_modal_evidence_scoped(
         items,
         links,
         raw_intel_meta,
+        extra_closures,
     }
 }

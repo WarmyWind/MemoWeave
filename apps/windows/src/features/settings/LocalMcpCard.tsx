@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, Plug, ShieldCheck } from 'lucide-react';
+import { Check, Copy, Plug, ShieldCheck, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   getLocalMcpStatus,
@@ -11,37 +11,118 @@ import { UiSwitch } from '../../components/ui/Switch';
 import { subscribeStateChange } from '../../lib/useEventSync';
 import './local-mcp-card.css';
 
+export type McpClientFormat = 'json' | 'codex' | 'hermes' | 'doctor';
+
+export const MCP_CLIENT_TABS: readonly { id: McpClientFormat; label: string; copyLabel: string }[] = [
+  { id: 'json', label: 'Claude / Cursor / Antigravity', copyLabel: 'MCP JSON 配置' },
+  { id: 'codex', label: 'Codex CLI', copyLabel: 'Codex TOML 配置' },
+  { id: 'hermes', label: 'Hermes', copyLabel: 'Hermes YAML 配置' },
+  { id: 'doctor', label: '连接自检', copyLabel: 'MCP 自检命令' },
+];
+
+const CAPABILITY_LABELS: Record<string, { label: string; title: string }> = {
+  tools: { label: '受控工具', title: '受控读写与记忆查询工具（遵守安全审批与急停）' },
+  resources: { label: '记忆资源 (5)', title: '5 项只读记忆、时间线与周报资源 URI（含 memoweave://kb/weekly-briefing）' },
+  prompts: {
+    label: '工作流提示词 (5)',
+    title: '内置 5 项 MCP Prompts：daily_review、commitment_audit、decision_evolution、project_briefing、meeting_prep',
+  },
+  health: { label: '健康探针', title: '本机 127.0.0.1 状态与配额健康检查' },
+};
+
 export function formatLocalMcpBindAddress(bindUrl?: string): string {
   if (!bindUrl) return '127.0.0.1';
   return bindUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 }
 
-export function buildLocalMcpConfigSnippet(discoveryPath: string): string {
+export function resolveLocalMcpPaths(
+  discoveryPath: string,
+  opts?: { pythonPath?: string; mcpScriptPath?: string },
+): { command: string; scriptPath: string; discoveryPath: string } {
   const cleanPath = discoveryPath.trim() || 'local-mcp-bridge.json';
+  const livePy = opts?.pythonPath?.trim();
+  const liveScript = opts?.mcpScriptPath?.trim();
   const localAppDataMatch = cleanPath.match(/^(.*\\AppData\\Local)\\/i);
-  const command = localAppDataMatch
-    ? `${localAppDataMatch[1]}\\织记\\local-runtime\\python\\python.exe`
-    : 'python';
-  const scriptPath = localAppDataMatch
-    ? `${localAppDataMatch[1]}\\织记\\local-runtime\\workers\\execution\\memoweave_mcp.py`
-    : 'memoweave_mcp.py';
+  const command =
+    livePy ||
+    (localAppDataMatch
+      ? `${localAppDataMatch[1]}\\织记\\local-runtime\\python\\python.exe`
+      : 'python');
+  const scriptPath =
+    liveScript ||
+    (localAppDataMatch
+      ? `${localAppDataMatch[1]}\\织记\\local-runtime\\workers\\execution\\memoweave_mcp.py`
+      : 'memoweave_mcp.py');
+  return { command, scriptPath, discoveryPath: cleanPath };
+}
+
+export function buildLocalMcpConfigSnippet(
+  discoveryPath: string,
+  opts?: { pythonPath?: string; mcpScriptPath?: string },
+): string {
+  const { command, scriptPath, discoveryPath: cleanPath } = resolveLocalMcpPaths(discoveryPath, opts);
   return JSON.stringify(
     {
       mcpServers: {
         memoweave: {
           command,
           args: [
+            '-B',
             scriptPath,
             '--local-instance',
             '--discovery-file',
             cleanPath,
           ],
+          env: {
+            PYTHONDONTWRITEBYTECODE: '1',
+          },
         },
       },
     },
     null,
     2,
   );
+}
+
+export function buildLocalMcpClientSnippet(
+  format: McpClientFormat,
+  status: Pick<LocalMcpStatus, 'discovery_path' | 'python_path' | 'mcp_script_path'>,
+): string {
+  const { command, scriptPath, discoveryPath: cleanPath } = resolveLocalMcpPaths(
+    status.discovery_path,
+    { pythonPath: status.python_path, mcpScriptPath: status.mcp_script_path },
+  );
+  if (format === 'json') {
+    return buildLocalMcpConfigSnippet(cleanPath, {
+      pythonPath: status.python_path,
+      mcpScriptPath: status.mcp_script_path,
+    });
+  }
+  const args = ['-B', scriptPath, '--local-instance', '--discovery-file', cleanPath];
+  if (format === 'codex') {
+    const escapedArgs = args.map(a => JSON.stringify(a)).join(', ');
+    return [
+      '[mcp_servers.memoweave]',
+      `command = ${JSON.stringify(command)}`,
+      `args = [${escapedArgs}]`,
+      '',
+      '[mcp_servers.memoweave.env]',
+      'PYTHONDONTWRITEBYTECODE = "1"',
+    ].join('\n');
+  }
+  if (format === 'hermes') {
+    return [
+      'mcp_servers:',
+      '  memoweave:',
+      `    command: ${JSON.stringify(command)}`,
+      '    args:',
+      ...args.map(a => `      - ${JSON.stringify(a)}`),
+      '    env:',
+      '      PYTHONDONTWRITEBYTECODE: "1"',
+    ].join('\n');
+  }
+  const psQuote = (val: string) => `'${val.replace(/'/g, "''")}'`;
+  return `& ${psQuote(command)} -B ${psQuote(scriptPath)} --doctor --discovery-file ${psQuote(cleanPath)}`;
 }
 
 export interface LocalMcpCardProps {
@@ -58,6 +139,7 @@ export function LocalMcpCard({
   const [status, setStatus] = useState<LocalMcpStatus | null>(initialStatus);
   const [loading, setLoading] = useState(false);
   const [toggling, setToggling] = useState(false);
+  const [clientFormat, setClientFormat] = useState<McpClientFormat>('json');
   const [copied, setCopied] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [error, setError] = useState('');
@@ -123,13 +205,14 @@ export function LocalMcpCard({
 
   async function handleCopySnippet() {
     if (!status?.discovery_path) return;
-    const snippet = buildLocalMcpConfigSnippet(status.discovery_path);
+    const snippet = buildLocalMcpClientSnippet(clientFormat, status);
+    const activeTab = MCP_CLIENT_TABS.find(t => t.id === clientFormat);
     try {
       await navigator.clipboard.writeText(snippet);
       setCopied(true);
       window.clearTimeout(copiedTimer.current);
       copiedTimer.current = window.setTimeout(() => setCopied(false), 2200);
-      toast.success('已复制 MCP 接入配置（JSON）');
+      toast.success(`已复制 ${activeTab?.copyLabel ?? 'MCP 接入配置'}`);
     } catch {
       toast.error('无法访问系统剪贴板，请展开下方预览手动复制。');
     }
@@ -151,7 +234,9 @@ export function LocalMcpCard({
   const enabled = Boolean(status?.enabled);
   const running = Boolean(status?.enabled && status?.running);
   const bindAddress = formatLocalMcpBindAddress(status?.bind_url);
-  const snippet = status?.discovery_path ? buildLocalMcpConfigSnippet(status.discovery_path) : '';
+  const snippet = status?.discovery_path ? buildLocalMcpClientSnippet(clientFormat, status) : '';
+  const liveCapabilities = (status?.capabilities?.length ? status.capabilities : ['tools', 'resources', 'prompts', 'health'])
+    .filter(c => c in CAPABILITY_LABELS);
 
   return (
     <section
@@ -234,6 +319,40 @@ export function LocalMcpCard({
                   {status.token_hint || '已生成独立随机令牌（仅发现文件可见）'}
                 </code>
               </div>
+              {liveCapabilities.length > 0 && (
+                <div className="local-mcp-meta-row">
+                  <span className="local-mcp-meta-label">协议能力</span>
+                  <div className="local-mcp-cap-pills" data-testid="local-mcp-capabilities">
+                    {liveCapabilities.map(cap => {
+                      const info = CAPABILITY_LABELS[cap];
+                      return (
+                        <span key={cap} className={`local-mcp-cap-pill${cap === 'prompts' ? ' is-accent' : ''}`} title={info.title}>
+                          {cap === 'prompts' && <Sparkles size={10.5} strokeWidth={2} aria-hidden="true" />}
+                          <span>{info.label}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="local-mcp-client-bar">
+              <div className="local-mcp-client-tabs" role="tablist" aria-label="外部 MCP 客户端配置格式" data-testid="local-mcp-client-tabs">
+                {MCP_CLIENT_TABS.map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={clientFormat === tab.id}
+                    className={`local-mcp-client-tab${clientFormat === tab.id ? ' is-active' : ''}`}
+                    data-testid={`local-mcp-tab-${tab.id}`}
+                    onClick={() => { setClientFormat(tab.id); setCopied(false); }}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="local-mcp-actions-row">
@@ -248,14 +367,14 @@ export function LocalMcpCard({
                 onClick={() => void handleCopySnippet()}
               >
                 {copied ? <Check size={13.5} strokeWidth={2.2} aria-hidden="true" /> : <Copy size={13.5} strokeWidth={1.9} aria-hidden="true" />}
-                <span>{copied ? '已复制配置' : '复制 MCP 接入配置'}</span>
+                <span>{copied ? '已复制配置' : clientFormat === 'json' ? '复制 MCP 接入配置' : `复制 ${MCP_CLIENT_TABS.find(t => t.id === clientFormat)?.copyLabel}`}</span>
               </button>
             </div>
 
             {snippet && (
               <details className="settings-disclosure local-mcp-disclosure">
                 <summary>查看 MCP 客户端配置预览（memoweave_mcp.py --local-instance）</summary>
-                <pre className="local-mcp-snippet">{snippet}</pre>
+                <pre className="local-mcp-snippet" data-testid="local-mcp-snippet">{snippet}</pre>
               </details>
             )}
           </div>

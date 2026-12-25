@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Moon,
   Pin,
+  Plug,
   Radio,
   Search,
   Settings,
@@ -80,6 +81,8 @@ type Props = {
   onNewChat?: () => void;
   onSelectChatSession?: (session: SavedChatSession) => void;
   onOpenTimelineDate?: (date: string) => void;
+  onOpenCommitments?: () => void;
+  onOpenWeeklyBriefing?: () => void;
   onOpenPeople?: () => void;
   onOpenTasksDrawer?: () => void;
   onOpenSettingsTarget?: (target: SettingsTarget) => void;
@@ -168,6 +171,9 @@ function ActionIcon({ id, effectiveTheme }: { id: CommandActionId; effectiveThem
     case 'open_graph': return <Share2 {...p} />;
     case 'open_timeline':
     case 'open_timeline_today': return <Calendar {...p} />;
+    case 'open_commitments': return <Clock {...p} />;
+    case 'open_weekly_briefing': return <Sparkles {...p} />;
+    case 'open_local_mcp': return <Plug {...p} />;
     case 'open_people': return <Users {...p} />;
     case 'open_tasks': return <CheckSquare {...p} />;
     case 'open_watched_folders': return <FolderOpen {...p} />;
@@ -209,6 +215,8 @@ export function QuickSearchModal({
   onNewChat,
   onSelectChatSession,
   onOpenTimelineDate,
+  onOpenCommitments,
+  onOpenWeeklyBriefing,
   onOpenPeople,
   onOpenTasksDrawer,
   onOpenSettingsTarget,
@@ -319,6 +327,23 @@ export function QuickSearchModal({
         closeWithRestore(false);
         return;
       }
+      case 'open_commitments':
+        onOpenCommitments?.();
+        closeWithRestore(false);
+        return;
+      case 'open_weekly_briefing':
+        onOpenWeeklyBriefing?.();
+        closeWithRestore(false);
+        return;
+      case 'open_local_mcp':
+        if (onOpenSettingsTarget) {
+          logRecent({ id: 'settings:local_mcp', kind: 'settings', label: '外部代理 MCP 接入', subtitle: '进阶与开发者选项', targetId: 'local_mcp' });
+          onOpenSettingsTarget('local_mcp');
+        } else {
+          onOpenMemorySettings();
+        }
+        closeWithRestore(false);
+        return;
       case 'open_people':
         onOpenPeople?.();
         closeWithRestore(false);
@@ -360,6 +385,8 @@ export function QuickSearchModal({
     onOpenSettingsTarget,
     onOpenTasksDrawer,
     onOpenTimelineDate,
+    onOpenCommitments,
+    onOpenWeeklyBriefing,
     onStartFolderImport,
     onToggleCapture,
     onOpenShortcuts,

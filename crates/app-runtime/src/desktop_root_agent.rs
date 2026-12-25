@@ -1169,9 +1169,13 @@ pub(crate) fn build_reauth_launch_spec(
         let dir_str = dir.to_string_lossy();
         let safe = !dir_str.is_empty()
             && !dir_str.starts_with("\\\\")
-            && !dir_str
-                .chars()
-                .any(|c| matches!(c, '\'' | '"' | ';' | '`' | '$' | '\n' | '\r' | '|'));
+            && !dir_str.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\'' | '"' | ';' | '`' | '$' | '|' | '\u{2018}'..='\u{201F}'
+                    )
+            });
         if safe {
             format!("$env:PATH = '{dir_str};' + $env:PATH; {command}")
         } else {
@@ -1248,9 +1252,22 @@ mod tests {
         assert_eq!(pi.powershell_args[1], "-Command");
         assert!(pi.powershell_args[2].contains(r"$env:PATH = 'D:\MemoWeave\pi-runtime;' + $env:PATH; pi auth login google-ai-ultra"));
 
-        // Unsafe characters in node_dir are safely ignored rather than interpolated.
-        let pi_unsafe = build_reauth_launch_spec("pi", Some(Path::new(r"D:\bad';calc"))).unwrap();
-        assert_eq!(pi_unsafe.powershell_args[2], "pi auth login google-ai-ultra");
+        // Unsafe characters in node_dir (including PowerShell Unicode smart quotes) are safely ignored rather than interpolated.
+        for bad_path in [
+            r"D:\bad';calc",
+            "D:\\bad\u{2018};calc",
+            "D:\\bad\u{2019};calc",
+            "D:\\bad\u{201B};calc",
+            "D:\\bad\u{201C};calc",
+            "D:\\bad\u{201D};calc",
+        ] {
+            let pi_unsafe = build_reauth_launch_spec("pi", Some(Path::new(bad_path))).unwrap();
+            assert_eq!(
+                pi_unsafe.powershell_args[2],
+                "pi auth login google-ai-ultra",
+                "unsafe path {bad_path:?} must not be interpolated into PowerShell command"
+            );
+        }
 
         for (id, expected) in [
             ("hermes", "hermes login"),

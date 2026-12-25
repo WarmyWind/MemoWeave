@@ -103,6 +103,9 @@ impl DesktopAudio {
         }
         self.save_proactive_config(&cfg);
         self.proactive_disarmed_session.store(false, Ordering::Release);
+        if let Ok(mut backoff) = self.proactive_backoff.lock() {
+            backoff.reset();
+        }
         let sched_allowed = self.schedule_allowed.load(Ordering::Acquire)
             && self.perception.get().is_none_or(|p| {
                 crate::perception_policy::evaluate_schedule(
@@ -183,7 +186,77 @@ impl DesktopAudio {
             }
         }
     }
-    /// Automatically arms Proactive Audio Perception on cold start / readiness when enabled.
+    /// 24x7 office resilience supervisor invoked on every `PerceptionWatcher` tick:
+    /// 1. Detects Windows S3/S4 sleep/hibernate wake jumps (`>= 30s` wall vs monotonic drift),
+    ///    flushing stale `PerceptionCoalescer` sessions, resetting reconnect backoff, trimming
+    ///    idle SQLite resources, and recycling active proactive mic streams for a fresh `ClockAnchor`.
+    /// 2. Recycles `CaptureHealth::Stalled` proactive mic streams (e.g. frozen USB/BT driver
+    ///    after Modern Standby) and rotates 12h-old proactive streams during idle standby.
+    /// 3. Runs non-blocking 5-minute periodic `Storage::trim_idle_resources()`.
+    pub(crate) fn supervise_resilience(&self) {
+        let wake_jump = self
+            .wake_drift
+            .lock()
+            .ok()
+            .is_some_and(|mut d| d.observe_now());
+        if wake_jump {
+            self.handle_wake_jump();
+        }
+
+        let session_ready = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.signals.allowed());
+        let should_recycle = self.running.lock().ok().is_some_and(|mut rows| {
+            rows.get_mut(&key(AudioInputKind::Microphone)).is_some_and(|r| {
+                if !r.choice.proactive || r.desired != DesiredState::Active {
+                    return false;
+                }
+                let obs = r.control.poll();
+                if obs.input_stopped {
+                    return false;
+                }
+                let stalled = session_ready && obs.health == CaptureHealth::Stalled;
+                let anchor_aged_idle = r.started_at.elapsed()
+                    >= Duration::from_secs(MAX_CLOCK_ANCHOR_AGE_SECS)
+                    && r.progress.proactive_phase.load(Ordering::Acquire)
+                        == PROACTIVE_PHASE_STANDBY;
+                wake_jump || stalled || anchor_aged_idle
+            })
+        });
+        if should_recycle {
+            let _ = self.stop_internal(AudioInputKind::Microphone, false);
+        }
+
+        let due_trim = self.last_idle_trim_at.lock().ok().is_some_and(|mut last| {
+            if last.elapsed() >= IDLE_RESOURCE_TRIM_INTERVAL {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        });
+        if due_trim {
+            let _ = self.profile.storage().trim_idle_resources();
+        }
+    }
+
+    pub(crate) fn handle_wake_jump(&self) {
+        if let Some(c) = self.coalescer.get() {
+            c.flush_audio();
+            c.flush_screen();
+        }
+        if let Ok(mut backoff) = self.proactive_backoff.lock() {
+            backoff.reset();
+        }
+        if let Ok(mut last) = self.last_idle_trim_at.lock() {
+            *last = Instant::now();
+        }
+        let _ = self.profile.storage().trim_idle_resources();
+    }
+
+    /// Automatically arms Proactive Audio Perception on cold start / readiness when enabled,
+    /// using bounded exponential backoff (`2s -> 4s -> 8s -> 15s -> 30s`) on device/wake failures.
     pub fn try_auto_arm_proactive(&self) {
         if self.proactive_disarmed_session.load(Ordering::Acquire)
             || !self.schedule_allowed.load(Ordering::Acquire)
@@ -201,17 +274,39 @@ impl DesktopAudio {
         {
             return;
         }
-        let already_active_or_paused = self.running.lock().ok().is_some_and(|mut rows| {
-            rows.get_mut(&key(AudioInputKind::Microphone)).is_some_and(|r| {
-                let obs = r.control.poll();
-                !obs.input_stopped || r.desired == DesiredState::Paused
-            })
-        });
-        if already_active_or_paused {
+        let can_try = self
+            .proactive_backoff
+            .lock()
+            .ok()
+            .is_none_or(|b| b.can_attempt(Instant::now()));
+        if !can_try {
             return;
         }
-        let Ok(Some(choice)) = self.resolve_proactive_choice(cfg.preferred_label.as_deref()) else {
+        let already_active_or_busy = self.running.lock().ok().is_some_and(|mut rows| {
+            rows.get_mut(&key(AudioInputKind::Microphone)).is_some_and(|r| {
+                let obs = r.control.poll();
+                if r.sink.as_ref().is_some_and(|s| s.is_finished())
+                    && let Some(w) = r.sink.take()
+                {
+                    let _ = w.join();
+                }
+                !obs.input_stopped
+                    || r.desired == DesiredState::Paused
+                    || r.sink.is_some()
+                    || !r.capture_stop.load(Ordering::Acquire)
+            })
+        });
+        if already_active_or_busy {
             return;
+        }
+        let choice = match self.resolve_proactive_choice(cfg.preferred_label.as_deref()) {
+            Ok(Some(c)) => c,
+            Ok(None) | Err(_) => {
+                if let Ok(mut b) = self.proactive_backoff.lock() {
+                    b.record_failure(Instant::now());
+                }
+                return;
+            }
         };
         if cfg.preferred_label.is_none() {
             cfg.preferred_label = Some(choice.option.label.clone());
@@ -220,7 +315,18 @@ impl DesktopAudio {
         let Ok(stamp) = self.profile.policy().cache_stamp() else {
             return;
         };
-        let _ = self.start_choice(choice, stamp.epochs.policy, None);
+        match self.start_choice(choice, stamp.epochs.policy, None) {
+            Ok(_) => {
+                if let Ok(mut b) = self.proactive_backoff.lock() {
+                    b.record_success();
+                }
+            }
+            Err(_) => {
+                if let Ok(mut b) = self.proactive_backoff.lock() {
+                    b.record_failure(Instant::now());
+                }
+            }
+        }
     }
     pub fn set_speaker_voice(&self, service: Arc<crate::speaker_voice::SpeakerVoice>) -> Result<(), UiError> {
         self.speaker_voice.set(service).map_err(|_| failed())

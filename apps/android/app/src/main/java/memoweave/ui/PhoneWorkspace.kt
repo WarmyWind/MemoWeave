@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import memoweave.capture.*
 import memoweave.sync.MobileKbRepository
@@ -87,6 +88,7 @@ fun PhoneWorkspace(
     startEnabled: Boolean = status.cacheReady,
 ) {
     val colors = MemoWeaveTheme.colors
+    val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val sync by PhoneSyncView.state.collectAsState()
     val themeMode by AppThemeController.mode.collectAsState()
@@ -99,6 +101,19 @@ fun PhoneWorkspace(
     var showChatConnectionSheet by remember { mutableStateOf(false) }
     var showChatCalendar by rememberSaveable { mutableStateOf(false) }
     var leaseExpiryTick by remember { mutableLongStateOf(0L) }
+    var timelineScrollToTopTick by remember { mutableIntStateOf(0) }
+    var graphScrollToTopTick by remember { mutableIntStateOf(0) }
+    val triggerQuickBookmark: (Long) -> Unit = { offsetMs ->
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                VoiceBookmarkRepository.addAndSync(
+                    context = context,
+                    offsetMs = offsetMs,
+                    category = VoiceBookmarkCategory.HIGHLIGHT.key,
+                )
+            }
+        }
+    }
 
     // Cold-restart LAN auto-probe: if paired and not yet verified this process, silently probe & hydrate
     // so the top-right status dot immediately turns green when Desktop is online (`GTFUNC-R16-16`).
@@ -291,7 +306,9 @@ fun PhoneWorkspace(
                     ) {
                         NavigationBarItem(
                             selected = tab == 0,
-                            onClick = { onTab(0) },
+                            onClick = {
+                                if (tab == 0) timelineScrollToTopTick++ else onTab(0)
+                            },
                             icon = {
                                 Icon(
                                     MemoWeaveIcons.Timeline,
@@ -310,7 +327,9 @@ fun PhoneWorkspace(
                         )
                         NavigationBarItem(
                             selected = tab == 1,
-                            onClick = { onTab(1) },
+                            onClick = {
+                                if (tab == 1) graphScrollToTopTick++ else onTab(1)
+                            },
                             icon = {
                                 Icon(
                                     MemoWeaveIcons.Graph,
@@ -486,6 +505,7 @@ fun PhoneWorkspace(
                                 onToggleProactive = onToggleProactive,
                                 onSnoozeToday = onSnoozeToday,
                                 onResumeSnooze = onResumeSnooze,
+                                scrollToTopTick = timelineScrollToTopTick,
                             )
                         }
                         1 -> {
@@ -496,11 +516,13 @@ fun PhoneWorkspace(
                                 onStop = onStop,
                                 onSnoozeToday = onSnoozeToday,
                                 onResumeSnooze = onResumeSnooze,
+                                onQuickBookmark = triggerQuickBookmark,
                             )
                             MobileGraphPanel(
                                 context = context,
                                 selectedDate = date,
                                 modifier = Modifier.weight(1f),
+                                scrollToTopTick = graphScrollToTopTick,
                             )
                         }
                         else -> {
@@ -511,6 +533,7 @@ fun PhoneWorkspace(
                                 onStop = onStop,
                                 onSnoozeToday = onSnoozeToday,
                                 onResumeSnooze = onResumeSnooze,
+                                onQuickBookmark = triggerQuickBookmark,
                             )
                             QuestionDraftPanel(
                                 context = context,

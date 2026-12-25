@@ -210,6 +210,9 @@ impl AppControlRegistry {
             ("memoweave_capture_and_perception", "start_audio") => {
                 "开启麦克风或系统音频采集涉及隐私权限，需由用户显式确认。".into()
             }
+            ("memoweave_capture_and_perception", "mic_self_check") => {
+                "执行麦克风自检将短暂打开并检测音频输入设备，涉及麦克风隐私权限，需由用户显式确认。".into()
+            }
             ("memoweave_capture_and_perception", "start_screen") => {
                 "开启窗口屏幕采集涉及屏幕内容权限，需由用户显式确认。".into()
             }

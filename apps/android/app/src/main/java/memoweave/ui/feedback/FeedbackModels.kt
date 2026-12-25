@@ -189,8 +189,8 @@ fun submitFeedbackToEndpoint(
                 ?: "提交失败（HTTP $code）"
             DirectFeedbackResult(ok = false, error = errMsg)
         }
-    } catch (e: Exception) {
-        DirectFeedbackResult(ok = false, error = "网络请求失败：${e.message ?: "请稍后重试"}")
+    } catch (_: Exception) {
+        DirectFeedbackResult(ok = false, error = "网络连接暂时不稳定，请稍后重试")
     } finally {
         conn.disconnect()
     }

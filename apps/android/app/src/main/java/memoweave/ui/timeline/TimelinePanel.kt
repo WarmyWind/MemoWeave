@@ -50,6 +50,8 @@ import memoweave.syncwire.TimelineDay
 import memoweave.ui.CompactRecordingBar
 import memoweave.ui.LocalSearchDocument
 import memoweave.ui.LocalSearchScope
+import memoweave.ui.OfflineProjectFilter
+import memoweave.ui.OfflineProjectFilterStrip
 import memoweave.ui.SyncQueueStatusBanner
 import memoweave.ui.TimelineLocalSearchBar
 import memoweave.ui.chat.MobileChatRepository
@@ -86,6 +88,7 @@ fun TimelinePanel(
     onToggleProactive: ((Boolean) -> Unit)? = null,
     onSnoozeToday: (() -> Unit)? = null,
     onResumeSnooze: (() -> Unit)? = null,
+    scrollToTopTick: Int = 0,
 ) {
     val zone = remember { ZoneId.systemDefault() }
     val colors = MemoWeaveTheme.colors
@@ -123,6 +126,7 @@ fun TimelinePanel(
     var searchQuery by remember { mutableStateOf("") }
     var searchScope by remember { mutableStateOf(LocalSearchScope.ALL) }
     var activeFilter by remember { mutableStateOf(TimelineFilter.ALL) }
+    var selectedProjectKey by remember { mutableStateOf<String?>(null) }
     var openTodosFocusMode by remember { mutableStateOf(false) }
     var openTodosIncludeCompleted by remember { mutableStateOf(false) }
     var activeGraphDetailNode by remember { mutableStateOf<MobileKbNode?>(null) }
@@ -156,6 +160,12 @@ fun TimelinePanel(
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 8 }
     }
 
+    LaunchedEffect(scrollToTopTick) {
+        if (scrollToTopTick > 0) {
+            listState.animateScrollToItem(0)
+        }
+    }
+
     LaunchedEffect(calendarOpen, editorOpen, detailTarget, activeVoiceBookmark, smartArchiveOpen, activeGraphDetailNode, editingGraphNode) {
         if (calendarOpen || editorOpen || detailTarget != null || activeVoiceBookmark != null || smartArchiveOpen || activeGraphDetailNode != null || editingGraphNode != null) {
             userPullRefreshing = false
@@ -166,6 +176,14 @@ fun TimelinePanel(
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+        }
+    }
+
+    fun shareFormattedPayload(payload: FormattedSharePayload) {
+        if (!launchAndroidShareSheet(context, payload)) {
+            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cb?.setPrimaryClip(ClipData.newPlainText(payload.subject, payload.text))
+            showToast("未能打开系统分享，已复制到剪贴板")
         }
     }
 
@@ -516,6 +534,7 @@ fun TimelinePanel(
             onConvertToTodo = { title, body ->
                 editingItem = null; prefillTitle = title; prefillBody = body; prefillEntryType = "todo"; editorOpen = true
             },
+            onSharePayload = ::shareFormattedPayload,
             onDismiss = { detailTarget = null },
             speakerClaims = speakerClaimState.claims,
             onClaimSpeaker = { sourceId, personName, enrollVoiceprint ->
@@ -637,6 +656,7 @@ fun TimelinePanel(
                     }
                 }
             },
+            onSharePayload = ::shareFormattedPayload,
             onDismiss = { activeVoiceBookmark = null },
         )
     }
@@ -645,6 +665,12 @@ fun TimelinePanel(
     val searching = searchTokens.isNotEmpty()
     val effectiveScope = if (searchExpanded || searching) searchScope else LocalSearchScope.ALL
     val dateKey = selected.toString()
+    val topProjects = remember(kbState.timelineEntries, kbState.nodes) {
+        OfflineProjectFilter.extractTopSyncedProjects(kbState.timelineEntries, kbState.nodes)
+    }
+    val activeProject = remember(topProjects, selectedProjectKey) {
+        topProjects.firstOrNull { it.key == selectedProjectKey }
+    }
     val openTodoFocusState = remember(kbState.timelineEntries, today) {
         resolveOpenTodoFocusView(kbState.timelineEntries, today.toString())
     }
@@ -652,6 +678,7 @@ fun TimelinePanel(
         kbState.timelineEntries,
         dateKey,
         activeFilter,
+        activeProject,
         openTodosFocusMode,
         openTodosIncludeCompleted,
         searchQuery,
@@ -667,8 +694,9 @@ fun TimelinePanel(
                             (openTodosIncludeCompleted || (entry.todo_status != "done" && entry.todo_status != "completed"))
                     }
                     else -> {
-                        (searching || activeFilter == TimelineFilter.ARCHIVED || entry.occurred_date == dateKey) &&
-                            entry.matchesFilter(activeFilter, "")
+                        (searching || activeProject != null || activeFilter == TimelineFilter.ARCHIVED || entry.occurred_date == dateKey) &&
+                            entry.matchesFilter(activeFilter, "") &&
+                            OfflineProjectFilter.itemMatchesProject(entry, activeProject)
                     }
                 }
                 matchesScope
@@ -697,7 +725,7 @@ fun TimelinePanel(
                     .thenByDescending { it.first.occurred_date }
                     .thenByDescending { it.first.occurred_time },
             )
-        } else if (openTodosFocusMode && activeFilter == TimelineFilter.TODO) {
+        } else if ((openTodosFocusMode && activeFilter == TimelineFilter.TODO) || activeProject != null) {
             matched.sortedWith(
                 compareByDescending<Pair<MobileTimelineItem, memoweave.ui.LocalSearchMatch>> { it.first.occurred_date }
                     .thenByDescending { it.first.occurred_time },
@@ -712,8 +740,8 @@ fun TimelinePanel(
     }
     val dayKbEntries = remember(dayKbMatched) { dayKbMatched.map { it.first } }
     val archivedTimelineCount = remember(kbState.timelineEntries) { kbState.timelineEntries.count { it.archived } }
-    val desktopEventsMatched = remember(timeline, cachedDesktopSnapshots, day, activeFilter, searchQuery, effectiveScope, dayKbEntries) {
-        if (activeFilter == TimelineFilter.ARCHIVED || activeFilter == TimelineFilter.AUDIO || activeFilter == TimelineFilter.TODO || activeFilter == TimelineFilter.MANUAL) {
+    val desktopEventsMatched = remember(timeline, cachedDesktopSnapshots, day, activeFilter, activeProject, searchQuery, effectiveScope, dayKbEntries) {
+        if (activeProject != null || activeFilter == TimelineFilter.ARCHIVED || activeFilter == TimelineFilter.AUDIO || activeFilter == TimelineFilter.TODO || activeFilter == TimelineFilter.MANUAL) {
             emptyList()
         } else {
             val rawEvents = if (searching) {
@@ -737,11 +765,14 @@ fun TimelinePanel(
             }
         }
     }
-    val desktopTasks = remember(mobileWork, activeFilter, openTodosFocusMode, openTodosIncludeCompleted, desktopTaskOverrides, searchQuery, effectiveScope) {
+    val desktopTasks = remember(mobileWork, activeFilter, activeProject, openTodosFocusMode, openTodosIncludeCompleted, desktopTaskOverrides, searchQuery, effectiveScope) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.TODO && activeFilter != TimelineFilter.DESKTOP) {
             emptyList()
         } else {
             mobileWork?.takeIf { it.owner_ready }?.tasks.orEmpty().filter { t ->
+                if (!OfflineProjectFilter.textMatchesProject(t.title, activeProject)) {
+                    return@filter false
+                }
                 if (openTodosFocusMode && activeFilter == TimelineFilter.TODO && !openTodosIncludeCompleted && !searching) {
                     val isDone = desktopTaskOverrides[t.id] ?: (t.state == "completed" || t.state == "done")
                     if (isDone) return@filter false
@@ -758,8 +789,8 @@ fun TimelinePanel(
             }
         }
     }
-    val visibleAudioMatched = remember(rows, loadedDay, selected, activeFilter, searchQuery, effectiveScope, speakerClaimState, offlineDraftState) {
-        if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO) {
+    val visibleAudioMatched = remember(rows, loadedDay, selected, activeFilter, activeProject, searchQuery, effectiveScope, speakerClaimState, offlineDraftState) {
+        if (activeProject != null || (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO)) {
             emptyList()
         } else {
             rows.mapNotNull { row ->
@@ -786,14 +817,15 @@ fun TimelinePanel(
     val attachedDraftClipIds = remember(visibleAudioMatched) {
         visibleAudioMatched.mapNotNull { it.second?.clipId }.toSet()
     }
-    val standaloneDraftsMatched = remember(offlineDraftState, dateKey, searching, activeFilter, searchQuery, effectiveScope, attachedDraftClipIds) {
+    val standaloneDraftsMatched = remember(offlineDraftState, dateKey, searching, activeFilter, activeProject, searchQuery, effectiveScope, attachedDraftClipIds) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO) {
             emptyList()
         } else {
             offlineDraftState.drafts.values
                 .asSequence()
                 .filter { it.clipId !in attachedDraftClipIds }
-                .filter { searching || it.occurredDate == dateKey }
+                .filter { searching || activeProject != null || it.occurredDate == dateKey }
+                .filter { draft -> OfflineProjectFilter.textMatchesProject(draft.draftText, activeProject) }
                 .sortedByDescending { it.updatedAtMs }
                 .mapNotNull { draft ->
                     val m = matchLocalSearchDocument(buildOfflineDraftSearchDocument(draft), searchQuery, effectiveScope)
@@ -802,14 +834,20 @@ fun TimelinePanel(
                 .toList()
         }
     }
-    val visibleBookmarksMatched = remember(allBookmarks, dateKey, searching, activeFilter, searchQuery, effectiveScope) {
+    val visibleBookmarksMatched = remember(allBookmarks, dateKey, searching, activeFilter, activeProject, searchQuery, effectiveScope) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO) {
             emptyList()
         } else {
             allBookmarks
                 .asSequence()
-                .filter { searching || VoiceBookmarkStore.dayKeyOf(it.createdMs, zone) == dateKey }
+                .filter { searching || activeProject != null || VoiceBookmarkStore.dayKeyOf(it.createdMs, zone) == dateKey }
                 .filter { bookmark ->
+                    if (activeProject != null &&
+                        !OfflineProjectFilter.textMatchesProject(bookmark.label, activeProject) &&
+                        !OfflineProjectFilter.textMatchesProject(bookmark.note, activeProject)
+                    ) {
+                        return@filter false
+                    }
                     matchLocalSearchDocument(
                         buildVoiceBookmarkSearchDocument(bookmark),
                         searchQuery,
@@ -976,6 +1014,16 @@ fun TimelinePanel(
                             curating = curating,
                             showSearchInput = false,
                         )
+                    }
+
+                    if (topProjects.isNotEmpty() && !openTodosFocusMode) {
+                        item(key = "project-filter-strip") {
+                            OfflineProjectFilterStrip(
+                                projects = topProjects,
+                                selectedProjectKey = selectedProjectKey,
+                                onSelectProject = { next -> selectedProjectKey = next?.key },
+                            )
+                        }
                     }
 
                     if (!searching && openTodosFocusMode && activeFilter == TimelineFilter.TODO) {
@@ -1237,6 +1285,13 @@ fun TimelinePanel(
                                 actionLabel = offlineEmpty.actionLabel,
                                 action = TimelineEmptyAction.CLEAR_SEARCH,
                             )
+                        } else if (activeProject != null) {
+                            TimelineEmptyStateCopy(
+                                title = "项目「${activeProject.label}」暂无匹配记录",
+                                subtitle = "当前类型筛选下暂无该项目记录，可切回全部项目查看。",
+                                actionLabel = "查看全部项目",
+                                action = TimelineEmptyAction.RESET_FILTER,
+                            )
                         } else {
                             resolveTimelineEmptyState(
                                 activeFilter = activeFilter,
@@ -1322,6 +1377,7 @@ fun TimelinePanel(
                                                 when (emptyCopy.action) {
                                                     TimelineEmptyAction.RESET_FILTER -> {
                                                         activeFilter = TimelineFilter.ALL
+                                                        selectedProjectKey = null
                                                     }
                                                     TimelineEmptyAction.CLEAR_SEARCH -> {
                                                         searchQuery = ""

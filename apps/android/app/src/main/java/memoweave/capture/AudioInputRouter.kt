@@ -51,6 +51,7 @@ data class AudioInputRouteDecision(
     val activeDeviceName: String,
     val useCommunicationDevice: Boolean,
     val fallbackNotice: String? = null,
+    val externalDisconnected: Boolean = false,
 )
 
 data class AudioInputRouteState(
@@ -61,6 +62,7 @@ data class AudioInputRouteState(
     val bluetoothPermissionGranted: Boolean = false,
     val availableExternalDevices: List<AudioInputDeviceDescriptor> = emptyList(),
     val fallbackNotice: String? = null,
+    val externalDisconnected: Boolean = false,
 ) {
     val routeBadgeText: String
         get() = AudioInputRoutingPolicy.formatRouteBadge(activeKind, activeDeviceName)
@@ -152,6 +154,7 @@ object AudioInputRoutingPolicy {
                 activeDeviceName = sanitizeDeviceName(preferredExternal.kind, preferredExternal.displayName),
                 useCommunicationDevice = useComm,
                 fallbackNotice = fallback,
+                externalDisconnected = disconnectedExternal,
             )
         }
 
@@ -171,6 +174,7 @@ object AudioInputRoutingPolicy {
             activeDeviceName = "手机内置麦克风",
             useCommunicationDevice = false,
             fallbackNotice = fallbackNotice,
+            externalDisconnected = disconnectedExternal,
         )
     }
 
@@ -343,6 +347,7 @@ class AudioInputRouterController(
             bluetoothPermissionGranted = bluetoothPermissionGranted,
             availableExternalDevices = externals,
             fallbackNotice = notice,
+            externalDisconnected = decision.externalDisconnected,
         )
         mutableState.value = next
         return next
@@ -476,6 +481,19 @@ class AudioInputRouter(context: Context) {
         }
         if (activeRecorder != null) {
             activeRouteListener?.invoke(updated)
+        }
+    }
+
+    /**
+     * Thread-safely detaches [recorder] BEFORE calling `recorder.release()` during mid-capture
+     * hot-swap so a concurrent `AudioDeviceCallback` on `mainHandler` can never invoke
+     * `setPreferredDevice` on a released `AudioRecord` handle.
+     */
+    fun detachRecorder(recorder: AudioRecord) {
+        synchronized(lock) {
+            if (activeRecorder === recorder) {
+                activeRecorder = null
+            }
         }
     }
 
@@ -688,6 +706,13 @@ class AudioReadRecoveryTracker(
         return tryConsumeRecoveryBudget(nowMs)
     }
 
+    /**
+     * Shares the bounded recovery window with [SilentRouteDisconnectDetector] so a silent-PCM
+     * Bluetooth SCO teardown can trigger hot-swap without ever spin-looping on broken hardware.
+     */
+    fun requestExternalRouteRecovery(nowMs: Long): AudioReadFailureAction =
+        tryConsumeRecoveryBudget(nowMs)
+
     private fun tryConsumeRecoveryBudget(nowMs: Long): AudioReadFailureAction {
         while (recoveryTimestamps.isNotEmpty() && nowMs - recoveryTimestamps.first() > windowMs) {
             recoveryTimestamps.removeFirst()
@@ -703,5 +728,64 @@ class AudioReadRecoveryTracker(
         const val DEFAULT_MAX_RECOVERIES = 2
         const val DEFAULT_WINDOW_MS = 15_000L
         const val DEFAULT_MAX_ZERO_READS = 3
+    }
+}
+
+/**
+ * Pure-JVM testable detector for Android 12-15 OEM HALs where a Bluetooth SCO / BLE headset
+ * disconnect causes `AudioRecord.read()` to keep returning `read == 512` of all-zero PCM frames
+ * instead of `ERROR_DEAD_OBJECT`.
+ *
+ * Armed ONLY when [AudioInputRouter] reports an external disconnect fallback during active capture.
+ * Immediately disarms on any non-zero PCM sample (`peakAbs > 0`) or after [observationWindowMs].
+ * Trips at most once per disconnect after [silentThresholdSamples] (~960ms) of consecutive all-zero
+ * PCM so `CaptureService` proactively hot-swaps onto the phone built-in mic without losing capture.
+ */
+class SilentRouteDisconnectDetector(
+    private val silentThresholdSamples: Long = DEFAULT_SILENT_THRESHOLD_SAMPLES,
+    private val observationWindowMs: Long = DEFAULT_OBSERVATION_WINDOW_MS,
+) {
+    private val lock = Any()
+    private var armedAtMs: Long = -1L
+    private var consecutiveZeroSamples: Long = 0L
+
+    val isArmed: Boolean
+        get() = synchronized(lock) { armedAtMs >= 0L }
+
+    fun armOnExternalDisconnect(nowMs: Long) = synchronized(lock) {
+        armedAtMs = nowMs
+        consecutiveZeroSamples = 0L
+    }
+
+    fun reset() = synchronized(lock) {
+        armedAtMs = -1L
+        consecutiveZeroSamples = 0L
+    }
+
+    fun observeFrame(peakAbs: Int, sampleCount: Int, nowMs: Long): Boolean = synchronized(lock) {
+        if (armedAtMs < 0L) return@synchronized false
+        if (nowMs - armedAtMs > observationWindowMs) {
+            armedAtMs = -1L
+            consecutiveZeroSamples = 0L
+            return@synchronized false
+        }
+        if (peakAbs > 0) {
+            // Live audio is already flowing on the fallback route; no forced rebuild needed.
+            armedAtMs = -1L
+            consecutiveZeroSamples = 0L
+            return@synchronized false
+        }
+        consecutiveZeroSamples += sampleCount.coerceAtLeast(0).toLong()
+        if (consecutiveZeroSamples >= silentThresholdSamples) {
+            armedAtMs = -1L
+            consecutiveZeroSamples = 0L
+            return@synchronized true
+        }
+        false
+    }
+
+    companion object {
+        const val DEFAULT_SILENT_THRESHOLD_SAMPLES = 10_240L // 640 ms @ 16 kHz (20 x 512 frames; completes + 220ms swap under 1000ms hangover)
+        const val DEFAULT_OBSERVATION_WINDOW_MS = 5_000L
     }
 }

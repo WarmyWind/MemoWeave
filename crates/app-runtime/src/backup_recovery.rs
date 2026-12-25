@@ -14,7 +14,8 @@ use memoweave_storage::{
     ProfileKey,
     backup_crypto::{
         BACKUP_MAGIC_BYTES, BundleFile, generate_recovery_key, open_encrypted_archive,
-        validate_bundle_rel_path, validate_recovery_key, write_encrypted_archive,
+        validate_bundle_rel_path, validate_recovery_key, verify_archive_fast_manifest,
+        write_encrypted_archive,
     },
     sqlite_health::verify_sqlite_file,
 };
@@ -37,6 +38,7 @@ const MAX_COMPANION_BYTES: u64 = 32 << 20;
 const MAX_SUBTREE_FILE_BYTES: u64 = 128 << 20;
 const MAX_TOTAL_BUNDLE_BYTES: u64 = 448 << 20;
 const MAX_SUBTREE_DEPTH: usize = 8;
+pub(crate) const DEFAULT_REMOTE_BACKUP_KEEP_COUNT: usize = 10;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BackupMeta {
@@ -536,6 +538,20 @@ impl DesktopRoot {
                 total_bytes: 0,
                 db_integrity_ok: false,
                 error: Some("备份文件不存在或无法读取。".into()),
+            });
+        }
+        // Fast streaming manifest + ciphertext SHA-256 check BEFORE PBKDF2 derivation so
+        // truncated or bit-rotted archives fail in milliseconds without CPU/UI stall.
+        if verify_archive_fast_manifest(archive_path).is_err() {
+            return Ok(EncryptedBackupVerification {
+                valid: false,
+                backup_id: None,
+                created_at_ms: None,
+                app_version: None,
+                file_count: 0,
+                total_bytes: 0,
+                db_integrity_ok: false,
+                error: Some("恢复密钥错误或备份文件已损坏".into()),
             });
         }
         let Ok((header, files)) = open_encrypted_archive(archive_path, recovery_key) else {
@@ -1230,17 +1246,109 @@ impl DesktopRoot {
             .join(tmp_name);
         fs::write(&tmp_path, &bytes)
             .map_err(|_| error("backup_io_error", "无法写入临时下载文件。"))?;
+        let fast_verified = match verify_archive_fast_manifest(&tmp_path) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(error(
+                    "backup_invalid",
+                    "下载的加密备份未通过完整性摘要校验（可能传输截断或损坏），已拒绝覆盖本地文件。",
+                ));
+            }
+        };
         if fs::rename(&tmp_path, &out).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return Err(error("backup_io_error", "无法原子提交下载的备份文件。"));
         }
-        let sha256 = s3_sigv4::sha256_hex(&bytes);
-        Ok((clean_display_path(&out), rp.to_owned(), bytes.len() as u64, sha256))
+        Ok((
+            clean_display_path(&out),
+            rp.to_owned(),
+            fast_verified.archive_bytes,
+            fast_verified.archive_sha256,
+        ))
+    }
+
+    /// Best-effort bounded remote retention rotation after a scheduled upload.
+    /// Lists remote `.mwbackup` archives (newest-first), always protects the newly uploaded
+    /// `newest_backup_id` and newest `keep_latest.max(1)` snapshots, and issues `DELETE` for
+    /// excess older snapshots. Non-fatal if the remote endpoint disallows `DELETE`.
+    pub(crate) fn prune_remote_backups_after_upload(
+        &self,
+        newest_backup_id: &str,
+        keep_latest: usize,
+    ) -> u32 {
+        let effective_keep = keep_latest.max(1);
+        let Ok(items) = self.list_remote_backups_impl() else {
+            return 0;
+        };
+        if items.len() <= effective_keep {
+            return 0;
+        }
+        let cfg = self.load_remote_config();
+        let newest_marker = format!("{newest_backup_id}.mwbackup");
+        let mut kept = 0usize;
+        let mut to_delete = Vec::new();
+        // Always reserve a kept slot for the snapshot we just uploaded, even under clock skew.
+        let newest_present = items
+            .iter()
+            .any(|it| it.name.eq_ignore_ascii_case(&newest_marker) || it.remote_path.contains(newest_backup_id));
+        if newest_present {
+            kept = 1;
+        }
+        for item in &items {
+            if item.name.eq_ignore_ascii_case(&newest_marker)
+                || item.remote_path.contains(newest_backup_id)
+            {
+                continue;
+            }
+            if kept < effective_keep {
+                kept += 1;
+            } else {
+                to_delete.push(item.remote_path.clone());
+            }
+        }
+        let mut deleted = 0u32;
+        for rp in to_delete {
+            let clean_rp = rp.trim().trim_start_matches('/');
+            if clean_rp.is_empty()
+                || clean_rp.contains("..")
+                || !clean_rp.to_ascii_lowercase().ends_with(".mwbackup")
+            {
+                continue;
+            }
+            let delete_url = if cfg.provider_kind == "s3_compatible" {
+                match s3_sigv4::s3_object_url(&cfg.endpoint_url, cfg.bucket.as_deref(), clean_rp) {
+                    Ok(u) => u,
+                    Err(_) => continue,
+                }
+            } else {
+                let base = cfg.endpoint_url.trim().trim_end_matches('/');
+                format!("{base}/{}", s3_sigv4::aws_uri_encode(clean_rp, false))
+            };
+            if let Ok((status, _, _)) =
+                send_remote_signed(&cfg, "DELETE", &delete_url, &[], None, 15_000, 0)
+                && matches!(status, 200 | 202 | 204 | 404)
+            {
+                deleted = deleted.saturating_add(1);
+            }
+        }
+        deleted
     }
 
     pub(crate) fn run_scheduled_remote_backup_if_due(
         &self,
         now_ms_override: Option<i64>,
+    ) -> ScheduledBackupOutcome {
+        self.run_scheduled_remote_backup_with_retention(
+            now_ms_override,
+            DEFAULT_REMOTE_BACKUP_KEEP_COUNT,
+        )
+    }
+
+    pub(crate) fn run_scheduled_remote_backup_with_retention(
+        &self,
+        now_ms_override: Option<i64>,
+        remote_keep_count: usize,
     ) -> ScheduledBackupOutcome {
         let mut cfg = self.load_remote_config();
         if !cfg.enabled || cfg.auto_interval_hours == 0 || cfg.endpoint_url.trim().is_empty() {
@@ -1275,7 +1383,13 @@ impl DesktopRoot {
             return ScheduledBackupOutcome::SkippedUnchanged;
         }
         match self.upload_encrypted_backup_remote_impl(Some(&passphrase)) {
-            Ok(_) => ScheduledBackupOutcome::Uploaded,
+            Ok(uploaded) => {
+                if remote_keep_count > 0 {
+                    let _ =
+                        self.prune_remote_backups_after_upload(&uploaded.backup_id, remote_keep_count);
+                }
+                ScheduledBackupOutcome::Uploaded
+            }
             Err(_) => ScheduledBackupOutcome::Failed,
         }
     }

@@ -1573,18 +1573,273 @@
   background: var(--positive-surface);
   color: var(--positive);
 }
+.tl-pulse-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.tl-pulse-copy-btn:hover {
+  border-color: color-mix(in srgb, var(--accent-fill) 42%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tl-pulse-copy-btn.is-copied {
+  border-color: color-mix(in srgb, var(--positive) 45%, var(--line));
+  background: var(--positive-surface);
+  color: var(--positive);
+}
+
+/* Phase 5: Daily / 7-Day Weekly Briefing Toggle & Rollup Chips */
+.tl-pulse-window-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--control-border) 86%, transparent);
+  background: color-mix(in srgb, var(--surface) 78%, var(--paper));
+  flex-shrink: 0;
+}
+.tl-pulse-window-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.tl-pulse-window-btn:hover:not([aria-pressed="true"]) {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--paper) 70%, transparent);
+}
+.tl-pulse-window-btn[aria-pressed="true"] {
+  background: var(--paper);
+  border-color: color-mix(in srgb, var(--accent-fill) 32%, var(--line));
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px var(--shadow-light);
+}
+:root[data-appearance-mode="dark"] .tl-pulse-window-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent-fill) 20%, var(--paper));
+  border-color: color-mix(in srgb, var(--accent-fill) 42%, rgba(255, 255, 255, 0.12));
+  color: color-mix(in srgb, var(--accent) 82%, #FFFFFF);
+}
+.tl-pulse-range-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tl-pulse-mod-pill.is-summary {
+  cursor: default;
+}
+.tl-pulse-mod-pill.is-summary:hover {
+  border-color: color-mix(in srgb, var(--control-border) 85%, transparent);
+  color: var(--muted);
+}
+.tl-pulse-project-rollups,
+.tl-pulse-commitments {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.tl-pulse-project-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  max-width: 280px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 94%, transparent);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+.tl-pulse-project-chip svg:first-child {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.tl-pulse-project-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-pulse-project-chip-meta {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.tl-pulse-project-chip-badge {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-surface);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+button.tl-pulse-project-chip {
+  cursor: pointer;
+}
+button.tl-pulse-project-chip:hover {
+  border-color: color-mix(in srgb, var(--accent-fill) 45%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tl-pulse-commitment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 300px;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--line) 90%, transparent);
+  background: color-mix(in srgb, var(--paper) 94%, transparent);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+.tl-pulse-commitment-chip.is-overdue {
+  border-color: var(--warning-border);
+  background: color-mix(in srgb, var(--warning-surface) 64%, var(--paper));
+}
+.tl-pulse-commitment-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.tl-pulse-commitment-date {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.tl-pulse-commitment-overdue {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-surface);
+  color: var(--warning);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.tl-pulse-loading-note {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 @media (max-width: 1120px) {
+  .tl-source-chips {
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 16px), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 16px), transparent 100%);
+  }
   .tl-daily-pulse {
-    padding: 8px 14px 9px;
+    padding: 7px 14px;
+    gap: 5px;
+  }
+  .tl-daily-pulse-head {
+    gap: 5px 8px;
+  }
+  .tl-daily-pulse-left {
+    gap: 5px 8px;
+  }
+  .tl-daily-pulse-body {
+    gap: 5px;
+    padding-top: 5px;
+  }
+  .tl-pulse-row {
+    flex-wrap: nowrap;
+  }
+  .tl-pulse-range-pill {
+    font-size: 10.5px;
+    padding: 0 6px;
+  }
+  .tl-pulse-project-rollups,
+  .tl-pulse-commitments,
+  .tl-pulse-entities {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+  .tl-pulse-project-rollups::-webkit-scrollbar,
+  .tl-pulse-commitments::-webkit-scrollbar,
+  .tl-pulse-entities::-webkit-scrollbar {
+    display: none;
+  }
+  .tl-pulse-project-chip,
+  .tl-pulse-commitment-chip,
+  .tl-pulse-entity-chip {
+    flex-shrink: 0;
+  }
+  .tl-pulse-commitment-chip {
+    max-width: 224px;
   }
   .tl-pulse-todo-item {
     max-width: 220px;
   }
 }
+
+/* Phase 5: Crisp keyboard :focus-visible outlines across DailyPulseStrip controls */
+.tl-pulse-window-btn:focus-visible,
+.tl-pulse-mod-pill:focus-visible,
+.tl-pulse-global-pill:focus-visible,
+.tl-pulse-todo-toggle:focus-visible,
+.tl-pulse-copy-btn:focus-visible,
+.tl-pulse-collapse-btn:focus-visible,
+.tl-pulse-entity-chip:focus-visible,
+.tl-pulse-project-chip:focus-visible,
+.tl-pulse-todo-check:focus-visible,
+.tl-pulse-todo-link:focus-visible,
+.tl-pulse-more-btn:focus-visible {
+  outline: 2px solid var(--accent-fill);
+  outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .tl-pulse-window-btn,
   .tl-pulse-mod-pill,
+  .tl-pulse-global-pill,
   .tl-pulse-todo-toggle,
-  .tl-pulse-entity-chip {
+  .tl-pulse-copy-btn,
+  .tl-pulse-entity-chip,
+  .tl-pulse-project-chip {
     transition: none !important;
   }
 }

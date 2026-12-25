@@ -10,6 +10,9 @@ export type CommandActionId =
   | 'toggle_capture'
   | 'open_timeline'
   | 'open_timeline_today'
+  | 'open_commitments'
+  | 'open_weekly_briefing'
+  | 'open_local_mcp'
   | 'open_graph'
   | 'open_people'
   | 'open_tasks'
@@ -126,6 +129,27 @@ export function buildInstantActions(ctx: CommandActionContext): CommandActionIte
       badge: '视图切换',
       keywords: ['时间线', '今日', '今天', '记录', '日报', 'timeline', 'today'],
       pinnedOnEmpty: true,
+    },
+    {
+      id: 'open_commitments',
+      label: '打开待跟进承诺',
+      description: '跨日期聚焦所有尚未收口的待办与承诺，一键追踪进展与原定节点',
+      badge: '第二大脑',
+      keywords: ['待跟进', '承诺', '跨日待办', '待办', '未完成', '逾期', '跟进', 'commitments', 'open', 'overdue', 'todo', 'follow'],
+    },
+    {
+      id: 'open_weekly_briefing',
+      label: '查看近7天工作周报',
+      description: '展开近7天工作脉络、重点项目进展与语音重点，支持一键复制 Markdown 周报',
+      badge: '第二大脑',
+      keywords: ['周报', '近7天', '七天', '工作周报', '简报', '复盘', '总结', 'weekly', 'briefing', 'digest', 'report', '7d'],
+    },
+    {
+      id: 'open_local_mcp',
+      label: '查看外部代理 MCP 接入',
+      description: '前往「设置 → 进阶与开发者选项」管理本机 MCP 桥接及 Claude / Cursor / Codex 配置',
+      badge: '开发者接入',
+      keywords: ['mcp', '外部代理', '桥接', '接入', '开发者', 'claude', 'cursor', 'codex', 'windsurf', 'hermes', 'bridge', 'agent'],
     },
     {
       id: 'open_tasks',

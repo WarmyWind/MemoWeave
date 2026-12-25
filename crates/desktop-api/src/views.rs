@@ -685,6 +685,12 @@ pub enum DesktopView {
         discovery_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        python_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_script_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     KbNodeBacklinks {
         node_id: String,

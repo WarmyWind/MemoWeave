@@ -363,6 +363,7 @@ fun TimelineDetailSheet(
     onAddFollowupNote: (title: String, body: String) -> Unit,
     onDismiss: () -> Unit,
     onConvertToTodo: ((title: String, body: String) -> Unit)? = null,
+    onSharePayload: ((FormattedSharePayload) -> Unit)? = null,
     speakerClaims: Map<String, SpeakerClaimRecord> = emptyMap(),
     onClaimSpeaker: (sourceId: String, personName: String, enrollVoiceprint: Boolean) -> Unit = { _, _, _ -> },
     allNodes: List<MobileKbNode> = emptyList(),
@@ -593,6 +594,39 @@ fun TimelineDetailSheet(
                             Text(if (isDone) "重新打开待办" else "标记为已完成")
                         }
                     }
+                    val sharePayload = remember(item, resolvedSpeaker, linkedGraphNodes) {
+                        MobileShareFormatter.formatKbEntry(
+                            item = item,
+                            speakerLabel = resolvedSpeaker?.label,
+                            linkedNodeLabels = linkedGraphNodes.map { it.label },
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onCopyText(sharePayload.text) },
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(MemoWeaveIcons.Copy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("复制摘要", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (onSharePayload != null) {
+                            OutlinedButton(
+                                onClick = { onSharePayload(sharePayload) },
+                                modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colors.brandBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                            ) {
+                                Icon(MemoWeaveIcons.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("分享", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = { onDismiss(); onEditKb(item) },
@@ -640,12 +674,35 @@ fun TimelineDetailSheet(
                         OutlinedButton(
                             onClick = { onCopyText(listOfNotNull(target.title, target.summary).joinToString("\n")); onDismiss() },
                             modifier = Modifier.weight(1f),
-                        ) { Text("复制内容") }
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        ) { Text("复制内容", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        if (onSharePayload != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onSharePayload(
+                                        MobileShareFormatter.formatDesktopEvent(
+                                            title = target.title,
+                                            summary = target.summary,
+                                            timeLabel = target.timeLabel,
+                                        ),
+                                    )
+                                },
+                                modifier = Modifier.weight(0.85f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                border = BorderStroke(1.dp, colors.brandBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                            ) {
+                                Icon(MemoWeaveIcons.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("分享", maxLines = 1)
+                            }
+                        }
                         Button(
                             onClick = { onDismiss(); onAddFollowupNote(target.title, target.summary.orEmpty()) },
                             modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
-                        ) { Text("补充手记") }
+                        ) { Text("补充手记", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     }
                 }
                 is TimelineDetailTarget.DesktopTask -> {
@@ -661,13 +718,32 @@ fun TimelineDetailSheet(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { onToggleDesktopTask(target.task); onDismiss() },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.2f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
-                        ) { Text(if (target.done) "标记待处理" else "确认 / 标记完成") }
+                        ) { Text(if (target.done) "标记待处理" else "标记完成", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        if (onSharePayload != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onSharePayload(
+                                        MobileShareFormatter.formatDesktopTask(target.task, target.done),
+                                    )
+                                },
+                                modifier = Modifier.weight(0.85f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                border = BorderStroke(1.dp, colors.brandBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                            ) {
+                                Icon(MemoWeaveIcons.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("分享", maxLines = 1)
+                            }
+                        }
                         OutlinedButton(
                             onClick = { onDismiss(); onAddFollowupNote(parsed.headline, "来自待办：${target.task.title}") },
                             modifier = Modifier.weight(1f),
-                        ) { Text("转为笔记") }
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        ) { Text("转为笔记", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     }
                 }
                 is TimelineDetailTarget.LocalAudio -> {
@@ -735,6 +811,29 @@ fun TimelineDetailSheet(
                         Spacer(Modifier.width(6.dp))
                         Text(if (localClaim != null) "修改说话人" else "认领说话人")
                     }
+                    if (onSharePayload != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onSharePayload(
+                                    MobileShareFormatter.formatLocalAudio(
+                                        timeLabel = target.timeLabel,
+                                        durationText = target.durationText,
+                                        statusLabel = target.statusLabel,
+                                        speakerLabel = localClaim?.personName,
+                                        offlineDraftText = target.offlineDraftText,
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.brandBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                        ) {
+                            Icon(MemoWeaveIcons.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("分享此段录音摘要")
+                        }
+                    }
                     Button(
                         onClick = { onDismiss(); onAddFollowupNote("录音笔记（${target.timeLabel}）", "") },
                         modifier = Modifier.fillMaxWidth(),
@@ -772,6 +871,7 @@ fun VoiceBookmarkDetailSheet(
     onConvertToNote: (title: String, body: String) -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
+    onSharePayload: ((FormattedSharePayload) -> Unit)? = null,
 ) {
     val colors = MemoWeaveTheme.colors
     val focusManager = LocalFocusManager.current
@@ -1121,19 +1221,48 @@ fun VoiceBookmarkDetailSheet(
                 shape = RoundedCornerShape(12.dp),
             )
 
-            Button(
-                onClick = { onSave(selectedCategory.key, labelText, noteText) },
-                enabled = isDirty,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.brand,
-                    contentColor = colors.onBrand,
-                    disabledContainerColor = colors.disabledContainer,
-                    disabledContentColor = colors.disabledContent,
-                ),
-            ) {
-                Text(if (isDirty) "保存修改" else "当前内容已保存", maxLines = 1)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onSave(selectedCategory.key, labelText, noteText) },
+                    enabled = isDirty,
+                    modifier = Modifier.weight(1.4f).heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.brand,
+                        contentColor = colors.onBrand,
+                        disabledContainerColor = colors.disabledContainer,
+                        disabledContentColor = colors.disabledContent,
+                    ),
+                ) {
+                    Text(if (isDirty) "保存修改" else "当前内容已保存", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (onSharePayload != null) {
+                    OutlinedButton(
+                        onClick = {
+                            val previewBookmark = bookmark.copy(
+                                category = selectedCategory.key,
+                                label = labelText.trim().ifEmpty { bookmark.label },
+                                note = noteText.trim(),
+                            )
+                            onSharePayload(
+                                MobileShareFormatter.formatVoiceBookmark(
+                                    bookmark = previewBookmark,
+                                    zone = zone,
+                                    correlatedMoment = correlatedMoment,
+                                ),
+                            )
+                        },
+                        modifier = Modifier.weight(0.9f).heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.brandBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                    ) {
+                        Icon(MemoWeaveIcons.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("分享", maxLines = 1)
+                    }
+                }
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

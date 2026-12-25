@@ -2,7 +2,11 @@
 //! and background scheduled remote backup runner (clean condvar shutdown on Drop).
 use crate::desktop_root::DesktopRoot;
 use memoweave_desktop::RestoreNotice;
-use memoweave_storage::{ProfileKey, sqlite_health::verify_sqlite_file};
+use memoweave_storage::{
+    ProfileKey,
+    backup_crypto::verify_archive_fast_manifest,
+    sqlite_health::verify_sqlite_file,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -20,6 +24,20 @@ use uuid::Uuid;
 
 pub(crate) const PENDING_RESTORE_MARKER: &str = ".pending-restore.json";
 pub(crate) const LAST_RESTORE_NOTICE_FILE: &str = ".last-restore-notice.json";
+pub(crate) const DEFAULT_LOCAL_BACKUP_KEEP_COUNT: usize = 7;
+pub(crate) const DEFAULT_LOCAL_BACKUP_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_ROLLBACK_KEEP_COUNT: usize = 2;
+const STALE_TEMP_MAX_AGE_SECS: u64 = 3_600;
+const STALE_CORRUPT_BACKUP_MIN_AGE_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BackupRotationReport {
+    pub kept: u32,
+    pub removed: u32,
+    pub corrupt_removed: u32,
+    pub temp_removed: u32,
+    pub reclaimed_bytes: u64,
+}
 
 #[derive(Deserialize)]
 struct PendingRestoreMarker {
@@ -546,12 +564,249 @@ pub(crate) fn apply_pending_restore_if_present(profile_dir: &Path) {
         return;
     }
     cleanup_pending(profile_dir, Some(&staged_path));
+    let _ = prune_old_rollback_snapshots(profile_dir, DEFAULT_ROLLBACK_KEEP_COUNT);
     write_notice(
         profile_dir,
         marker.backup_id,
         false,
         "已在启动时完成加密备份就地恢复，并通过数据库与受保护文件完整性核验。",
     );
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        }
+    }
+    total
+}
+
+fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+fn file_older_than(meta: &fs::Metadata, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= min_age)
+}
+
+/// Validates local `.mwbackup` archives via O(1)-RAM streaming SHA-256 manifest verification,
+/// removes corrupt/truncated archives so they never displace healthy backups, enforces
+/// bounded `(keep_latest, max_total_bytes)` retention while ALWAYS preserving at least 1
+/// newest valid archive, and cleans up stale temporary backup files.
+pub(crate) fn rotate_local_backups_in_dir(
+    dir: &Path,
+    keep_latest: usize,
+    max_total_bytes: u64,
+) -> BackupRotationReport {
+    rotate_local_backups_with_ages(
+        dir,
+        keep_latest,
+        max_total_bytes,
+        Duration::from_secs(STALE_TEMP_MAX_AGE_SECS),
+        Duration::from_secs(STALE_CORRUPT_BACKUP_MIN_AGE_SECS),
+    )
+}
+
+pub(crate) fn rotate_local_backups_with_ages(
+    dir: &Path,
+    keep_latest: usize,
+    max_total_bytes: u64,
+    stale_temp_age: Duration,
+    stale_corrupt_age: Duration,
+) -> BackupRotationReport {
+    let mut report = BackupRotationReport::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return report;
+    };
+    struct ValidBackup {
+        path: PathBuf,
+        name: String,
+        created_at_ms: i64,
+        mtime_ms: i64,
+        bytes: u64,
+    }
+    let mut valid = Vec::new();
+    let mut corrupt = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".dl-tmp")
+            || lower.ends_with(".restore-tmp")
+            || (name.starts_with('.') && lower.ends_with(".tmp"))
+        {
+            if file_older_than(&meta, stale_temp_age) && fs::remove_file(&path).is_ok() {
+                report.temp_removed = report.temp_removed.saturating_add(1);
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta.len());
+            }
+            continue;
+        }
+        if !lower.ends_with(".mwbackup") {
+            continue;
+        }
+        match verify_archive_fast_manifest(&path) {
+            Ok(verified) => {
+                valid.push(ValidBackup {
+                    path,
+                    name,
+                    created_at_ms: verified.header.created_at_ms,
+                    mtime_ms: file_mtime_ms(&meta),
+                    bytes: verified.archive_bytes,
+                });
+            }
+            Err(_) => {
+                let is_old = file_older_than(&meta, stale_corrupt_age);
+                corrupt.push((path, meta.len(), is_old));
+            }
+        }
+    }
+
+    // Prune corrupt/truncated archives that are either settled (> min age) or alongside healthy
+    // archives (so a corrupt file never occupies a retention slot).
+    for (path, len, is_old) in corrupt {
+        if is_old && fs::remove_file(&path).is_ok() {
+            report.corrupt_removed = report.corrupt_removed.saturating_add(1);
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(len);
+        }
+    }
+
+    // Sort valid backups newest-first by header timestamp, then file mtime, then name.
+    valid.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.mtime_ms.cmp(&a.mtime_ms))
+            .then_with(|| b.name.cmp(&a.name))
+    });
+
+    let effective_keep = keep_latest.max(1);
+    let mut kept_bytes = 0u64;
+    for item in valid {
+        let within_count = (report.kept as usize) < effective_keep;
+        let within_budget =
+            report.kept == 0 || kept_bytes.saturating_add(item.bytes) <= max_total_bytes;
+        if within_count && within_budget {
+            report.kept = report.kept.saturating_add(1);
+            kept_bytes = kept_bytes.saturating_add(item.bytes);
+        } else if fs::remove_file(&item.path).is_ok() {
+            report.removed = report.removed.saturating_add(1);
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(item.bytes);
+        }
+    }
+    report
+}
+
+/// Prunes excess `.pre-restore-*` rollback snapshots beyond `keep_latest` while ALWAYS
+/// protecting any directory referenced by an active `.pending-restore.json` marker and
+/// cleaning orphaned `.restore-tmp` artifacts.
+pub(crate) fn prune_old_rollback_snapshots(
+    profile_dir: &Path,
+    keep_latest: usize,
+) -> BackupRotationReport {
+    prune_old_rollback_snapshots_with_temp_age(
+        profile_dir,
+        keep_latest,
+        Duration::from_secs(STALE_CORRUPT_BACKUP_MIN_AGE_SECS),
+    )
+}
+
+pub(crate) fn prune_old_rollback_snapshots_with_temp_age(
+    profile_dir: &Path,
+    keep_latest: usize,
+    stale_temp_age: Duration,
+) -> BackupRotationReport {
+    let mut report = BackupRotationReport::default();
+    let mut protected = BTreeSet::new();
+    let marker_path = profile_dir.join(PENDING_RESTORE_MARKER);
+    if let Ok(raw) = fs::read(&marker_path)
+        && let Ok(marker) = serde_json::from_slice::<PendingRestoreMarker>(&raw)
+    {
+        if !marker.rollback_dir.is_empty() {
+            protected.insert(marker.rollback_dir);
+        }
+        if !marker.staged_dir.is_empty() {
+            protected.insert(marker.staged_dir);
+        }
+    }
+    let Ok(entries) = fs::read_dir(profile_dir) else {
+        return report;
+    };
+    let mut rollbacks: Vec<(i64, i64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() && name.to_ascii_lowercase().ends_with(".restore-tmp") {
+            if file_older_than(&meta, stale_temp_age) && fs::remove_file(&path).is_ok() {
+                report.temp_removed = report.temp_removed.saturating_add(1);
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta.len());
+            }
+            continue;
+        }
+        if meta.is_dir() && is_safe_dot_dir(&name, ".pre-restore-") {
+            if protected.contains(&name) {
+                report.kept = report.kept.saturating_add(1);
+                continue;
+            }
+            let ts_suffix = name
+                .strip_prefix(".pre-restore-")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            rollbacks.push((ts_suffix, file_mtime_ms(&meta), name, path));
+        }
+    }
+    rollbacks.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let unprotected_keep = keep_latest.saturating_sub(report.kept as usize);
+    for (idx, (_, _, _, path)) in rollbacks.into_iter().enumerate() {
+        if idx < unprotected_keep {
+            report.kept = report.kept.saturating_add(1);
+        } else {
+            let bytes = dir_size_bytes(&path);
+            if fs::remove_dir_all(&path).is_ok() {
+                report.removed = report.removed.saturating_add(1);
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+            }
+        }
+    }
+    report
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,13 +868,23 @@ pub(crate) fn profile_dirty_fingerprint(profile_dir: &Path) -> (i64, u64) {
 
 pub(crate) struct RemoteBackupScheduler {
     stop: Arc<(AtomicBool, Mutex<()>, Condvar)>,
+    in_flight: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+struct InFlightGuard<'a>(&'a AtomicBool);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl RemoteBackupScheduler {
     pub(crate) fn start(root: Weak<DesktopRoot>) -> Self {
         let stop = Arc::new((AtomicBool::new(false), Mutex::new(()), Condvar::new()));
+        let in_flight = Arc::new(AtomicBool::new(false));
         let sig = stop.clone();
+        let busy = in_flight.clone();
         let handle = thread::Builder::new()
             .name("remote-backup-scheduler".into())
             .spawn(move || {
@@ -637,13 +902,40 @@ impl RemoteBackupScheduler {
                     let Some(owner) = root.upgrade() else {
                         break;
                     };
+                    if owner.is_globally_stopped() {
+                        continue;
+                    }
+                    if busy
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let _in_flight = InFlightGuard(&busy);
+                    let profile_dir = owner.profile().directory();
+                    let _ = prune_old_rollback_snapshots(
+                        profile_dir,
+                        DEFAULT_ROLLBACK_KEEP_COUNT,
+                    );
+                    let managed_backups_dir = profile_dir.join("backups");
+                    if managed_backups_dir.is_dir() {
+                        let _ = rotate_local_backups_in_dir(
+                            &managed_backups_dir,
+                            DEFAULT_LOCAL_BACKUP_KEEP_COUNT,
+                            DEFAULT_LOCAL_BACKUP_MAX_BYTES,
+                        );
+                    }
                     if !owner.is_globally_stopped() {
                         let _ = owner.run_scheduled_remote_backup_if_due(None);
                     }
                 }
             })
             .ok();
-        Self { stop, handle }
+        Self {
+            stop,
+            in_flight,
+            handle,
+        }
     }
 }
 
@@ -656,5 +948,6 @@ impl Drop for RemoteBackupScheduler {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.in_flight.store(false, Ordering::Release);
     }
 }

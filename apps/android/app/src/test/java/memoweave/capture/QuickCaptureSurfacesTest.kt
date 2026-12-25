@@ -4,6 +4,8 @@ import android.service.quicksettings.Tile
 import memoweave.ui.resolveQuickRecordWidgetPresentation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,5 +78,46 @@ class QuickCaptureSurfacesTest {
         )
         assertFalse(snoozed.active)
         assertEquals("开始录音", snoozed.primaryButtonText)
+    }
+
+    @Test
+    fun quickActionTokenAuthRejectsForgedMissingAndUnknownExternalIntents() {
+        val tokenA = CaptureQuickActions.generateQuickActionTokenHex()
+        val tokenB = CaptureQuickActions.generateQuickActionTokenHex()
+        assertEquals(32, tokenA.length)
+        assertTrue(tokenA.matches(Regex("^[0-9a-f]{32}$")))
+        assertNotEquals("Each generated 128-bit quick-action token must be random", tokenA, tokenB)
+
+        // Constant-time verification checks
+        assertTrue(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, tokenA))
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, null))
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, ""))
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(null, tokenA))
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, tokenB))
+        val flippedLastChar = tokenA.dropLast(1) + if (tokenA.last() == 'a') 'b' else 'a'
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, flippedLastChar))
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, tokenA.uppercase()))
+        assertFalse(CaptureQuickActions.verifyQuickActionTokenConstantTime(tokenA, tokenA + "0"))
+
+        // Action + token allowlist resolution
+        assertEquals(
+            CaptureQuickActions.ACTION_START_RECORD,
+            CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_START_RECORD, tokenA, tokenA),
+        )
+        assertEquals(
+            CaptureQuickActions.ACTION_VOICE_MEMO,
+            CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_VOICE_MEMO, tokenA, tokenA),
+        )
+        assertEquals(
+            CaptureQuickActions.ACTION_OPEN_CAPTURE,
+            CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_OPEN_CAPTURE, tokenA, tokenA),
+        )
+
+        // Missing/forged token or unknown action MUST be rejected
+        assertNull(CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_START_RECORD, tokenA, null))
+        assertNull(CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_START_RECORD, tokenA, ""))
+        assertNull(CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_START_RECORD, tokenA, tokenB))
+        assertNull(CaptureQuickActions.resolveVerifiedQuickAction(CaptureQuickActions.ACTION_START_RECORD, null, tokenA))
+        assertNull(CaptureQuickActions.resolveVerifiedQuickAction("arbitrary_external_action", tokenA, tokenA))
     }
 }

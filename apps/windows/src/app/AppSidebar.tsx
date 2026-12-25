@@ -343,7 +343,7 @@ export function AppSidebar({
               const label = { timeline: '时间线', chat: '对话', graph: '图谱' }[p];
               const current = !settings && !onboardingOpen && (page === p);
               return (
-                <button key={p} title={label} aria-current={current ? 'page' : undefined} className={current ? 'selected' : ''} onClick={() => onSelectPage(p)}>
+                <button key={p} type="button" title={label} aria-current={current ? 'page' : undefined} className={current ? 'selected' : ''} onClick={() => onSelectPage(p)}>
                   <AppIcon name={p} /><span>{label}</span>
                 </button>
               );

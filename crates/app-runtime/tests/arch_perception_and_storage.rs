@@ -457,3 +457,85 @@ fn live_desktop_root_installs_all_covering_indexes_and_query_planner_uses_them()
     );
 }
 
+#[test]
+fn phase3_storage_idle_reader_eviction_and_lock_free_memory_seq_monotonicity() {
+    let profile_dir = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+    enable_memory(&root);
+    let storage = root.profile().storage();
+
+    // 1. Lock-free `committed_memory_seq()` advances monotonically on every committed transaction.
+    let seq0 = storage.committed_memory_seq();
+    assert_eq!(seq0, storage.memory_seq().unwrap());
+    let writer = storage.module_writer("KBG").unwrap();
+    for i in 0..5u32 {
+        writer
+            .command(
+                &CommandSpec {
+                    idempotency_key: format!("phase3-seq-test-{i}"),
+                    input_hash: format!("{i:064x}"),
+                    epochs: Epochs {
+                        policy: 1,
+                        deletion: 1,
+                    },
+                    compare_and_swap: vec![],
+                },
+                || Ok(()),
+                |_| Ok(json!({"i": i})),
+            )
+            .unwrap();
+    }
+    let seq1 = storage.committed_memory_seq();
+    assert_eq!(seq1, seq0 + 5);
+    assert_eq!(seq1, storage.memory_seq().unwrap());
+
+    // 2. Populate 4 concurrent pooled ReadView connections simultaneously.
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let rv = storage.read_view();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            rv.query(|db| {
+                b.wait();
+                db.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(
+        storage.idle_reader_count() >= 4,
+        "expected >= 4 pooled idle readers, got {}",
+        storage.idle_reader_count()
+    );
+
+    // Fresh readers must NOT be evicted by the 5-minute TTL.
+    let fresh_trim = storage
+        .trim_idle_resources_with_ttl(std::time::Duration::from_secs(300), u64::MAX)
+        .unwrap();
+    assert_eq!(fresh_trim.evicted_readers, 0);
+    assert!(fresh_trim.remaining_idle_readers >= 4);
+    assert!(!fresh_trim.wal_checkpointed);
+
+    // Once past TTL, ALL stale idle readers evict cleanly and non-blocking PASSIVE WAL
+    // checkpoint runs without blocking or failing.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let evicted = storage
+        .trim_idle_resources_with_ttl(std::time::Duration::from_millis(10), 0)
+        .unwrap();
+    assert!(
+        evicted.evicted_readers >= 4,
+        "expected >= 4 stale readers evicted, got {}",
+        evicted.evicted_readers
+    );
+    assert_eq!(evicted.remaining_idle_readers, 0);
+    assert_eq!(storage.idle_reader_count(), 0);
+    assert!(evicted.wal_checkpointed);
+    assert!(storage.db_health().unwrap().integrity_ok);
+}
+

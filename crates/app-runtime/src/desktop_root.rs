@@ -973,6 +973,18 @@ impl DesktopRoot {
     }
     fn restrict_local_before_exit(&self) {
         let _ = self.works.suspend();
+        let remote_sched = self
+            .remote_backup_scheduler
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let briefing_sched = self
+            .work_briefing_scheduler
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        drop(remote_sched);
+        drop(briefing_sched);
         self.stop_local_mcp_if_running();
         self.perception_watcher.stop();
         self.task_associations.stop();
@@ -996,9 +1008,6 @@ impl DesktopRoot {
 }
 impl Drop for DesktopRoot {
     fn drop(&mut self) {
-        if let Ok(mut sched) = self.remote_backup_scheduler.lock() {
-            sched.take();
-        }
         self.restrict_local_before_exit();
         let timeout = Duration::from_millis(500);
         let expires = std::time::Instant::now() + timeout;
@@ -1089,3 +1098,51 @@ mod kb_tests;
 #[cfg(test)]
 #[path = "desktop_root_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod exit_lifecycle_tests {
+    use super::*;
+    use memoweave_desktop::DesktopCore;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn native_stop_before_exit_stops_background_schedulers_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(dir.path(), None).unwrap();
+
+        assert!(
+            root.remote_backup_scheduler.lock().unwrap().is_some(),
+            "remote_backup_scheduler must start on DesktopRoot::open"
+        );
+        assert!(
+            root.work_briefing_scheduler.lock().unwrap().is_some(),
+            "work_briefing_scheduler must start on DesktopRoot::open"
+        );
+
+        let started = Instant::now();
+        root.native_stop_before_exit()
+            .expect("native_stop_before_exit should cleanly stop local owners and schedulers");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "native_stop_before_exit took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            root.remote_backup_scheduler.lock().unwrap().is_none(),
+            "remote_backup_scheduler must be taken and joined before process exit"
+        );
+        assert!(
+            root.work_briefing_scheduler.lock().unwrap().is_none(),
+            "work_briefing_scheduler must be taken and joined before process exit"
+        );
+
+        // Second call + Drop must remain idempotent and prompt.
+        let second = Instant::now();
+        root.native_stop_before_exit()
+            .expect("repeated native_stop_before_exit must be idempotent");
+        assert!(second.elapsed() < Duration::from_secs(2));
+        let drop_started = Instant::now();
+        drop(root);
+        assert!(drop_started.elapsed() < Duration::from_secs(2));
+    }
+}
