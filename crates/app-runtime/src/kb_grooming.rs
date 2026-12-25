@@ -526,6 +526,9 @@ impl DesktopRoot {
         prompt: &str,
         timeout: std::time::Duration,
     ) -> Result<(String, String, bool), String> {
+        if self.controls.blocked() {
+            return Err("系统已暂停，已取消深度模型调用".into());
+        }
         let direct_ready = self
             .llm
             .snapshot()
@@ -536,9 +539,8 @@ impl DesktopRoot {
             if !crate::desktop_pi::memory_access(&self.profile, &self.llm) {
                 return Err("未开启外发记忆授权，已自动回退为本地规则梳理".into());
             }
-            let cancel = std::sync::atomic::AtomicBool::new(false);
             let cap = timeout.min(std::time::Duration::from_secs(45));
-            let raw = self.llm.complete_text_readonly(prompt, cap, &cancel)?;
+            let raw = self.llm.complete_text_readonly(prompt, cap, &self.controls.signal)?;
             return Ok((raw, "内置模型".into(), false));
         }
         let ext = self.agent.lock().ok().and_then(|g| {
@@ -550,9 +552,8 @@ impl DesktopRoot {
             if !self.external_harness_memory_allowed(&provider) {
                 return Err(format!("当前外部代理（{name}）未开启记忆读取授权，已自动回退为本地规则梳理"));
             }
-            let cancel = std::sync::atomic::AtomicBool::new(false);
             let cap = timeout.min(std::time::Duration::from_secs(60));
-            let raw = transport.invoke_readonly_json(prompt, cap, &cancel)?;
+            let raw = transport.invoke_readonly_json(prompt, cap, &self.controls.signal)?;
             return Ok((raw, name.into(), true));
         }
         #[cfg(test)]
@@ -564,6 +565,9 @@ impl DesktopRoot {
                 let name = harness_display_name(harness_id);
                 if !self.external_harness_memory_allowed(&provider) {
                     return Err(format!("当前外部代理（{name}）未开启记忆读取授权，已自动回退为本地规则梳理"));
+                }
+                if self.controls.blocked() {
+                    return Err("系统已暂停，已取消深度模型调用".into());
                 }
                 let raw = invoker(prompt)?;
                 return Ok((raw, name.into(), true));
@@ -1592,6 +1596,265 @@ mod tests {
                 .iter()
                 .any(|e| e.relation == "owner" && e.to_id == proj_hom.id),
             "accepting ambiguous homonym 王主任 MUST NOT create an arbitrary owner edge"
+        );
+    }
+
+    #[test]
+    fn phase6_zero_budget_template_misfires_on_operational_amounts_and_obeys_emergency_stop() {
+        let (_dir, root) = open_root();
+        let DesktopView::KbNodeSaved { node: ops_proj } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "月度运营核算专项".into(),
+                    summary: "月度运营核算专项记录：预算：调账金额 12500 元，退费金额 3400 元，开票金额 88 万元，账单金额 45000 元，赔付金额 1200 元，减免金额 960 元，回现费用 2.8 万元，结算金额 63 万元，交易金额 190 万元，扣款金额 480 元，违约金 1500 元，滞纳金 260 元，营收金额 520 万元，流水金额 780 万元，订单金额 6400 元，实收金额 490 万元，应收金额 510 万元。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "note".into(),
+                    title: "月度运营核算专项下月对比".into(),
+                    body: "月度运营核算专项：预算：调账金额 9800 元，退费金额 1100 元，开票金额 92 万元，账单金额 51000 元，赔付金额 600 元，减免金额 500 元，回现费用 1.9 万元，结算金额 71 万元，交易金额 210 万元，扣款金额 220 元，违约金 800 元，滞纳金 120 元，营收金额 560 万元，流水金额 830 万元，订单金额 7200 元，实收金额 540 万元，应收金额 555 万元；无单位阈值预算：300；占比预算：15%；人数预算：20人。".into(),
+                    occurred_date: "2026-12-18".into(),
+                    occurred_time: "10:00".into(),
+                    tags: vec![],
+                    project_id: Some(ops_proj.id.clone()),
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        );
+        // Also add a TRUE budget change in a compound sentence containing an operational amount in a
+        // separate clause (`，本月退费金额 3400 元`) to verify clause-bounded guard preserves real budgets!
+        let DesktopView::KbNodeSaved { node: real_proj } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "星汉平台升级".into(),
+                    summary: "星汉平台升级预算 120 万元，本月退费金额 3400 元。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        let tomorrow_date = format_ms_date(now_ms() + 86_400_000);
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "decision".into(),
+                    title: "星汉平台升级预算核准".into(),
+                    body: "经评审，星汉平台升级核定费用调整为 165 万元，同期调账金额 9800 元。".into(),
+                    occurred_date: tomorrow_date,
+                    occurred_time: "14:00".into(),
+                    tags: vec![],
+                    project_id: Some(real_proj.id.clone()),
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        );
+
+        let DesktopView::KbGroomRunResult { result } =
+            ask(&root, DesktopAction::RunKbGrooming { deep: false, force: true })
+        else {
+            panic!()
+        };
+        let false_ops_budgets: Vec<_> = result
+            .proposals
+            .iter()
+            .filter(|p| {
+                p.kind == "value_conflict"
+                    && p.payload["field"] == "budget"
+                    && p.title.contains("月度运营核算")
+            })
+            .collect();
+        assert!(
+            false_ops_budgets.is_empty(),
+            "operational transaction amounts & unitless values MUST produce 0 budget conflicts: {false_ops_budgets:?}"
+        );
+        assert!(
+            result.proposals.iter().any(|p| {
+                p.kind == "value_conflict"
+                    && p.payload["field"] == "budget"
+                    && p.title.contains("星汉平台升级")
+                    && p.payload["old_value"] == "120万元"
+                    && p.payload["new_value"] == "165万元"
+            }),
+            "genuine explicit budget change must still be detected: {:?}",
+            result.proposals
+        );
+
+        // Emergency Stop iron rule: when globally blocked, readonly deep model invocation aborts immediately!
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c1 = calls.clone();
+        let prov = "pi:google-antigravity";
+        *root.test_external_readonly.lock().unwrap() = Some(crate::desktop_root::TestExternalReadonly {
+            harness_id: "pi",
+            model_provider: prov.into(),
+            model: "test-model".into(),
+            invoker: std::sync::Arc::new(move |_| {
+                c1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(r#"{"proposals":[]}"#.into())
+            }),
+        });
+        grant_external_harness(&root, prov, true);
+        root.controls
+            .signal
+            .store(true, std::sync::atomic::Ordering::Release);
+        let stopped_res =
+            root.complete_readonly_json_via_active_model("test", std::time::Duration::from_secs(5));
+        assert!(
+            stopped_res.is_err(),
+            "Emergency Stop must block deep grooming model call"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "blocked Emergency Stop must execute 0 model calls"
+        );
+    }
+
+    #[test]
+    fn phase6_regression_yuan_compounds_id_prefixes_and_distinct_zh_person_names() {
+        let (_dir, root) = open_root();
+        // 1. Non-currency `元*` compounds (`元旦`/`元件`/`元年`) & ID prefixes (`单号`/`编号`) MUST NOT
+        // trigger false `"预算金额"` value-conflict proposals.
+        let DesktopView::KbNodeSaved { node: memo_proj } = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "project".into(),
+                    title: "年度单号与元旦节点备忘".into(),
+                    summary: "年度单号与元旦节点备忘：预算单号 1024 元旦前提交审批；预算：120元件，2026元年规划。".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        ) else {
+            panic!()
+        };
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "meeting".into(),
+                    title: "年度单号与元旦节点备忘复盘".into(),
+                    body: "年度单号与元旦节点备忘：预算单号 2048 元旦前提交审批；预算：240元件，2027元年规划。".into(),
+                    occurred_date: "2026-12-20".into(),
+                    occurred_time: "14:00".into(),
+                    tags: vec![],
+                    project_id: Some(memo_proj.id.clone()),
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        );
+
+        // 2. Distinct 3-char Han person names sharing surname + 1 given-name char MUST NEVER false-merge,
+        // while true ASR homophones (`林知微` <-> `林芝威`) MUST still merge!
+        for name in ["陈明远", "陈明峰", "周嘉宁", "周嘉航", "赵启明", "赵启华", "林志远", "林志峰"] {
+            let _ = ask(
+                &root,
+                DesktopAction::KbCreateNode {
+                    input: KbCreateNodeInput {
+                        kind: "person".into(),
+                        title: name.into(),
+                        summary: format!("独立人员：{name}"),
+                        tags: vec![],
+                        aliases: vec![],
+                        project_id: None,
+                        role: None,
+                        identity: None,
+                        evidence_ids: vec![],
+                    },
+                },
+            );
+        }
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "person".into(),
+                    title: "林知微".into(),
+                    summary: "系统架构师".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        );
+        let _ = ask(
+            &root,
+            DesktopAction::KbCreateNode {
+                input: KbCreateNodeInput {
+                    kind: "person".into(),
+                    title: "林芝威".into(),
+                    summary: "语音转写同音人名".into(),
+                    tags: vec![],
+                    aliases: vec![],
+                    project_id: None,
+                    role: None,
+                    identity: None,
+                    evidence_ids: vec![],
+                },
+            },
+        );
+
+        let DesktopView::KbGroomRunResult { result } =
+            ask(&root, DesktopAction::RunKbGrooming { deep: false, force: true })
+        else {
+            panic!()
+        };
+        let bad_budgets: Vec<_> = result
+            .proposals
+            .iter()
+            .filter(|p| p.kind == "value_conflict" && p.payload["field"] == "budget")
+            .collect();
+        assert!(
+            bad_budgets.is_empty(),
+            "non-currency 元* compounds & ID prefixes MUST produce 0 budget proposals: {bad_budgets:?}"
+        );
+        let dup_proposals: Vec<_> = result
+            .proposals
+            .iter()
+            .filter(|p| p.kind == "entity_duplicate")
+            .collect();
+        assert_eq!(
+            dup_proposals.len(),
+            1,
+            "ONLY true homophone 林知微/林芝威 should merge; distinct 3-char Han person names MUST NOT merge: {dup_proposals:?}"
+        );
+        assert!(
+            dup_proposals[0].title.contains("林知微") || dup_proposals[0].title.contains("林芝威"),
+            "unexpected duplicate proposal: {:?}",
+            dup_proposals[0]
         );
     }
 }

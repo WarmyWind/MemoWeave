@@ -35,6 +35,7 @@ struct Session {
     workspace_navigate: Option<JsonCallback>,
     audio_level: Option<JsonCallback>,
     audio_activity: Option<JsonCallback>,
+    kb_weave_progress: Option<JsonCallback>,
     shortcuts_changed: Option<ShortcutsCallback>,
 }
 
@@ -72,6 +73,7 @@ impl MigrationDesktop {
                 workspace_navigate: None,
                 audio_level: None,
                 audio_activity: None,
+                kb_weave_progress: None,
                 shortcuts_changed: None,
             }),
         }
@@ -162,6 +164,9 @@ impl MigrationDesktop {
                     }
                     if let Some(audio_act) = state.audio_activity.clone() {
                         desktop.native_audio_activity(audio_act);
+                    }
+                    if let Some(weave_prog) = state.kb_weave_progress.clone() {
+                        desktop.native_kb_weave_progress(weave_prog);
                     }
                     if let Some(shortcuts_cb) = state.shortcuts_changed.clone() {
                         desktop.native_shortcuts_changed(shortcuts_cb);
@@ -348,6 +353,15 @@ impl DesktopCore for MigrationDesktop {
                 desktop.native_audio_activity(callback.clone());
             }
             state.audio_activity = Some(callback);
+        }
+    }
+
+    fn native_kb_weave_progress(&self, callback: JsonCallback) {
+        if let Ok(mut state) = self.state.write() {
+            if let Some(desktop) = &state.desktop {
+                desktop.native_kb_weave_progress(callback.clone());
+            }
+            state.kb_weave_progress = Some(callback);
         }
     }
 

@@ -52,6 +52,11 @@ import type { AggregatedEdge } from './transform';
 export const minGraphZoom = 0.32;
 export const maxGraphZoom = 2.2;
 
+export function computeGraphCardFontScale(fontSizePx = 14): number {
+  const safePx = Number.isFinite(fontSizePx) ? fontSizePx : 14;
+  return Math.max(0.95, Math.min(1.24, 1 + ((safePx - 14) / 14) * 0.55));
+}
+
 export type GraphToolMode = 'select' | 'pan';
 
 export interface GraphCamera {
@@ -90,6 +95,7 @@ type Props = {
   totalRelationCounts?: ReadonlyMap<string, number>;
   list: boolean;
   colors: AppearanceTokens;
+  fontSizePx?: number;
   camera: RefObject<GraphCamera | null>;
   zoom: number;
   onZoom: (zoom: number) => void;
@@ -185,6 +191,7 @@ export function GraphSurface({
   totalRelationCounts,
   list,
   colors,
+  fontSizePx = 14,
   camera,
   zoom,
   onZoom,
@@ -965,14 +972,16 @@ export function GraphSurface({
     // Semantic zoom LOD: hide noisy labels at macro zoom (< 0.55), reveal summary at micro zoom (>= 1.15)
     const hideMeta = !list && !group && (!lod.showSecondaryMeta || isMacroZoom);
     const compactLod = !list && !group && (!lod.showKindTag || isMacroZoom);
+    const fontBoxScale = computeGraphCardFontScale(fontSizePx);
     const hubWBonus = isHub ? 14 : 0;
     const hubHBonus = isHub ? 6 : 0;
+    const twoLineHBonus = !compactLod && node.kind !== 'person' && !group && displayName.length >= 10 ? 14 : 0;
     const clusterHBonus = showClusterToggle ? 8 : 0;
     const microHBonus = microSummary ? 26 : 0;
-    const scaledW = Math.round((box.width + hubWBonus) * cam.scale);
-    const scaledH = Math.round((box.height + hubHBonus + clusterHBonus + microHBonus) * cam.scale);
-    const cardW = !list && !group ? Math.max(compactLod ? 88 : 108, scaledW) : scaledW;
-    const cardH = !list && !group ? Math.max(compactLod ? 28 : (showClusterToggle ? 64 : 42), scaledH) : scaledH;
+    const scaledW = Math.round((box.width + hubWBonus) * fontBoxScale * cam.scale);
+    const scaledH = Math.round((box.height + hubHBonus + twoLineHBonus + clusterHBonus + microHBonus) * fontBoxScale * cam.scale);
+    const cardW = !list && !group ? Math.max(compactLod ? 92 : 118, scaledW) : scaledW;
+    const cardH = !list && !group ? Math.max(compactLod ? 30 : (showClusterToggle ? 68 : 48), scaledH) : scaledH;
 
     const className = list
       ? `graph-list-card graph-kind-${node.kind}${chosen ? ' is-chosen' : ''}${isMatched ? ' is-matched' : ''}`

@@ -733,4 +733,20 @@ pub enum DesktopView {
     KbCommitmentCompleted {
         result: KbCommitmentCompletedView,
     },
+    KbWeaveCostEstimate {
+        estimate: KbWeaveCostEstimate,
+    },
+    KbWeaveStatus {
+        run: Option<KbWeaveRunStatusView>,
+    },
+    KbWorkstreams {
+        result: KbWorkstreamsView,
+    },
+    KbWeaveInsights {
+        result: KbWeaveInsightsView,
+    },
+    KbWeaveInsightResolved {
+        insight: KbWeaveInsightItem,
+        active_count: u32,
+    },
 }

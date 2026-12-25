@@ -63,6 +63,7 @@ import './features/graph/kb-modals.css';
 import './features/timeline/timeline-kb.css';
 import './features/settings/workspace.css';
 import './styles/precision-aero.css';
+import './styles/typography.css';
 
 const SettingsWorkspace=lazy(()=>import('./features/settings/SettingsWorkspace').then(m=>({default:m.SettingsWorkspace})));
 const TimelineWorkspace=lazy(()=>import('./features/timeline/TimelineWorkspace').then(m=>({default:m.TimelineWorkspace})));
@@ -93,7 +94,7 @@ function App(){
  const userNavigated=useRef(false);
  const [graphTarget,setGraphTarget]=useState<string|null>(null),[graphNodeTarget,setGraphNodeTarget]=useState<string|null>(null),[observationTarget,setObservationTarget]=useState<string|null>(null);
  const [reportTarget,setReportTarget]=useState<string|null>(null),[personTarget,setPersonTarget]=useState<string|null>(null);
- const [graphPeopleOpen,setGraphPeopleOpen]=useState(false),[graphPeopleNonce,setGraphPeopleNonce]=useState(0);
+ const [graphPeopleOpen,setGraphPeopleOpen]=useState(false),[graphPeopleNonce,setGraphPeopleNonce]=useState(0),[graphDeepWeaveNonce,setGraphDeepWeaveNonce]=useState(0);
  const [settingsRevision,setSettingsRevision]=useState(0),[viewScopeRevision,setViewScopeRevision]=useState(0),[dataRestrictionRevision,setDataRestrictionRevision]=useState(0);
  const [reportRefreshRevision,setReportRefreshRevision]=useState(0),[observationRefreshRevision,setObservationRefreshRevision]=useState(0),[recordsRefreshRevision,setRecordsRefreshRevision]=useState(0);
  const bumpSettingsRevision=useCallback(()=>setSettingsRevision(n=>n+1),[]);
@@ -608,6 +609,7 @@ function App(){
      onOpenTimelineDate={d=>{rememberTimeline();pushCurrentToTrail();setTimelineFocusRequest(null);commitDate(d);setTimelineTab('records');setPage('timeline');setSettings(false)}}
      onOpenCommitments={()=>{rememberTimeline();pushCurrentToTrail();setTarget(null);setTimelineTab('records');setTimelineFocusRequest({nonce:Date.now(),mode:'commitments'});setPage('timeline');setSettings(false)}}
      onOpenWeeklyBriefing={()=>{rememberTimeline();pushCurrentToTrail();setTarget(null);setTimelineTab('records');setTimelineFocusRequest({nonce:Date.now(),mode:'weekly'});setPage('timeline');setSettings(false)}}
+     onOpenDeepWeave={()=>{rememberTimeline();pushCurrentToTrail();setGraphPeopleOpen(false);setPersonTarget(null);setGraphDeepWeaveNonce(n=>n+1);setPage('graph');setSettings(false)}}
      onOpenPeople={()=>{rememberTimeline();pushCurrentToTrail();setGraphTarget(null);setGraphNodeTarget(null);setPersonTarget(null);setGraphPeopleOpen(true);setGraphPeopleNonce(n=>n+1);setPage('graph');setSettings(false)}}
      onOpenTasksDrawer={()=>{rememberTimeline();openTaskDrawerWithFocus(null)}}
      onOpenSettingsTarget={openSettings}
@@ -639,7 +641,7 @@ function App(){
     </section>
    :null}
    <Suspense fallback={<div className="workspace-loading">加载中…</div>}>
-    {!settings&&!onboarding.open&&page==='graph'&&<MemoryGraphPane connected={!!status?.core_ready&&(status.mode==='local'||status.mode==='ui_contract')&&memoryReady} eventId={graphTarget} initialNodeId={graphNodeTarget} personId={personTarget} initialPeople={graphPeopleOpen} peopleNonce={graphPeopleNonce} refreshRevision={viewerRevision} colors={colors} returnTrailLabel={returnTrailLabel} onReturnTrail={handleReturnTrail} onClear={()=>{setGraphTarget(null);setGraphNodeTarget(null);setPersonTarget(null);setGraphPeopleOpen(false)}} onEvent={openTimelineEvent} onObservation={openObservation} onOpenMemorySettings={()=>openSettings('memory')} onOpenWatchedFolders={()=>openSettings('watched_folders')} onStartFolderImport={()=>void startConversationalFolderImport()} onStartChatWithGraphContext={ctx=>{rememberTimeline();pushCurrentToTrail();setSettings(false);setPage('chat');setGraphChatContext({nonce:Date.now(),context:ctx})}}/>}
+    {!settings&&!onboarding.open&&page==='graph'&&<MemoryGraphPane connected={!!status?.core_ready&&(status.mode==='local'||status.mode==='ui_contract')&&memoryReady} eventId={graphTarget} initialNodeId={graphNodeTarget} personId={personTarget} initialPeople={graphPeopleOpen} peopleNonce={graphPeopleNonce} refreshRevision={viewerRevision} colors={colors} fontSizePx={appearance.font_size_px} openDeepWeaveNonce={graphDeepWeaveNonce} returnTrailLabel={returnTrailLabel} onReturnTrail={handleReturnTrail} onClear={()=>{setGraphTarget(null);setGraphNodeTarget(null);setPersonTarget(null);setGraphPeopleOpen(false)}} onEvent={openTimelineEvent} onObservation={openObservation} onOpenMemorySettings={()=>openSettings('memory')} onOpenModelSettings={()=>openSettings('model')} onOpenWatchedFolders={()=>openSettings('watched_folders')} onStartFolderImport={()=>void startConversationalFolderImport()} onStartChatWithGraphContext={ctx=>{rememberTimeline();pushCurrentToTrail();setSettings(false);setPage('chat');setGraphChatContext({nonce:Date.now(),context:ctx})}} onAskChatPrompt={prompt=>{rememberTimeline();pushCurrentToTrail();setChatDraftPrompt({nonce:Date.now(),text:prompt});setPage('chat');setSettings(false)}}/>}
    </Suspense>
    <ConversationPane active={!settings&&!onboarding.open&&page==='chat'} ready={!!status?.chat_ready} quote={chatQuote} onRemoveQuote={()=>setChatQuote(null)} onPreparationTask={openTask} contextRevision={viewerRevision} memoryReady={memoryReady} externalDraft={chatDraftPrompt} onModelSettings={()=>openSettings('model')}
      appearance={appearance} onAppearance={handleAppearanceChange} returnTrailLabel={returnTrailLabel} onReturnTrail={handleReturnTrail} onNavigate={p=>{rememberTimeline();if(p==='people'){pushCurrentToTrail();setGraphTarget(null);setPersonTarget(null);setGraphPeopleOpen(true);setGraphPeopleNonce(n=>n+1);setPage('graph');setSettings(false)}else{if(p==='graph'){pushCurrentToTrail();setGraphPeopleOpen(false);setPersonTarget(null)}setPage(p);setSettings(false)}}} onOpenEvent={openTimelineEvent} onOpenGraphNode={openGraphNode} onDataChanged={refreshViewScope} folderImportTrigger={folderImportTrigger} onClearFolderImportTrigger={()=>setFolderImportTrigger(null)} audioAttributionOpenNonce={audioAttributionOpenNonce} graphChatContext={graphChatContext} onClearGraphContext={()=>setGraphChatContext(null)} onReplayOnboarding={()=>{setSettings(false);void onboarding.start()}} onRefreshStatus={polling.refreshStatus}

@@ -3,8 +3,8 @@ use crate::profile::LocalProfile;
 use memoweave_agent_host::{
     ParameterKind, ToolBroker, ToolError, ToolRegistration,
     pi_process::{
-        AnalyzeImageError, AnalyzeImageResult, OauthRefreshHandler, PiError, PiOutcome, PiProcess,
-        PiRunBudget, PiUpdate,
+        AnalyzeImageError, AnalyzeImageResult, OauthRefreshHandler, PiError, PiFailureCode,
+        PiFailureDetail, PiOutcome, PiProcess, PiRunBudget, PiUpdate,
     },
 };
 use memoweave_desktop::{UiError, error, valid_external_https_url};
@@ -15,10 +15,432 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Conservative bilingual token estimator aligned with Phase 6 Stage 0 preflight:
+/// counts CJK ideographs/kana/hangul/full-width punctuation at ~1.35 tokens/char
+/// and ASCII/Latin characters at ~0.28 tokens/char.
+pub fn estimate_bilingual_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x3000..=0x303F).contains(&code)
+            || (0x3400..=0x4DBF).contains(&code)
+            || (0x4E00..=0x9FFF).contains(&code)
+            || (0xF900..=0xFAFF).contains(&code)
+            || (0xFF00..=0xFFEF).contains(&code)
+            || (0x3040..=0x30FF).contains(&code)
+            || (0xAC00..=0xD7AF).contains(&code)
+        {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let est = (cjk as f64 * 1.35 + other as f64 * 0.28).ceil() as u64;
+    est.max(1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MeteredCompletion {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub model_id: String,
+    pub provider_id: String,
+    pub latency_ms: u64,
+    pub usage_estimated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadonlyLlmErrorKind {
+    Cancelled,
+    Timeout,
+    Unavailable,
+    RateLimited,
+    TransientUpstream,
+    AuthOrQuota,
+    ContextLimit,
+    InvalidOutput,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadonlyLlmError {
+    pub kind: ReadonlyLlmErrorKind,
+    pub http_status: Option<u16>,
+    pub message: String,
+}
+
+impl ReadonlyLlmError {
+    pub fn new(kind: ReadonlyLlmErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            http_status: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn with_status(
+        kind: ReadonlyLlmErrorKind,
+        http_status: Option<u16>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            http_status,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            ReadonlyLlmErrorKind::RateLimited | ReadonlyLlmErrorKind::TransientUpstream
+        )
+    }
+
+    pub fn should_auto_pause(&self) -> bool {
+        matches!(
+            self.kind,
+            ReadonlyLlmErrorKind::Cancelled | ReadonlyLlmErrorKind::AuthOrQuota
+        )
+    }
+}
+
+impl std::fmt::Display for ReadonlyLlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReadonlyLlmError {}
+
+impl From<ReadonlyLlmError> for String {
+    fn from(err: ReadonlyLlmError) -> Self {
+        err.message
+    }
+}
+
+fn provider_id_string(provider: &LlmProvider) -> String {
+    serde_json::to_value(provider)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "builtin".to_owned())
+}
+
+fn build_readonly_deny_broker() -> Result<Arc<ToolBroker>, ReadonlyLlmError> {
+    let deny_tool = ToolRegistration {
+        name: "noop_readonly_guard".into(),
+        description: "disabled".into(),
+        parameters: ParameterKind::Query,
+        impact: memoweave_policy::session_permissions::ToolImpact::Read,
+        resource: memoweave_policy::Resource {
+            channel: memoweave_policy::Channel::MemorySource,
+            id: "grooming-readonly-guard".into(),
+        },
+        authorize: Arc::new(|_, _, _| false),
+        execute: Arc::new(|_, _| Err(ToolError::Denied)),
+    };
+    ToolBroker::new(vec![deny_tool], Arc::new(|| None))
+        .map(Arc::new)
+        .map_err(|_| ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "无法初始化只读工具护栏"))
+}
+
+fn classify_pi_failure(detail: Option<PiFailureDetail>) -> (ReadonlyLlmErrorKind, Option<u16>) {
+    let Some(detail) = detail else {
+        return (ReadonlyLlmErrorKind::Failed, None);
+    };
+    if let Some(status) = detail.http_status {
+        if status == 429 {
+            return (ReadonlyLlmErrorKind::RateLimited, Some(status));
+        }
+        if matches!(status, 401 | 402 | 403) {
+            return (ReadonlyLlmErrorKind::AuthOrQuota, Some(status));
+        }
+        if (500..=599).contains(&status) {
+            return (ReadonlyLlmErrorKind::TransientUpstream, Some(status));
+        }
+    }
+    let kind = match detail.code {
+        PiFailureCode::ContextLimit => ReadonlyLlmErrorKind::ContextLimit,
+        PiFailureCode::Network | PiFailureCode::IncompleteStream => {
+            ReadonlyLlmErrorKind::TransientUpstream
+        }
+        PiFailureCode::ModelAdmissionTimeout | PiFailureCode::ToolTimeout => {
+            ReadonlyLlmErrorKind::Timeout
+        }
+        _ => ReadonlyLlmErrorKind::Failed,
+    };
+    (kind, detail.http_status)
+}
+
+fn map_pi_cancelled(stopped_or_cancelled: bool, timed_out: bool) -> ReadonlyLlmError {
+    if !stopped_or_cancelled && timed_out {
+        ReadonlyLlmError::new(ReadonlyLlmErrorKind::Timeout, "模型只读推理超时")
+    } else {
+        ReadonlyLlmError::new(ReadonlyLlmErrorKind::Cancelled, "模型只读推理已取消")
+    }
+}
+
+fn map_pi_error(err: PiError, stopped_or_cancelled: bool, timed_out: bool) -> ReadonlyLlmError {
+    match err {
+        PiError::Cancelled => map_pi_cancelled(stopped_or_cancelled, timed_out),
+        PiError::Timeout => ReadonlyLlmError::new(ReadonlyLlmErrorKind::Timeout, "模型只读推理超时"),
+        PiError::Unavailable => ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "内置模型运行时不可用"),
+        PiError::BudgetExhausted => {
+            ReadonlyLlmError::new(ReadonlyLlmErrorKind::AuthOrQuota, "模型调用额度已达上限")
+        }
+        PiError::ModelFailed(detail) => {
+            let (kind, status) = classify_pi_failure(Some(detail));
+            ReadonlyLlmError::with_status(kind, status, format!("深度模型推理失败：{:?}", detail.code))
+        }
+        other => ReadonlyLlmError::new(ReadonlyLlmErrorKind::Failed, format!("深度模型推理失败：{other}")),
+    }
+}
+
+struct ReadonlyInFlightGuard(Arc<AtomicUsize>);
+impl ReadonlyInFlightGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+impl Drop for ReadonlyInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Bounded reusable read-only Pi subprocess session for multi-step weaving pipelines.
+/// Note: `workers/agent/host.mjs` appends each prompt/response pair to `agent.state.messages`
+/// up to 512 KiB; therefore this session caps both sequential calls (`<= 10`) and cumulative
+/// context bytes (`<= 384 KiB`), auto-rotating on cap/revision-change/error, and provides
+/// explicit `reset()` for callers running independent stateless map-reduce batches.
+pub struct ReadonlyPiSession {
+    runtime: Arc<PiProbeClient>,
+    store: Arc<LlmSettingsStore>,
+    oauth_refresh: Option<OauthRefreshHandler>,
+    broker: Arc<ToolBroker>,
+    stopped: Arc<AtomicBool>,
+    cancel_epoch_ref: Arc<AtomicU64>,
+    cancel_epoch_at_open: u64,
+    in_flight: Arc<AtomicUsize>,
+    process: Option<PiProcess>,
+    revision: u64,
+    model_id: String,
+    provider_id: String,
+    max_calls: u32,
+    max_context_bytes: usize,
+    calls_used: u32,
+    accumulated_bytes: usize,
+}
+
+impl ReadonlyPiSession {
+    pub fn reset(&mut self) {
+        self.process.take();
+        self.calls_used = 0;
+        self.accumulated_bytes = 0;
+    }
+
+    pub fn calls_used(&self) -> u32 {
+        self.calls_used
+    }
+
+    pub fn accumulated_bytes(&self) -> usize {
+        self.accumulated_bytes
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    fn is_stopped_or_cancelled(&self, cancel: &AtomicBool) -> bool {
+        cancel.load(Ordering::Acquire)
+            || self.stopped.load(Ordering::Acquire)
+            || self.cancel_epoch_ref.load(Ordering::Acquire) != self.cancel_epoch_at_open
+    }
+
+    fn ensure_process(
+        &mut self,
+        prompt_bytes: usize,
+        cancel: &AtomicBool,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<(), ReadonlyLlmError> {
+        let snap = self
+            .store
+            .snapshot()
+            .map_err(|_| ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "无法读取模型配置"))?;
+        let Some(choice) = snap.choice else {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Unavailable,
+                "尚未配置深度梳理模型",
+            ));
+        };
+        let needs_rotate = self.process.is_none()
+            || self.revision != snap.revision
+            || self.calls_used >= self.max_calls
+            || self.accumulated_bytes.saturating_add(prompt_bytes) > self.max_context_bytes;
+        if !needs_rotate {
+            return Ok(());
+        }
+        self.reset();
+        self.revision = snap.revision;
+        self.model_id = choice.model;
+        self.provider_id = provider_id_string(&choice.provider);
+        let is_cancelled = || self.is_stopped_or_cancelled(cancel) || started.elapsed() >= timeout;
+        let mut proc = PiProcess::open_with_polling(
+            &self.runtime,
+            &self.store,
+            self.revision,
+            RunId::new(),
+            &json!([]),
+            &is_cancelled,
+            &is_cancelled,
+        )
+        .map_err(|err| {
+            map_pi_error(
+                err,
+                self.is_stopped_or_cancelled(cancel),
+                started.elapsed() >= timeout,
+            )
+        })?;
+        if let Some(handler) = &self.oauth_refresh {
+            proc.set_oauth_refresh_handler(handler.clone());
+        }
+        self.process = Some(proc);
+        Ok(())
+    }
+
+    pub fn complete(
+        &mut self,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<MeteredCompletion, ReadonlyLlmError> {
+        if self.is_stopped_or_cancelled(cancel) {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Cancelled,
+                "模型只读推理已取消",
+            ));
+        }
+        if prompt.trim().is_empty() {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::InvalidOutput,
+                "只读推理提示词为空",
+            ));
+        }
+        let _guard = ReadonlyInFlightGuard::enter(&self.in_flight);
+        let started = Instant::now();
+        self.ensure_process(prompt.len(), cancel, started, timeout)?;
+        let stopped = self.stopped.clone();
+        let epoch_ref = self.cancel_epoch_ref.clone();
+        let epoch_at_open = self.cancel_epoch_at_open;
+        let is_cancelled = || {
+            cancel.load(Ordering::Acquire)
+                || stopped.load(Ordering::Acquire)
+                || epoch_ref.load(Ordering::Acquire) != epoch_at_open
+                || started.elapsed() >= timeout
+        };
+        let now_fn = || chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let model_calls = std::sync::atomic::AtomicU32::new(0);
+        let admit_model = |_: &memoweave_agent_host::pi_process::ModelAdmission| {
+            !is_cancelled() && model_calls.fetch_add(1, Ordering::AcqRel) == 0
+        };
+        let mut out = String::new();
+        let proc = self
+            .process
+            .as_mut()
+            .ok_or_else(|| ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "模型会话未初始化"))?;
+        let res = match proc.run_with_polling(
+            RunId::new(),
+            prompt,
+            &self.broker,
+            &now_fn,
+            &is_cancelled,
+            &is_cancelled,
+            &admit_model,
+            &|_| false,
+            &mut |upd| {
+                if let PiUpdate::Text(delta) = upd {
+                    out.push_str(&delta);
+                }
+            },
+            PiRunBudget::Standard,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.reset();
+                return Err(map_pi_error(
+                    err,
+                    self.is_stopped_or_cancelled(cancel),
+                    started.elapsed() >= timeout,
+                ));
+            }
+        };
+        if res.outcome == PiOutcome::Cancelled {
+            self.reset();
+            return Err(map_pi_cancelled(
+                self.is_stopped_or_cancelled(cancel),
+                started.elapsed() >= timeout,
+            ));
+        }
+        if res.outcome != PiOutcome::Completed {
+            self.reset();
+            let (kind, status) = classify_pi_failure(res.failure_detail);
+            return Err(ReadonlyLlmError::with_status(
+                kind,
+                status,
+                "深度模型推理失败",
+            ));
+        }
+        if out.trim().is_empty() {
+            self.reset();
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::InvalidOutput,
+                "深度模型未返回有效输出",
+            ));
+        }
+        self.calls_used = self.calls_used.saturating_add(1);
+        self.accumulated_bytes = self
+            .accumulated_bytes
+            .saturating_add(prompt.len())
+            .saturating_add(out.len());
+        let (input_tokens, output_tokens, usage_estimated) =
+            if res.input_tokens > 0 || res.output_tokens > 0 {
+                (res.input_tokens, res.output_tokens, false)
+            } else {
+                (
+                    estimate_bilingual_tokens(prompt),
+                    estimate_bilingual_tokens(&out),
+                    true,
+                )
+            };
+        let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        Ok(MeteredCompletion {
+            text: out,
+            input_tokens,
+            output_tokens,
+            model_id: self.model_id.clone(),
+            provider_id: self.provider_id.clone(),
+            latency_ms,
+            usage_estimated,
+        })
+    }
+}
 fn is_oauth_in_flight(state: PiOauthState) -> bool {
     matches!(
         state,
@@ -34,6 +456,9 @@ pub struct DesktopLlm {
     probe_doc: Option<memoweave_storage::ProtectedDocument>,
     runtime: Mutex<Option<Arc<PiProbeClient>>>,
     active: Mutex<Option<Arc<AtomicBool>>>,
+    stopped: Arc<AtomicBool>,
+    readonly_cancel_epoch: Arc<AtomicU64>,
+    readonly_in_flight: Arc<AtomicUsize>,
     busy: AtomicBool,
     last_probe: Mutex<Option<(u64, LlmProbeResult)>>,
     oauth: Arc<PiOauthManager>,
@@ -74,7 +499,7 @@ impl DesktopLlm {
             .clone()
             .ok_or_else(failed)
     }
-    pub fn new(profile: &LocalProfile, _stopped: Arc<AtomicBool>) -> Self {
+    pub fn new(profile: &LocalProfile, stopped: Arc<AtomicBool>) -> Self {
         let store = profile
             .protected_document("llm-settings.aead", "MDL-LLM-v1")
             .ok()
@@ -101,6 +526,9 @@ impl DesktopLlm {
             probe_doc,
             runtime: Mutex::new(None),
             active: Mutex::new(None),
+            stopped,
+            readonly_cancel_epoch: Arc::new(AtomicU64::new(0)),
+            readonly_in_flight: Arc::new(AtomicUsize::new(0)),
             busy: AtomicBool::new(false),
             last_probe: Mutex::new(persisted_probe),
             oauth,
@@ -217,16 +645,19 @@ impl DesktopLlm {
         Ok(format!("configuration:{}", settings.revision))
     }
     pub fn cancel(&self) -> bool {
-        self.active.lock().is_ok_and(|a| {
+        self.readonly_cancel_epoch.fetch_add(1, Ordering::AcqRel);
+        let probe_cancelled = self.active.lock().is_ok_and(|a| {
             if let Some(a) = &*a {
                 a.store(true, Ordering::Release);
                 true
             } else {
                 false
             }
-        })
+        });
+        probe_cancelled || self.readonly_in_flight.load(Ordering::Acquire) > 0
     }
     pub(crate) fn request_global_stop(&self) {
+        self.readonly_cancel_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(active) = self.active.try_lock()
             && let Some(signal) = active.as_ref()
         {
@@ -246,7 +677,7 @@ impl DesktopLlm {
         }
     }
     pub(crate) fn control_quiescent(&self) -> bool {
-        !self.busy.load(Ordering::Acquire)
+        !self.busy.load(Ordering::Acquire) && self.readonly_in_flight.load(Ordering::Acquire) == 0
     }
     pub fn probe(&self, revision: u64) -> Result<(LlmProbeResult, u64), UiError> {
         if self.busy.swap(true, Ordering::AcqRel) {
@@ -441,6 +872,71 @@ impl DesktopLlm {
         process.analyze_image(image_path, prompt, max_tokens, is_cancelled)
     }
 
+    /// Opens a bounded reusable read-only Pi session (0 tools, max 1 model request per call,
+    /// capped at `max_calls <= 10` and `max_context_bytes <= 384 KiB`), honoring both `cancel`
+    /// and global Emergency Stop / exit cancellation immediately.
+    pub fn open_readonly_session(
+        &self,
+        max_calls: u32,
+        max_context_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<ReadonlyPiSession, ReadonlyLlmError> {
+        if cancel.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Cancelled,
+                "模型只读推理已取消",
+            ));
+        }
+        let runtime = self
+            .runtime()
+            .map_err(|_| ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "模型运行时未就绪"))?;
+        let store = self
+            .shared_store()
+            .map_err(|_| ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "模型配置不可用"))?;
+        let snap = store
+            .snapshot()
+            .map_err(|_| ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "无法读取模型配置"))?;
+        let Some(choice) = snap.choice else {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Unavailable,
+                "尚未配置深度梳理模型",
+            ));
+        };
+        let broker = build_readonly_deny_broker()?;
+        Ok(ReadonlyPiSession {
+            runtime,
+            store,
+            oauth_refresh: self.oauth_refresh_handler(),
+            broker,
+            stopped: self.stopped.clone(),
+            cancel_epoch_ref: self.readonly_cancel_epoch.clone(),
+            cancel_epoch_at_open: self.readonly_cancel_epoch.load(Ordering::Acquire),
+            in_flight: self.readonly_in_flight.clone(),
+            process: None,
+            revision: snap.revision,
+            model_id: choice.model,
+            provider_id: provider_id_string(&choice.provider),
+            max_calls: max_calls.clamp(1, 10),
+            max_context_bytes: max_context_bytes.clamp(16 * 1024, 384 * 1024),
+            calls_used: 0,
+            accumulated_bytes: 0,
+        })
+    }
+
+    /// Runs a single isolated, metered read-only text completion (0 tools, max 1 model request)
+    /// using the currently configured built-in Pi LLM. Returns exact token counts (with
+    /// conservative bilingual fallback when provider omits usage), model/provider IDs, latency,
+    /// and structured error classification. Immediately honors `cancel` and Emergency Stop.
+    pub fn complete_text_readonly_metered(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<MeteredCompletion, ReadonlyLlmError> {
+        let mut session = self.open_readonly_session(1, 384 * 1024, cancel)?;
+        session.complete(prompt, timeout, cancel)
+    }
+
     /// Runs a single bounded read-only text completion (0 tools, max 1 model request) using the
     /// currently configured built-in Pi LLM. Never mutates user data or executes side effects.
     pub fn complete_text_readonly(
@@ -449,71 +945,9 @@ impl DesktopLlm {
         timeout: std::time::Duration,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
-        let runtime = self.runtime().map_err(|_| "模型运行时未就绪".to_owned())?;
-        let store = self.store().map_err(|_| "模型配置不可用".to_owned())?;
-        let snap = store.snapshot().map_err(|_| "无法读取模型配置".to_owned())?;
-        if snap.choice.is_none() {
-            return Err("尚未配置深度梳理模型".to_owned());
-        }
-        let started = Instant::now();
-        let is_cancelled = || cancel.load(Ordering::Acquire) || started.elapsed() >= timeout;
-        let session = RunId::new();
-        let mut process = PiProcess::open(
-            &runtime,
-            store,
-            snap.revision,
-            session,
-            &json!([]),
-            &is_cancelled,
-        )
-        .map_err(|e| format!("无法启动只读模型会话：{e}"))?;
-        if let Some(handler) = self.oauth_refresh_handler() {
-            process.set_oauth_refresh_handler(handler);
-        }
-        let deny_tool = ToolRegistration {
-            name: "noop_readonly_guard".into(),
-            description: "disabled".into(),
-            parameters: ParameterKind::Query,
-            impact: memoweave_policy::session_permissions::ToolImpact::Read,
-            resource: memoweave_policy::Resource {
-                channel: memoweave_policy::Channel::MemorySource,
-                id: "grooming-readonly-guard".into(),
-            },
-            authorize: Arc::new(|_, _, _| false),
-            execute: Arc::new(|_, _| Err(ToolError::Denied)),
-        };
-        let broker = Arc::new(
-            ToolBroker::new(vec![deny_tool], Arc::new(|| None))
-                .map_err(|_| "无法初始化只读工具护栏".to_owned())?,
-        );
-        let run = RunId::new();
-        let now_fn = || chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let model_calls = std::sync::atomic::AtomicU32::new(0);
-        let admit_model = |_: &memoweave_agent_host::pi_process::ModelAdmission| {
-            !is_cancelled() && model_calls.fetch_add(1, Ordering::AcqRel) == 0
-        };
-        let mut out = String::new();
-        let res = process
-            .run_with_budget(
-                run,
-                prompt,
-                &broker,
-                &now_fn,
-                &is_cancelled,
-                &admit_model,
-                &|_| false,
-                &mut |upd| {
-                    if let PiUpdate::Text(delta) = upd {
-                        out.push_str(&delta);
-                    }
-                },
-                PiRunBudget::Standard,
-            )
-            .map_err(|e| format!("深度模型推理失败：{e}"))?;
-        if res.outcome != PiOutcome::Completed || out.trim().is_empty() {
-            return Err("深度模型未返回有效输出".to_owned());
-        }
-        Ok(out)
+        self.complete_text_readonly_metered(prompt, timeout, cancel)
+            .map(|c| c.text)
+            .map_err(|e| e.message)
     }
 }
 pub fn open_external_url(url: &str) -> Result<bool, UiError> {
@@ -574,5 +1008,59 @@ mod global_stop_tests {
             llm.request_global_stop();
         }
         assert_eq!(llm.oauth_stop_spawns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn metered_readonly_honors_cancel_emergency_stop_and_token_estimation() {
+        assert_eq!(estimate_bilingual_tokens(""), 0);
+        assert_eq!(estimate_bilingual_tokens("中文测试"), 6); // ceil(4 * 1.35) = 6
+        assert_eq!(estimate_bilingual_tokens("hello world"), 4); // ceil(11 * 0.28) = 4
+
+        let rl = ReadonlyLlmError::with_status(ReadonlyLlmErrorKind::RateLimited, Some(429), "429");
+        assert!(rl.is_retryable());
+        assert!(!rl.should_auto_pause());
+        let auth = ReadonlyLlmError::with_status(ReadonlyLlmErrorKind::AuthOrQuota, Some(401), "401");
+        assert!(!auth.is_retryable());
+        assert!(auth.should_auto_pause());
+
+        // Timeout triggered via deadline polling must map to Timeout (never auto-pause as Cancelled).
+        let to_err = map_pi_error(PiError::Cancelled, false, true);
+        assert_eq!(to_err.kind, ReadonlyLlmErrorKind::Timeout);
+        assert!(!to_err.should_auto_pause());
+        let cancel_err = map_pi_error(PiError::Cancelled, true, true);
+        assert_eq!(cancel_err.kind, ReadonlyLlmErrorKind::Cancelled);
+        assert!(cancel_err.should_auto_pause());
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::open(dir.path()).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let llm = DesktopLlm::new(&profile, stopped.clone());
+
+        // 1. Pre-cancelled caller flag returns Cancelled immediately without spawning subprocess.
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        let err = llm
+            .complete_text_readonly_metered("hello", Duration::from_secs(5), &cancel)
+            .unwrap_err();
+        assert_eq!(err.kind, ReadonlyLlmErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(llm.control_quiescent());
+
+        // 2. Global Emergency Stop (`stopped == true`) cancels immediately even with cancel=false.
+        stopped.store(true, Ordering::Release);
+        let live_cancel = AtomicBool::new(false);
+        let err2 = llm
+            .complete_text_readonly_metered("hello", Duration::from_secs(5), &live_cancel)
+            .unwrap_err();
+        assert_eq!(err2.kind, ReadonlyLlmErrorKind::Cancelled);
+        assert!(llm.control_quiescent());
+
+        // 3. After resuming Emergency Stop, missing runtime reports Unavailable cleanly.
+        stopped.store(false, Ordering::Release);
+        let err3 = llm
+            .complete_text_readonly_metered("hello", Duration::from_secs(5), &live_cancel)
+            .unwrap_err();
+        assert_eq!(err3.kind, ReadonlyLlmErrorKind::Unavailable);
+        assert!(llm.control_quiescent());
     }
 }

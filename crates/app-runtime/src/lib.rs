@@ -154,6 +154,8 @@ pub(crate) mod kb_index;
 #[cfg(windows)]
 pub(crate) mod kb_context;
 #[cfg(windows)]
+pub(crate) mod kb_weave;
+#[cfg(windows)]
 pub(crate) mod kb_retrieval_bridge;
 pub mod hotword_corrector;
 #[cfg(windows)]

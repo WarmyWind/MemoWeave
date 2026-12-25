@@ -33,6 +33,14 @@ pub(crate) const SYNONYM_GROUPS: &[&[&str]] = &[
     &["灰度", "切流", "回归测试", "联调", "canary", "rollout", "regression", "verification"],
     &["语音", "录音", "转写", "听写", "transcript", "audio", "voice", "recording"],
     &["屏幕", "截图", "录屏", "看板", "screen", "screenshot", "ocr", "dashboard"],
+    // Cross-domain business, operations & governance compound synonym groups
+    // (strictly 3-4 char compounds + acronyms to avoid masking short 2-char entity stems)
+    &["规章制度", "管理制度", "操作规范", "作业规范", "标准流程", "管理办法", "sop", "guideline", "policy"],
+    &["绩效考核", "考核指标", "考核口径", "统计口径", "评价指标", "kpi", "okr", "sla"],
+    &["工单流转", "异常处置", "客诉处理", "问题闭环", "工单升级", "ticket", "escalation"],
+    &["经营分析", "复盘汇报", "周报月报", "季度复盘", "经营简报", "briefing", "business review"],
+    &["跨部门协作", "跨团队对齐", "协同联动", "拉齐对齐", "cross-team", "alignment"],
+    &["瓶颈卡点", "推进阻塞", "流程卡点", "持续阻塞", "推进受阻", "bottleneck", "blocker"],
 ];
 
 pub(crate) fn is_han(c: char) -> bool {
@@ -1132,7 +1140,8 @@ const HIGH_SALIENCE_MARKERS: &[&str] = &[
 const STD_SALIENCE_MARKERS: &[&str] = &[
     "核心", "风险", "方案", "负责人", "预算", "经费", "截至", "截止", "有效期", "排期",
     "里程碑", "回滚", "停机", "切换", "折扣", "成本", "吞吐", "延迟", "熔断", "承诺", "答应",
-    "行动项", "owner", "budget", "deadline", "risk", "sla", "qps", "tps",
+    "行动项", "制度", "规范", "口径", "标准", "审批", "指标", "阻塞", "卡点",
+    "owner", "budget", "deadline", "risk", "sla", "kpi", "sop", "policy", "qps", "tps",
 ];
 
 fn score_salient_span(text: &str, line_freq: usize) -> f64 {
@@ -1460,5 +1469,18 @@ mod tests {
         assert!(embed_15k.chars().count() <= EMBED_TOTAL_MAX_CHARS);
         assert!(embed_15k.contains("9.6万QPS"), "15k embed lost needle 1: {embed_15k}");
         assert!(embed_15k.contains("360万元") && embed_15k.contains("StarRocks"), "15k embed lost needle 2: {embed_15k}");
+
+        // 8. Phase 6: Cross-domain business/operations compound synonyms preserve short entity stems
+        assert!(!match_synonym_groups("sop")
+            .is_disjoint(&match_synonym_groups("操作规范与管理制度")));
+        assert!(!match_synonym_groups("kpi")
+            .is_disjoint(&match_synonym_groups("绩效考核与统计口径")));
+        assert!(!match_synonym_groups("bottleneck")
+            .is_disjoint(&match_synonym_groups("推进阻塞与瓶颈卡点")));
+        let (dist_bg, _) = extract_distinctive_terms("星澜跨境清结算流程卡点排查");
+        assert!(
+            dist_bg.contains("星澜") && dist_bg.contains("清结") && dist_bg.contains("结算"),
+            "business synonyms must NEVER mask short entity stems: {dist_bg:?}"
+        );
     }
 }

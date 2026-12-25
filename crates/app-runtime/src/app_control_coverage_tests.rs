@@ -77,7 +77,11 @@ fn classify_desktop_action(action: &DesktopAction) -> ActionControlMapping {
         | DesktopAction::ListWatchedFolders {}
         | DesktopAction::ListVoiceBookmarks { .. }
         | DesktopAction::KbGetDailyDigest { .. }
-        | DesktopAction::KbListOpenCommitments { .. } => CoveredByTool("memoweave_kb_query"),
+        | DesktopAction::KbListOpenCommitments { .. }
+        | DesktopAction::KbEstimateWeaveCost { .. }
+        | DesktopAction::KbGetWeaveStatus { .. }
+        | DesktopAction::KbListWorkstreams { .. }
+        | DesktopAction::KbListWeaveInsights { .. } => CoveredByTool("memoweave_kb_query"),
 
         // ---- Knowledge Base Management (ReversibleLocal + kb_undo) ----
         DesktopAction::KbCreateNode { .. }
@@ -111,7 +115,11 @@ fn classify_desktop_action(action: &DesktopAction) -> ActionControlMapping {
         | DesktopAction::RunAutoArchiveNow {}
         | DesktopAction::ConfirmPersonCandidate { .. }
         | DesktopAction::KbLinkMention { .. }
-        | DesktopAction::ReassignAudioProject { .. } => CoveredByTool("memoweave_kb_manage"),
+        | DesktopAction::ReassignAudioProject { .. }
+        | DesktopAction::KbStartWeaveRun { .. }
+        | DesktopAction::KbResumeWeaveRun { .. }
+        | DesktopAction::KbPauseOrCancelWeaveRun { .. }
+        | DesktopAction::KbResolveWeaveInsight { .. } => CoveredByTool("memoweave_kb_manage"),
 
         // ---- Tasks & Notifications ----
         DesktopAction::GetWorkQueue { .. }
@@ -2439,6 +2447,14 @@ fn p1_02_hardened_risk_tiers_and_emergency_stop_guards() {
             "memoweave_app_settings",
             json!({"action": "set_ergonomics", "launch_at_login": true}),
         ),
+        (
+            "memoweave_kb_manage",
+            json!({"action": "start_deep_weave", "scope": "recent_7d"}),
+        ),
+        (
+            "memoweave_kb_manage",
+            json!({"action": "resume_deep_weave", "run_id": "weave-demo"}),
+        ),
     ];
 
     let (regs, resolvers) = AppControlRegistry::build_tool_registrations(Arc::downgrade(&root));
@@ -4154,4 +4170,399 @@ fn red_team_security_guards_voice_bookmarks_sourceless_allowlist_and_mic_check()
         mic_reason.contains("麦克风自检"),
         "expected dedicated mic_self_check approval reason, got: {mic_reason}"
     );
+}
+
+#[test]
+fn phase6_weave_app_control_approval_gates_and_scoped_privacy_guards() {
+    use memoweave_domain::{
+        GrantId, OccurrenceTime, RevisionId, RevisionRef, SourceKind, SourceRef, StreamId,
+        TemporalContext, TimeMark,
+    };
+    use memoweave_ingestion::{
+        Availability, ImportPurpose, ProcessingState, SourceAvailability, SourceLifecycle,
+        SourceRecord, UnavailableReason,
+    };
+    use memoweave_policy::{Channel, Grant, Permission, Resource, UseScope};
+    use sha2::{Digest, Sha256};
+
+    let (_dir, root) = open_enabled_root();
+    let profile = root.profile().clone();
+    let snap = profile.policy().snapshot().unwrap();
+    let res_ok = Resource {
+        channel: Channel::File,
+        id: "weave-pub".into(),
+    };
+    let res_secret = Resource {
+        channel: Channel::File,
+        id: "weave-sec".into(),
+    };
+    let mut grants = snap.grants;
+    for res in [&res_ok, &res_secret] {
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [res.clone()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+    }
+    profile
+        .policy()
+        .replace_grants(snap.epochs.policy, grants, "phase6-weave-privacy-test")
+        .unwrap();
+
+    let producer_sources = Arc::new(memoweave_ingestion::SourceStore::new(
+        profile.storage().module_writer("ING").unwrap(),
+        profile.storage().read_view(),
+        Arc::new(profile.blobs().unwrap()),
+        Arc::new(|_, _| true),
+    ));
+    let epochs = profile.policy().cache_stamp().unwrap().epochs;
+    let now_tm = TimeMark {
+        utc: chrono::Utc::now(),
+        original_timezone: "Asia/Shanghai".into(),
+        uncertainty_ms: 0,
+    };
+    let unavailable = Availability::Unavailable {
+        reason: UnavailableReason::Pending,
+    };
+    let seed_source = |res: Resource, name: &str, text: &str| -> SourceRef {
+        let sr = SourceRef {
+            device_id: profile.identity().device,
+            stream_id: StreamId::new(),
+            sequence: 1,
+        };
+        let rec = SourceRecord {
+            schema_version: 1,
+            source: sr.clone(),
+            revision: RevisionRef {
+                entity_id: EntityId::new(),
+                revision_id: RevisionId::new(),
+                number: 1,
+            },
+            kind: SourceKind::ImportedDocument,
+            resource: res,
+            display_name: name.into(),
+            mime_type: "text/markdown".into(),
+            content_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            content_bytes: text.len() as u64,
+            time: TemporalContext {
+                occurred: OccurrenceTime::Known { at: now_tm.clone() },
+                captured_at: now_tm.clone(),
+                received_at: now_tm.clone(),
+                recorded_at: now_tm.clone(),
+                valid: None,
+                monotonic: None,
+            },
+            provenance: None,
+            purpose: ImportPurpose::Background,
+            use_scope: UseScope::LongTerm,
+            availability: SourceAvailability {
+                raw: Availability::Available,
+                excerpt: unavailable.clone(),
+                transcript: unavailable.clone(),
+                image: unavailable.clone(),
+            },
+            processing: ProcessingState::Received,
+            lifecycle: SourceLifecycle::Active,
+            epochs: epochs.clone(),
+        };
+        producer_sources.accept(rec, text.as_bytes()).unwrap();
+        sr
+    };
+    let sr_ok = seed_source(res_ok, "pub.md", "公开工作流说明");
+    let sr_secret = seed_source(res_secret, "sec.md", "绝密薪酬评审");
+
+    let kb = root.kb_store_for_test();
+    let ts = crate::kb_store::now_ms();
+    kb.upsert_workstream(
+        &crate::kb_store::StoredWorkstream {
+            id: "ws:pub".into(),
+            title: "公开跨部门协作脉络".into(),
+            workstream_kind: "专项推进".into(),
+            cadence: "weekly".into(),
+            health_status: "on_track".into(),
+            summary_md: "公开脉络摘要".into(),
+            current_state: "推进正常".into(),
+            milestones_json: "[]".into(),
+            member_node_ids: vec![],
+            key_people_ids: vec![],
+            evidence_refs: vec![format!("source:{}", sr_ok.idempotency_key())],
+            valid_from_ms: Some(ts),
+            valid_until_ms: None,
+            last_activity_ms: ts,
+            origin: "llm_woven".into(),
+            user_pinned: false,
+            archived: false,
+            run_id: None,
+            created_ms: ts,
+            updated_ms: ts,
+        },
+        false,
+    )
+    .unwrap();
+    kb.upsert_workstream(
+        &crate::kb_store::StoredWorkstream {
+            id: "ws:sec".into(),
+            title: "受限机密脉络".into(),
+            workstream_kind: "专项推进".into(),
+            cadence: "monthly".into(),
+            health_status: "at_risk".into(),
+            summary_md: "绝密摘要不应泄露".into(),
+            current_state: "绝密进展".into(),
+            milestones_json: "[]".into(),
+            member_node_ids: vec![],
+            key_people_ids: vec![],
+            evidence_refs: vec![format!("source:{}", sr_secret.idempotency_key())],
+            valid_from_ms: Some(ts),
+            valid_until_ms: None,
+            last_activity_ms: ts,
+            origin: "llm_woven".into(),
+            user_pinned: false,
+            archived: false,
+            run_id: None,
+            created_ms: ts,
+            updated_ms: ts,
+        },
+        false,
+    )
+    .unwrap();
+    kb.upsert_weave_insight(
+        &crate::kb_store::StoredWeaveInsight {
+            id: "ins-pub".into(),
+            fingerprint: "fp-pub".into(),
+            kind: "prioritized_next_action".into(),
+            severity: "high".into(),
+            confidence: 0.9,
+            title: "公开优先行动洞察".into(),
+            summary: "公开依据".into(),
+            action_suggestion: "按计划推进".into(),
+            workstream_ids: vec!["ws:pub".into()],
+            related_node_ids: vec![],
+            evidence_refs: vec![format!("source:{}", sr_ok.idempotency_key())],
+            status: "active".into(),
+            resolution_note: None,
+            valid_from_ms: Some(ts),
+            valid_until_ms: None,
+            run_id: None,
+            created_ms: ts,
+            updated_ms: ts,
+            resolved_ms: None,
+        },
+        false,
+    )
+    .unwrap();
+    kb.upsert_weave_insight(
+        &crate::kb_store::StoredWeaveInsight {
+            id: "ins-sec".into(),
+            fingerprint: "fp-sec".into(),
+            kind: "hidden_dependency".into(),
+            severity: "high".into(),
+            confidence: 0.95,
+            title: "绝密洞察必须隔离".into(),
+            summary: "引用了被拒绝来源".into(),
+            action_suggestion: "不可泄露".into(),
+            workstream_ids: vec!["ws:sec".into()],
+            related_node_ids: vec![],
+            evidence_refs: vec![
+                format!("source:{}", sr_ok.idempotency_key()),
+                format!("source:{}", sr_secret.idempotency_key()),
+            ],
+            status: "active".into(),
+            resolution_note: None,
+            valid_from_ms: Some(ts),
+            valid_until_ms: None,
+            run_id: None,
+            created_ms: ts,
+            updated_ms: ts,
+            resolved_ms: None,
+        },
+        false,
+    )
+    .unwrap();
+
+    // 1. High-token approval reasons for start_deep_weave & resume_deep_weave
+    assert!(
+        AppControlRegistry::approval_reason(
+            "memoweave_kb_manage",
+            &json!({"action": "start_deep_weave"})
+        )
+        .contains("Token")
+    );
+    assert!(
+        AppControlRegistry::approval_reason(
+            "memoweave_kb_manage",
+            &json!({"action": "resume_deep_weave"})
+        )
+        .contains("Token")
+    );
+
+    // 2. Scoped MCP query blocks revoked/mixed-ref workstreams & insights (fail-closed)
+    let mut cfg = root.build_app_control_retrieval_config();
+    cfg.sources = producer_sources;
+    cfg.allowed_source_ids = Some(BTreeSet::from([sr_ok.idempotency_key()]));
+    cfg.permit_source = Arc::new(|rec| rec.resource.id != "weave-sec");
+
+    let ws_out = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_workstreams" }),
+        &cfg,
+    );
+    assert!(ws_out.ok);
+    let ws_val = ws_out.result.unwrap();
+    let ws_ids: Vec<&str> = ws_val["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["id"].as_str())
+        .collect();
+    assert_eq!(ws_ids, vec!["ws:pub"]);
+
+    let ins_out = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_weave_insights", "status": "active" }),
+        &cfg,
+    );
+    assert!(ins_out.ok);
+    let ins_val = ins_out.result.unwrap();
+    let ins_ids: Vec<&str> = ins_val["insights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert_eq!(ins_ids, vec!["ins-pub"]);
+    assert_eq!(ins_val["active_count"], 1);
+    assert_eq!(ins_val["high_severity_count"], 1);
+
+    // 3. P2 #4: visual:/screen: evidence refs are gated on allow_visual_chat_context even when allowed_source_ids is None
+    kb.upsert_weave_insight(
+        &crate::kb_store::StoredWeaveInsight {
+            id: "ins-visual".into(),
+            fingerprint: "fp-visual".into(),
+            kind: "recurring_bottleneck".into(),
+            severity: "high".into(),
+            confidence: 0.9,
+            title: "仅视觉依据洞察必须受视觉开关门控".into(),
+            summary: "来自屏幕截图依据".into(),
+            action_suggestion: "开启视觉授权后展示".into(),
+            workstream_ids: vec![],
+            related_node_ids: vec![],
+            evidence_refs: vec!["visual:screen-cap-001".into()],
+            status: "active".into(),
+            resolution_note: None,
+            valid_from_ms: Some(ts),
+            valid_until_ms: None,
+            run_id: None,
+            created_ms: ts,
+            updated_ms: ts,
+            resolved_ms: None,
+        },
+        false,
+    )
+    .unwrap();
+    let mut cfg_no_vis = root.build_app_control_retrieval_config();
+    cfg_no_vis.allowed_source_ids = None;
+    cfg_no_vis.allow_visual_chat_context = false;
+    let vis_blocked = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_weave_insights", "status": "active" }),
+        &cfg_no_vis,
+    );
+    assert!(vis_blocked.ok);
+    let vis_blocked_ids: Vec<String> = vis_blocked.result.unwrap()["insights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !vis_blocked_ids.contains(&"ins-visual".to_owned()),
+        "visual:-backed insight must NOT leak when allow_visual_chat_context=false"
+    );
+
+    cfg_no_vis.allow_visual_chat_context = true;
+    let vis_allowed = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_weave_insights", "status": "active" }),
+        &cfg_no_vis,
+    );
+    assert!(vis_allowed.ok);
+    let vis_allowed_ids: Vec<String> = vis_allowed.result.unwrap()["insights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        vis_allowed_ids.contains(&"ins-visual".to_owned()),
+        "visual:-backed insight should appear when allow_visual_chat_context=true"
+    );
+
+    // 3b. Missing/deleted `node:` refs MUST fail closed even when allowed_source_ids is None
+    kb.upsert_weave_insight(
+        &crate::kb_store::StoredWeaveInsight {
+            id: "ins-missing-node".into(),
+            fingerprint: "fp-missing-node".into(),
+            kind: "hidden_dependency".into(),
+            severity: "high".into(),
+            confidence: 0.9,
+            title: "引用已删除或不存在节点的洞察必须严格隔离".into(),
+            summary: "悬空 node: 依据不可泄露".into(),
+            action_suggestion: "不可展示".into(),
+            workstream_ids: vec![],
+            related_node_ids: vec![],
+            evidence_refs: vec!["node:deleted-or-missing-node-id".into()],
+            status: "active".into(),
+            resolution_note: None,
+            valid_from_ms: Some(ts),
+            valid_until_ms: None,
+            run_id: None,
+            created_ms: ts,
+            updated_ms: ts,
+            resolved_ms: None,
+        },
+        false,
+    )
+    .unwrap();
+    let missing_check = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "list_weave_insights", "status": "active" }),
+        &cfg_no_vis,
+    );
+    assert!(missing_check.ok);
+    let missing_ids: Vec<String> = missing_check.result.unwrap()["insights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !missing_ids.contains(&"ins-missing-node".to_owned()),
+        "insight citing missing/deleted node: ref must fail closed even when allowed_source_ids=None"
+    );
+
+    // 4. estimate_weave_cost & get_weave_status work cleanly over scoped bridge
+    let est_out = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "estimate_weave_cost", "scope": "recent_7d" }),
+        &cfg,
+    );
+    assert!(est_out.ok);
+    let st_out = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_weave_status" }),
+        &cfg,
+    );
+    assert!(st_out.ok);
 }

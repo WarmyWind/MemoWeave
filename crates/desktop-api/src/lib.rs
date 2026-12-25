@@ -69,6 +69,8 @@ pub trait DesktopCore: Send + Sync {
     fn native_audio_level(&self,_callback:std::sync::Arc<dyn Fn(serde_json::Value)+Send+Sync>){}
     /// Native host callback for real-time audio persistence & knowledge filing activity (`memoweave-audio-activity`).
     fn native_audio_activity(&self,_callback:std::sync::Arc<dyn Fn(serde_json::Value)+Send+Sync>){}
+    /// Native host callback for real-time Deep Knowledge Weaving progress updates (`memoweave-kb-weave-progress`).
+    fn native_kb_weave_progress(&self,_callback:std::sync::Arc<dyn Fn(serde_json::Value)+Send+Sync>){}
     /// Native host callback invoked when global shortcut ergonomics settings are updated.
     fn native_shortcuts_changed(&self,_callback:std::sync::Arc<dyn Fn(SystemErgonomicsSettings)->Vec<String>+Send+Sync>){}
     fn native_perception_paused(&self) -> bool { false }

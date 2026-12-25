@@ -276,6 +276,15 @@ mod host {
                         }
                     });
                 }));
+                let weave_progress_handle = app.handle().clone();
+                core.native_kb_weave_progress(Arc::new(move |payload| {
+                    let target = weave_progress_handle.clone();
+                    let _ = weave_progress_handle.run_on_main_thread(move || {
+                        if let Some(window) = target.get_webview_window("main") {
+                            let _ = window.emit("memoweave-kb-weave-progress", payload);
+                        }
+                    });
+                }));
                 let shortcut_handle = app.handle().clone();
                 if let Some(mgr) = crate::global_shortcuts::GlobalShortcutManager::start(Arc::new(move |ev_name| {
                     let target = shortcut_handle.clone();

@@ -699,6 +699,116 @@ export interface KbCommitmentCompletedView {
   undo_available: boolean;
 }
 
+export type KbWeaveScope = 'recent_7d' | 'recent_30d' | 'all';
+
+export type KbWeaveRunStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface KbWeaveCostEstimate {
+  scope: KbWeaveScope | string;
+  total_items: number;
+  cached_items: number;
+  pending_items: number;
+  estimated_input_tokens: number;
+  estimated_output_tokens: number;
+  estimated_total_tokens: number;
+  estimated_llm_calls: number;
+  estimated_duration_secs: number;
+  backend_label: string;
+  is_local_model: boolean;
+  llm_ready: boolean;
+  high_cost_warning: boolean;
+  warning_message?: string | null;
+}
+
+export interface KbWeaveRunStatusView {
+  run_id: string;
+  mode: string;
+  status: KbWeaveRunStatus | string;
+  stage: string;
+  backend_label: string;
+  estimated_tokens: number;
+  max_token_budget: number;
+  tokens_in: number;
+  tokens_out: number;
+  llm_calls: number;
+  total_items: number;
+  completed_items: number;
+  nodes_upserted: number;
+  edges_upserted: number;
+  workstreams_upserted: number;
+  insights_created: number;
+  pause_reason?: string | null;
+  error_message?: string | null;
+  started_ms: number;
+  updated_ms: number;
+  finished_ms?: number | null;
+}
+
+export interface KbWorkstreamMilestone {
+  date?: string | null;
+  title: string;
+  status?: string | null;
+  evidence_ref?: string | null;
+}
+
+export interface KbWorkstreamItem {
+  id: string;
+  title: string;
+  workstream_kind: string;
+  cadence?: string | null;
+  health_status: string;
+  summary_md: string;
+  current_state: string;
+  milestones: KbWorkstreamMilestone[];
+  member_node_ids: string[];
+  key_people_ids: string[];
+  evidence_refs: string[];
+  valid_from_ms?: number | null;
+  valid_until_ms?: number | null;
+  last_activity_ms: number;
+  origin: string;
+  user_pinned: boolean;
+  archived: boolean;
+  updated_ms: number;
+}
+
+export interface KbWeaveInsightItem {
+  id: string;
+  kind: string;
+  severity: string;
+  confidence: number;
+  title: string;
+  summary: string;
+  action_suggestion: string;
+  workstream_ids: string[];
+  related_node_ids: string[];
+  evidence_refs: string[];
+  status: string;
+  valid_from_ms?: number | null;
+  valid_until_ms?: number | null;
+  created_ms: number;
+  updated_ms: number;
+  resolved_ms?: number | null;
+}
+
+export interface KbWorkstreamsView {
+  workstreams: KbWorkstreamItem[];
+  total: number;
+}
+
+export interface KbWeaveInsightsView {
+  insights: KbWeaveInsightItem[];
+  total: number;
+  active_count: number;
+  high_severity_count: number;
+}
+
 export type KbAction =
   | { kind: 'kb_list_graph'; query?: KbGraphQuery }
   | { kind: 'kb_create_node'; input: KbCreateNodeInput }
@@ -819,6 +929,49 @@ export type KbAction =
       entry_id: string;
       todo_status: 'done' | 'open' | 'cancelled';
       note?: string | null;
+    }
+  | {
+      kind: 'kb_estimate_weave_cost';
+      scope?: KbWeaveScope | string | null;
+    }
+  | {
+      kind: 'kb_get_weave_status';
+      run_id?: string | null;
+    }
+  | {
+      kind: 'kb_start_weave_run';
+      scope?: KbWeaveScope | string | null;
+      confirmed_token_estimate?: number | null;
+      max_token_budget?: number | null;
+      engine_override?: string | null;
+    }
+  | {
+      kind: 'kb_resume_weave_run';
+      run_id: string;
+      max_token_budget?: number | null;
+    }
+  | {
+      kind: 'kb_pause_or_cancel_weave_run';
+      run_id: string;
+      cancel: boolean;
+    }
+  | {
+      kind: 'kb_list_workstreams';
+      include_archived?: boolean | null;
+      limit?: number | null;
+    }
+  | {
+      kind: 'kb_list_weave_insights';
+      status?: string | null;
+      kind_filter?: string | null;
+      workstream_id?: string | null;
+      limit?: number | null;
+    }
+  | {
+      kind: 'kb_resolve_weave_insight';
+      insight_id: string;
+      status: 'active' | 'accepted' | 'dismissed' | 'resolved';
+      note?: string | null;
     };
 
 export type KbView =
@@ -866,4 +1019,9 @@ export type KbView =
   | { kind: 'voice_bookmarks'; bookmarks: VoiceBookmarkItem[] }
   | { kind: 'kb_daily_digest'; digest: KbDailyDigestView }
   | { kind: 'kb_open_commitments'; result: KbOpenCommitmentsView }
-  | { kind: 'kb_commitment_completed'; result: KbCommitmentCompletedView };
+  | { kind: 'kb_commitment_completed'; result: KbCommitmentCompletedView }
+  | { kind: 'kb_weave_cost_estimate'; estimate: KbWeaveCostEstimate }
+  | { kind: 'kb_weave_status'; run: KbWeaveRunStatusView | null }
+  | { kind: 'kb_workstreams'; result: KbWorkstreamsView }
+  | { kind: 'kb_weave_insights'; result: KbWeaveInsightsView }
+  | { kind: 'kb_weave_insight_resolved'; insight: KbWeaveInsightItem; active_count: number };

@@ -179,6 +179,7 @@ pub struct DesktopRoot {
     self_weak: std::sync::OnceLock<Weak<DesktopRoot>>,
     remote_backup_scheduler: Mutex<Option<crate::backup_recovery::RemoteBackupScheduler>>,
     work_briefing_scheduler: Mutex<Option<crate::work_briefings::WorkBriefingScheduler>>,
+    kb_weave: Arc<crate::kb_weave::KbWeaveManager>,
     kb_undo: Mutex<crate::kb_undo::KbUndoStack>,
     folder_organizer: crate::folder_organizer::FolderOrganizerState,
     pub(crate) chat_sessions_lock: Mutex<()>,
@@ -208,6 +209,44 @@ pub(crate) fn now() -> TimeMark {
 impl DesktopRoot {
     pub(crate) fn is_globally_stopped(&self) -> bool {
         self.controls.blocked()
+    }
+    pub(crate) fn controls_signal(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.controls.signal.clone()
+    }
+    pub(crate) fn llm_ref(&self) -> &Arc<crate::desktop_llm::DesktopLlm> {
+        &self.llm
+    }
+    pub(crate) fn kb_weave_ref(&self) -> &Arc<crate::kb_weave::KbWeaveManager> {
+        &self.kb_weave
+    }
+    pub(crate) fn self_weak_arc(&self) -> Weak<DesktopRoot> {
+        self.self_weak.get().cloned().unwrap_or_default()
+    }
+    fn weave_external_provider_allowed(&self, model_provider: &str) -> bool {
+        !self.controls.blocked()
+            && self.profile.memory_allowed(Stage::QueryDisplay)
+            && crate::desktop_agent::allowed(&self.profile, model_provider)
+            && crate::agent_background::allowed(&self.profile, model_provider)
+    }
+    pub(crate) fn weave_external_backend_status(&self) -> Option<(String, bool)> {
+        let rt = self.agent.lock().ok()?;
+        let r = rt.as_ref()?;
+        let allowed = self.weave_external_provider_allowed(&r.backend.model_provider);
+        let m = r.backend.model.trim();
+        let label = if m.is_empty() {
+            format!("外部代理 · {}", r.harness_id)
+        } else {
+            format!("外部代理 · {} ({m})", r.harness_id)
+        };
+        Some((label, allowed))
+    }
+    pub(crate) fn weave_external_backend_transport(
+        &self,
+    ) -> Option<(Arc<crate::codex_dispatch::CodexTransport>, bool)> {
+        let rt = self.agent.lock().ok()?;
+        let r = rt.as_ref()?;
+        let allowed = self.weave_external_provider_allowed(&r.backend.model_provider);
+        Some((r.transport.clone(), allowed))
     }
     pub(crate) fn kb_undo_lock(
         &self,
@@ -970,9 +1009,11 @@ impl DesktopRoot {
             && self.pi.control_quiescent()
             && self.llm.control_quiescent()
             && self.imports.control_quiescent()
+            && self.kb_weave.quiescent()
     }
     fn restrict_local_before_exit(&self) {
         let _ = self.works.suspend();
+        self.kb_weave.request_stop();
         let remote_sched = self
             .remote_backup_scheduler
             .lock()

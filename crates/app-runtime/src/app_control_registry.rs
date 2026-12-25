@@ -207,6 +207,12 @@ impl AppControlRegistry {
             ("memoweave_export_knowledge", _) => {
                 "导出目标路径位于织记托管 exports/ 目录之外，需由用户显式确认后再写入。".into()
             }
+            ("memoweave_kb_manage", "start_deep_weave") => {
+                "启动 AI 深度知识梳理将由大模型跨文档精读并重构工作脉络与战略洞察，可能消耗较多 Token 额度，需由用户显式确认。".into()
+            }
+            ("memoweave_kb_manage", "resume_deep_weave") => {
+                "继续执行 AI 深度知识梳理将消耗剩余模型 Token 额度，需由用户显式确认。".into()
+            }
             ("memoweave_capture_and_perception", "start_audio") => {
                 "开启麦克风或系统音频采集涉及隐私权限，需由用户显式确认。".into()
             }

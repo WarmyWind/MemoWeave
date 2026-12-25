@@ -75,8 +75,10 @@ pub(crate) fn query_has_evolution_intent(query: &str) -> bool {
     let q = query.to_lowercase();
     const CUES: &[&str] = &[
         "变化", "变更", "演进", "改动", "调整", "改成了", "改为", "最新决议", "最新方案",
-        "之前", "原定", "最初", "现在", "对比", "推翻", "取消", "作废", "替代", "冲突",
-        "矛盾", "不一致", "evolution", "changed", "supersede", "contradict", "latest decision",
+        "最新口径", "最新标准", "最新流程", "最新制度", "制度更新", "口径变化", "规则变化",
+        "标准变化", "修订", "之前", "原定", "最初", "现在", "对比", "推翻", "取消", "作废",
+        "替代", "冲突", "矛盾", "不一致", "evolution", "changed", "supersede", "contradict",
+        "latest decision", "policy change",
     ];
     CUES.iter().any(|c| q.contains(c))
 }
@@ -120,7 +122,9 @@ pub(crate) fn normalize_intel_subject(raw: &str) -> String {
         "初版决议", "终审决议", "最新决议", "最新方案", "初版方案", "旧版方案", "新版方案",
         "预算调整决策", "预算决议", "架构选型", "存储选型", "模型选型", "交付排期", "同步策略",
         "架构评审", "技术评审", "方案评审", "评审会", "架构白皮书", "技术白皮书", "架构方案",
-        "规格书", "规格文档", "会议纪要", "会议决议", "决策记录", "第一期", "第二期", "第三期",
+        "规格书", "规格文档", "会议纪要", "会议决议", "决策记录", "管理制度", "管理办法",
+        "操作规范", "作业规范", "考核口径", "统计口径", "审批流程", "处置方案", "升级机制",
+        "运营周报", "经营分析", "复盘报告", "服务协议", "执行标准", "第一期", "第二期", "第三期",
         "一期", "二期", "三期", "修订版", "更新版", "初版", "终版", "旧版", "新版",
         "选型", "决议", "决策", "方案", "纪要", "白皮书", "录音",
     ];
@@ -233,7 +237,8 @@ fn extract_baseline_choice(segment: &str) -> Option<(String, String)> {
 pub(crate) fn query_has_blocker_or_weekly_intent(query: &str) -> bool {
     let q = query.to_lowercase();
     const BLOCKER_CUES: &[&str] = &[
-        "阻塞", "卡点", "卡住", "风险", "瓶颈", "难点", "受阻", "blocker", "blocked", "risk",
+        "阻塞", "卡点", "卡住", "风险", "瓶颈", "难点", "受阻", "隐患", "停滞", "搁置",
+        "blocker", "blocked", "risk", "bottleneck", "stalled",
     ];
     BLOCKER_CUES.iter().any(|c| q.contains(c))
         || (crate::kb_context::query_has_weekly_scope(query)
@@ -249,9 +254,11 @@ fn decision_line_authority(line: &str) -> u8 {
     let lc = spoken.to_lowercase();
     const BINDING_CUES: &[&str] = &[
         "最终拍板", "拍板", "最终决定", "最终决议", "最终核定", "一致同意", "正式采用", "定案",
+        "正式生效", "正式施行", "即刻执行", "下发执行", "颁布", "统一按",
         "会议决议", "调整为改用", "调整为采用", "改为采用", "改为使用", "核定为", "变更为",
         "调整为", "调整至", "切换为", "切换到", "替换为", "改用", "改为", "上调至", "下调至",
-        "延期至", "final decision", "approved", "switched to", "replaced with",
+        "修订为", "统一为", "升级为", "延期至", "final decision", "approved", "switched to",
+        "replaced with",
     ];
     if BINDING_CUES.iter().any(|c| lc.contains(c)) {
         return 3;
@@ -278,20 +285,43 @@ fn has_retraction_cue(text: &str) -> bool {
 fn has_supersession_cue(text: &str) -> bool {
     let lc = text.to_lowercase();
     [
-        "改为", "改用", "调整为", "变更为", "切换为", "替换为", "更新为", "上调至", "下调至",
-        "延期至", "推迟至", "最终", "拍板", "核定为", "终审", "最新", "新版", "修订", "替代",
-        "取代", "superseded", "replaced", "switched", "updated to",
+        "改为", "改用", "调整为", "变更为", "切换为", "替换为", "更新为", "修订为", "统一为",
+        "升级为", "上调至", "下调至", "延期至", "推迟至", "最终", "拍板", "核定为", "终审",
+        "最新", "新版", "修订", "替代", "取代", "正式施行", "下发新版", "superseded",
+        "replaced", "switched", "updated to",
     ]
     .iter()
     .any(|k| lc.contains(k))
 }
 
+/// Negative compound guards excluding operational transaction amounts (`调账金额`, `退费金额`,
+/// `开票金额`, `账单金额`, `赔付金额`, `减免金额`, `回现费用`, `结算金额`, etc.) from ever
+/// misfiring as `"预算金额"`.
+const OPERATIONAL_AMOUNT_GUARDS: &[&str] = &[
+    "调账", "退费", "退款", "退还", "开票", "发票", "账单", "赔付", "赔偿", "减免", "回现",
+    "返现", "结算金额", "交易金额", "扣款", "代扣", "违约金", "滞纳金", "罚金", "罚款",
+    "营收", "流水", "订单金额", "实收", "应收", "回款", "核销", "充值", "提现", "手续费",
+    "服务费", "差旅费", "快递费", "物流费", "客诉", "理赔", "冲正", "报销", "押金",
+    "保证金", "佣金", "提成", "分润", "单笔", "笔均", "客单", "偏离阈值", "误差阈值",
+    "告警阈值",
+];
+
+fn has_budget_prefix_operational_guard(prefix: &str) -> bool {
+    // Inspect the local clause immediately preceding the budget/quotation keyword or number.
+    let local = prefix
+        .rsplit(['。', '；', ';', '，', ',', '\n', '\r'])
+        .next()
+        .unwrap_or(prefix);
+    OPERATIONAL_AMOUNT_GUARDS.iter().any(|g| local.contains(g))
+}
+
 fn parse_budget_value_with_line(
     text: &str,
 ) -> Option<((String, String), Option<(String, String)>, String)> {
-    const KEYS: &[&str] = &["预算", "经费", "报价", "费用", "成本", "budget"];
+    // Require explicit budget/quotation cues (never bare operational `"费用"` / `"成本"`).
+    const KEYS: &[&str] = &["预算", "经费", "报价", "核定费用", "budget"];
     let parse_first = |seg: &str| -> Option<(String, String)> {
-        let chars: Vec<char> = seg.chars().take(28).collect();
+        let chars: Vec<char> = seg.chars().take(36).collect();
         let mut i = 0;
         while i < chars.len() && !chars[i].is_ascii_digit() {
             i += 1;
@@ -299,38 +329,111 @@ fn parse_budget_value_with_line(
         if i >= chars.len() {
             return None;
         }
+        let before_num: String = chars[..i].iter().collect();
+        if has_budget_prefix_operational_guard(&before_num) {
+            return None;
+        }
+        // Detect explicit currency prefix immediately preceding the digits (e.g. `¥120,000`,
+        // `$50k`, `RMB 80000`, `USD 12000`).
+        let before_trim = before_num
+            .trim_end_matches(|c: char| matches!(c, ' ' | '\t' | ':' | '：' | '为' | '约'));
+        let before_lc = before_trim.to_ascii_lowercase();
+        let prefix_currency: Option<&'static str> = if before_trim.ends_with('¥')
+            || before_trim.ends_with('￥')
+        {
+            Some("¥")
+        } else if before_trim.ends_with('$') {
+            Some("$")
+        } else if before_trim.ends_with('€') {
+            Some("€")
+        } else if before_trim.ends_with('£') {
+            Some("£")
+        } else if ["rmb", "cny", "usd"].iter().any(|code| {
+            before_lc.strip_suffix(code).is_some_and(|head| {
+                !head
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            })
+        }) {
+            if before_lc.ends_with("usd") {
+                Some("$")
+            } else {
+                Some("¥")
+            }
+        } else {
+            None
+        };
+
         let num_start = i;
         while i < chars.len() && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | ',')) {
             i += 1;
         }
         let num: String = chars[num_start..i].iter().filter(|&&c| c != ',').collect();
-        if num.is_empty() {
+        if num.is_empty() || num.starts_with('.') || num.ends_with('.') {
             return None;
         }
-        let rest: String = chars[i..].iter().take(3).collect();
-        if rest.starts_with('-') || rest.starts_with('/') || rest.starts_with('年') {
+        // Skip optional inline spaces between digits and currency/magnitude unit (e.g. `180 万元`, `5000 元`).
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        let rest: String = chars[i..].iter().take(6).collect();
+        let rest_lc = rest.to_ascii_lowercase();
+        // Reject dates, percentages, and non-monetary counts/units immediately following digits.
+        if rest.starts_with([
+            '-', '/', '年', '月', '日', '号', '%', '％', '‰', '个', '条', '次', '天', '人', '名',
+            '位', '台', '家', '份', '套', '笔', '单', '项', '级', '档', '倍', '秒',
+        ]) || rest.starts_with("小时")
+            || rest.starts_with("分钟")
+            || rest.starts_with("元旦")
+        {
             return None;
         }
-        let unit = if rest.starts_with("万元") {
-            "万元"
-        } else if rest.starts_with('万') {
-            "万"
-        } else if rest.starts_with("亿元") {
-            "亿元"
-        } else if rest.starts_with('元') {
-            "元"
-        } else if rest.to_ascii_lowercase().starts_with('k') {
-            "k"
-        } else if rest.to_ascii_lowercase().starts_with('m') {
-            "m"
-        } else {
-            ""
+        let next_after = |n: usize| -> Option<char> { rest_lc.chars().nth(n) };
+        let ascii_boundary = |n: usize| -> bool {
+            !next_after(n).is_some_and(|c| c.is_ascii_alphanumeric())
         };
-        if unit.is_empty() && num.len() < 3 {
+        let (unit, norm_unit) = if rest.starts_with("亿元") {
+            ("亿元", "亿")
+        } else if rest.starts_with('亿') {
+            ("亿", "亿")
+        } else if rest.starts_with("万元") {
+            ("万元", "万")
+        } else if rest.starts_with('万') {
+            ("万", "万")
+        } else if rest.starts_with("千元") {
+            ("千元", "千")
+        } else if rest.starts_with("元人民币") || rest.starts_with('元') || rest.starts_with("人民币") {
+            ("元", "")
+        } else if rest_lc.starts_with("cny") && ascii_boundary(3) {
+            ("CNY", "")
+        } else if rest_lc.starts_with("rmb") && ascii_boundary(3) {
+            ("RMB", "")
+        } else if rest_lc.starts_with("usd") && ascii_boundary(3) {
+            ("USD", "usd")
+        } else if rest_lc.starts_with('k') && ascii_boundary(1) {
+            ("k", "k")
+        } else if rest_lc.starts_with('m') && ascii_boundary(1) {
+            ("m", "m")
+        } else if rest_lc.starts_with('w') && ascii_boundary(1) {
+            ("w", "万")
+        } else {
+            ("", "")
+        };
+        // Mandatory currency or magnitude unit: never treat bare unitless IDs/counts/codes as budget.
+        if unit.is_empty() && prefix_currency.is_none() {
             return None;
         }
-        let raw = format!("{num}{unit}");
-        let norm = format!("{num}{}", unit.trim_end_matches('元')).to_ascii_lowercase();
+        let raw = if let Some(pc) = prefix_currency {
+            if unit.is_empty() || matches!(unit, "k" | "m") {
+                format!("{pc}{num}{unit}")
+            } else {
+                format!("{num}{unit}")
+            }
+        } else {
+            format!("{num}{unit}")
+        };
+        let norm = format!("{num}{norm_unit}").to_ascii_lowercase();
         Some((raw, norm))
     };
     let mut best: Option<(u8, (String, String), Option<(String, String)>, String)> = None;
@@ -339,6 +442,25 @@ fn parse_budget_value_with_line(
         let mut line_match: Option<((String, String), Option<(String, String)>)> = None;
         'kw_loop: for &kw in KEYS {
             for (pos, _) in lc.match_indices(kw) {
+                if kw.is_ascii() {
+                    let left_ok = pos == 0
+                        || !lc[..pos]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    let end = pos + kw.len();
+                    let right_ok = end >= lc.len()
+                        || !lc[end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    if !left_ok || !right_ok {
+                        continue;
+                    }
+                }
+                if has_budget_prefix_operational_guard(&lc[..pos]) {
+                    continue;
+                }
                 let start = (pos + kw.len()).min(lc.len());
                 let tail = if lc.len() == line.len() && line.is_char_boundary(start) {
                     &line[start..]
@@ -349,6 +471,9 @@ fn parse_budget_value_with_line(
                     .split(['。', '；', ';', '\n', '\r'])
                     .next()
                     .unwrap_or(tail);
+                if has_budget_prefix_operational_guard(clause) && kw == "报价" {
+                    continue;
+                }
                 for cue in [
                     "调整为", "调整至", "核定为", "变更为", "上调至", "下调至", "改为", "增至", "降至",
                 ] {
@@ -371,6 +496,98 @@ fn parse_budget_value_with_line(
             let auth = decision_line_authority(line);
             if best.as_ref().is_none_or(|(b_auth, _, _, _)| auth >= *b_auth) {
                 best = Some((auth, val, old_v, line.trim().to_owned()));
+            }
+        }
+    }
+    best.map(|(_, val, old_v, line)| (val, old_v, line))
+}
+
+/// Parses explicit governance / operations / policy standard values and transitions
+/// (e.g. `"考核口径由月度实收调整为季度净回款"`, `"审批流程：先部门复核后财务终审"`,
+/// `"服务标准SLA调整为99.99%"`) so non-software domains receive first-class decision evolution tracking.
+fn parse_policy_rule_value_with_line(
+    text: &str,
+) -> Option<((String, String), Option<(String, String)>, String)> {
+    const KEYS: &[&str] = &[
+        "考核口径", "统计口径", "结算口径", "执行标准", "服务标准", "分级标准", "验收标准",
+        "审批流程", "处置流程", "升级机制", "处置方案", "管理制度", "操作规范", "作业规范",
+        "运营策略", "sla", "kpi", "sop", "policy",
+    ];
+    let mut best: Option<(u8, (String, String), Option<(String, String)>, String)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lc = trimmed.to_lowercase();
+        let mut line_match: Option<((String, String), Option<(String, String)>)> = None;
+        'kw_loop: for &kw in KEYS {
+            for (pos, _) in lc.match_indices(kw) {
+                if kw.is_ascii() {
+                    let left_ok = pos == 0
+                        || !lc[..pos]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    let end = pos + kw.len();
+                    let right_ok = end >= lc.len()
+                        || !lc[end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    if !left_ok || !right_ok {
+                        continue;
+                    }
+                }
+                let start = (pos + kw.len()).min(lc.len());
+                let tail = if lc.len() == trimmed.len() && trimmed.is_char_boundary(start) {
+                    &trimmed[start..]
+                } else {
+                    &lc[start..]
+                };
+                let clause = tail
+                    .split(['。', '；', ';', '\n', '\r'])
+                    .next()
+                    .unwrap_or(tail);
+                for cue in [
+                    "调整为", "修订为", "变更为", "统一为", "升级为", "改为", "更新为", "切换为",
+                    "replaced with", "changed to", "updated to",
+                ] {
+                    if let Some(p) = clause.rfind(cue) {
+                        let after = &clause[p + cue.len()..];
+                        if let Some(new_v) = clean_choice_span(after) {
+                            let before = &clause[..p];
+                            let old_v = before
+                                .rsplit(['由', '从', ':', '：'])
+                                .next()
+                                .and_then(clean_choice_span)
+                                .filter(|o| o.1 != new_v.1);
+                            line_match = Some((new_v, old_v));
+                            break 'kw_loop;
+                        }
+                    }
+                }
+                // Explicit `Key: Value` or `Key定为Value` assignment
+                let assigned = clause
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix([':', '：'])
+                    .or_else(|| {
+                        ["定为", "明确为", "规定为", "执行标准为"]
+                            .iter()
+                            .find_map(|c| clause.find(c).map(|p| &clause[p + c.len()..]))
+                    });
+                if let Some(rhs) = assigned
+                    && let Some(v) = clean_choice_span(rhs)
+                {
+                    line_match = Some((v, None));
+                    break 'kw_loop;
+                }
+            }
+        }
+        if let Some((val, old_v)) = line_match {
+            let auth = decision_line_authority(trimmed);
+            if best.as_ref().is_none_or(|(b_auth, _, _, _)| auth >= *b_auth) {
+                best = Some((auth, val, old_v, trimmed.to_owned()));
             }
         }
     }
@@ -606,11 +823,13 @@ fn collect_matching_lines<'a>(body: &'a str, needles: &[&str], max_bytes: usize)
 
 fn collect_decision_salient_lines<'a>(body: &'a str) -> Vec<&'a str> {
     const ZH_DECISION_NEEDLES: &[&str] = &[
-        "预算", "经费", "报价", "费用", "成本",
+        "预算", "经费", "报价", "核定费用",
         "负责", "主责", "牵头", "对接",
         "延期", "推迟", "顺延", "上线", "交付", "截止", "到期",
         "采用", "使用", "选型", "定为", "选择", "改为", "改用", "切换", "替换", "变更", "调整",
+        "修订", "统一为", "升级为",
         "存储", "数据库", "消息队列", "方案：", "方案:",
+        "制度", "规范", "标准", "口径", "流程", "规则", "机制", "策略", "条款", "指标", "阈值",
         "取消", "作废", "废止", "推翻", "撤回", "否决", "终止", "放弃",
     ];
     if body.len() > 2400 {
@@ -618,7 +837,7 @@ fn collect_decision_salient_lines<'a>(body: &'a str) -> Vec<&'a str> {
         if lines.is_empty() && body.bytes().any(|b| b.is_ascii_lowercase()) {
             const EN_NEEDLES: &[&str] = &[
                 "budget", "owner", "using", "adopted", "switched", "replaced", "cancelled",
-                "retracted",
+                "retracted", "sla", "kpi", "sop", "policy",
             ];
             let mut end = body.len().min(48_000);
             while end > 0 && !body.is_char_boundary(end) {
@@ -651,11 +870,13 @@ fn collect_decision_salient_lines<'a>(body: &'a str) -> Vec<&'a str> {
 
 fn line_has_any_decision_signal(line: &str) -> bool {
     const ZH_CUES: &[&str] = &[
-        "预算", "经费", "报价", "费用", "成本",
+        "预算", "经费", "报价", "核定费用",
         "负责", "主责", "牵头", "对接",
         "延期", "推迟", "顺延", "上线", "交付", "截止", "到期",
         "采用", "使用", "选型", "定为", "选择", "改为", "改用", "切换", "替换", "变更", "调整",
+        "修订", "统一为", "升级为",
         "存储", "数据库", "消息队列", "方案：", "方案:",
+        "制度", "规范", "标准", "口径", "流程", "规则", "机制", "策略", "条款", "指标", "阈值",
         "取消", "作废", "废止", "推翻", "撤回", "否决", "终止", "放弃",
     ];
     if ZH_CUES.iter().any(|k| line.contains(k)) {
@@ -665,7 +886,7 @@ fn line_has_any_decision_signal(line: &str) -> bool {
         let lc = line.to_ascii_lowercase();
         const EN_CUES: &[&str] = &[
             "budget", "owner", "using", "adopted", "switched", "replaced", "cancelled",
-            "retracted",
+            "retracted", "sla", "kpi", "sop", "policy",
         ];
         return EN_CUES.iter().any(|k| lc.contains(k));
     }
@@ -809,7 +1030,7 @@ pub(crate) fn detect_decision_evolutions(
                 .split(['，', ',', '；', ';', '。'])
                 .find(|seg| {
                     let s = seg.to_lowercase();
-                    ["预算", "经费", "报价", "费用", "成本", "budget"]
+                    ["预算", "经费", "报价", "核定费用", "budget"]
                         .iter()
                         .any(|k| s.contains(k))
                 })
@@ -876,12 +1097,38 @@ pub(crate) fn detect_decision_evolutions(
                 excerpt: matched_line.chars().take(180).collect(),
             });
         }
+        let mut matched_policy_line: Option<String> = None;
+        if let Some(((raw, norm), inline_old, matched_line)) =
+            parse_policy_rule_value_with_line(&salient_buf)
+        {
+            let (speaker, _) = strip_speaker_prefix(&matched_line);
+            let line_sup = title_sup
+                || inline_old.is_some()
+                || has_supersession_cue(&matched_line);
+            let line_ret = title_ret || has_retraction_cue(&matched_line);
+            matched_policy_line = Some(matched_line.clone());
+            facets.push(ExtractedFacet {
+                rec,
+                subject: subject.clone(),
+                group_key: gkey.clone(),
+                dimension: "规则与标准",
+                raw_value: raw,
+                norm_value: norm,
+                inline_old,
+                speaker,
+                retracted: line_ret,
+                superseding: line_sup,
+                excerpt: matched_line.chars().take(180).collect(),
+            });
+        }
         // Multi-speaker authority-ranked choice extraction: prefer binding resolutions (`最终拍板`
         // / `改为` / `一致同意`) over earlier tentative suggestions (`我建议先...`)!
         let mut best_choice: Option<(u8, (String, String), Option<(String, String)>, &str)> = None;
         for line in std::iter::once(rec.title.as_str()).chain(salient_buf.lines().skip(1)) {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty()
+                || matched_policy_line.as_deref().is_some_and(|p| p == trimmed)
+            {
                 continue;
             }
             if let Some(((raw, norm), inline_old)) = extract_decision_choice_claim(trimmed) {
@@ -1871,5 +2118,103 @@ mod tests {
         assert_eq!(old_d.unwrap().0, "4月12日");
         let (hao_d, _) = parse_deadline_value("截止日期：12月5号").unwrap();
         assert_eq!(hao_d.0, "12月5日");
+    }
+
+    #[test]
+    fn phase6_budget_parser_eliminates_operational_and_unitless_false_positives() {
+        // Operational transaction amounts MUST NEVER parse as "预算金额"
+        let false_cases = [
+            "本月调账金额 12500元，已复核入账。",
+            "异常工单退费金额 3200元，按常规流程处理。",
+            "客户开票金额 85000元，账单金额 85000元。",
+            "客诉赔付金额 2000元，减免金额 500元。",
+            "渠道回现费用 4800元，单笔手续费 15元。",
+            "华东区结算金额 26万元，当月营收流水 180万元。",
+            "成本中心 8001 报销单号 20260412。",
+            "报价单编号 1024，报价偏离阈值 18%，延迟 120ms。",
+            "扶摇日志引擎升级，冷热分层检索成本同比下降48%。",
+            "退费报价 5000元，赔付报价 2000元。",
+            "budget code 4096 in 120ms latency window.",
+        ];
+        for sample in false_cases {
+            assert!(
+                parse_budget_value_with_line(sample).is_none(),
+                "MUST NOT misfire as 预算金额 on: {sample}"
+            );
+        }
+
+        // Genuine budgets/quotations with currency/magnitude units MUST still parse accurately
+        let (v1, old1, _) =
+            parse_budget_value_with_line("项目预算从180万调整为260万元，已终审核定。").unwrap();
+        assert_eq!(v1.0, "260万元");
+        assert_eq!(v1.1, "260万");
+        assert_eq!(old1.unwrap().1, "180万");
+
+        let (v2, _, _) = parse_budget_value_with_line("最终核准经费 120万。").unwrap();
+        assert_eq!(v2.1, "120万");
+
+        let (v3, _, _) = parse_budget_value_with_line("年度服务报价：¥85,000").unwrap();
+        assert_eq!(v3.0, "¥85000");
+        assert_eq!(v3.1, "85000");
+
+        let (v4, _, _) = parse_budget_value_with_line("Q4 budget approved at $150k.").unwrap();
+        assert_eq!(v4.0, "$150k");
+        assert_eq!(v4.1, "150k");
+
+        let (v5, _, _) = parse_budget_value_with_line("核定费用 50万元").unwrap();
+        assert_eq!(v5.1, "50万");
+
+        // Spaced CJK currency/magnitude units (`180 万元`, `5000 元`) MUST parse cleanly while `元旦` stays rejected
+        let (v6, _, _) = parse_budget_value_with_line("预算调整为 180 万元，二审通过。").unwrap();
+        assert_eq!(v6.0, "180万元");
+        assert_eq!(v6.1, "180万");
+        let (v7, _, _) = parse_budget_value_with_line("项目经费核定 5000 元").unwrap();
+        assert_eq!(v7.0, "5000元");
+        assert_eq!(v7.1, "5000");
+        assert!(parse_budget_value_with_line("预算单号 1024 元旦前提交").is_none());
+    }
+
+    #[test]
+    fn phase6_policy_rule_evolution_tracks_non_software_governance_changes() {
+        let r1 = IntelEvidenceRecord {
+            id: "gov-1".into(),
+            kind: "document".into(),
+            modality: "document".into(),
+            title: "华东运营考核口径规范".into(),
+            body: "考核口径：按月度实收计算，审批流程：先部门复核后财务终审。".into(),
+            subject_hint: Some("华东运营".into()),
+            group_key: Some("华东运营".into()),
+            owner_hints: vec![],
+            occurred_date: Some("2026-03-01".into()),
+            timestamp_ms: 1_772_323_200_000,
+            source_label: "文档".into(),
+            tags: vec![],
+            todo_status: None,
+        };
+        let r2 = IntelEvidenceRecord {
+            id: "gov-2".into(),
+            kind: "decision".into(),
+            modality: "voice".into(),
+            title: "华东运营考核口径最新决议".into(),
+            body: "林知微：正式施行新规，考核口径由月度实收调整为季度净回款。".into(),
+            subject_hint: Some("华东运营".into()),
+            group_key: Some("华东运营".into()),
+            owner_hints: vec![],
+            occurred_date: Some("2026-04-10".into()),
+            timestamp_ms: 1_775_779_200_000,
+            source_label: "语音".into(),
+            tags: vec![],
+            todo_status: None,
+        };
+        let (evos, sup) = detect_decision_evolutions(&[r1, r2]);
+        assert!(
+            evos.iter().any(|e| {
+                e.dimension == "规则与标准"
+                    && e.status == "superseded"
+                    && e.latest.value.contains("季度净回款")
+            }),
+            "expected governance rule evolution, got: {evos:?}"
+        );
+        assert_eq!(sup.get("gov-1").map(String::as_str), Some("gov-2"));
     }
 }

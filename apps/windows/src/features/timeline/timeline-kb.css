@@ -1040,6 +1040,8 @@
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .tl-quick-capture-kinds button:hover {
   background: var(--surface-alt);
@@ -1809,7 +1811,7 @@ button.tl-pulse-project-chip:hover {
     flex-shrink: 0;
   }
   .tl-pulse-commitment-chip {
-    max-width: 224px;
+    max-width: 280px;
   }
   .tl-pulse-todo-item {
     max-width: 220px;

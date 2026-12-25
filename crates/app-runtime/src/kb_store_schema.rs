@@ -185,6 +185,115 @@ pub fn hot_path_indexes_migration() -> Migration {
     }
 }
 
+/// Phase 6 LLM-native knowledge weaving schema (`KBG/12`):
+/// resumable weave runs, content-addressed item distillation cache,
+/// organic bi-temporal workstreams, actionable cross-thread insights,
+/// and additive nullable bi-temporal columns on `kbg_edges`.
+pub fn knowledge_weaving_migration() -> Migration {
+    Migration {
+        owner: "KBG",
+        version: 12,
+        tables: &[
+            "kbg_weave_runs",
+            "kbg_weave_items",
+            "kbg_workstreams",
+            "kbg_weave_insights",
+        ],
+        sql: "CREATE TABLE IF NOT EXISTS kbg_weave_runs(
+            run_id TEXT PRIMARY KEY,
+            mode TEXT NOT NULL,
+            scope_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            backend_label TEXT NOT NULL DEFAULT '',
+            estimated_tokens INTEGER NOT NULL DEFAULT 0,
+            max_token_budget INTEGER NOT NULL DEFAULT 0,
+            tokens_in INTEGER NOT NULL DEFAULT 0,
+            tokens_out INTEGER NOT NULL DEFAULT 0,
+            llm_calls INTEGER NOT NULL DEFAULT 0,
+            total_items INTEGER NOT NULL DEFAULT 0,
+            completed_items INTEGER NOT NULL DEFAULT 0,
+            nodes_upserted INTEGER NOT NULL DEFAULT 0,
+            edges_upserted INTEGER NOT NULL DEFAULT 0,
+            workstreams_upserted INTEGER NOT NULL DEFAULT 0,
+            insights_created INTEGER NOT NULL DEFAULT 0,
+            cursor_json TEXT NOT NULL DEFAULT '{}',
+            pause_reason TEXT,
+            error_message TEXT,
+            started_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            finished_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS kbg_weave_runs_status_idx ON kbg_weave_runs(status, updated_ms DESC);
+        CREATE TABLE IF NOT EXISTS kbg_weave_items(
+            item_key TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            content_sha256 TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            distilled_json TEXT NOT NULL DEFAULT '{}',
+            tokens_in INTEGER NOT NULL DEFAULT 0,
+            tokens_out INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY(item_key, schema_version)
+        );
+        CREATE INDEX IF NOT EXISTS kbg_weave_items_run_idx ON kbg_weave_items(run_id, status);
+        CREATE INDEX IF NOT EXISTS kbg_weave_items_hash_idx ON kbg_weave_items(item_key, schema_version, content_sha256);
+        CREATE TABLE IF NOT EXISTS kbg_workstreams(
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            workstream_kind TEXT NOT NULL DEFAULT 'project',
+            cadence TEXT NOT NULL DEFAULT 'ad_hoc',
+            health_status TEXT NOT NULL DEFAULT 'on_track',
+            summary_md TEXT NOT NULL DEFAULT '',
+            current_state TEXT NOT NULL DEFAULT '',
+            milestones_json TEXT NOT NULL DEFAULT '[]',
+            member_node_ids_json TEXT NOT NULL DEFAULT '[]',
+            key_people_ids_json TEXT NOT NULL DEFAULT '[]',
+            evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+            valid_from_ms INTEGER,
+            valid_until_ms INTEGER,
+            last_activity_ms INTEGER NOT NULL DEFAULT 0,
+            origin TEXT NOT NULL DEFAULT 'llm_woven',
+            user_pinned INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            run_id TEXT,
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS kbg_workstreams_active_idx ON kbg_workstreams(archived, user_pinned DESC, last_activity_ms DESC);
+        CREATE TABLE IF NOT EXISTS kbg_weave_insights(
+            id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'medium',
+            confidence REAL NOT NULL DEFAULT 0.7,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            action_suggestion TEXT NOT NULL DEFAULT '',
+            workstream_ids_json TEXT NOT NULL DEFAULT '[]',
+            related_node_ids_json TEXT NOT NULL DEFAULT '[]',
+            evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active',
+            resolution_note TEXT,
+            valid_from_ms INTEGER,
+            valid_until_ms INTEGER,
+            run_id TEXT,
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            resolved_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS kbg_weave_insights_status_idx ON kbg_weave_insights(status, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS kbg_weave_insights_kind_idx ON kbg_weave_insights(kind, status, updated_ms DESC);
+        ALTER TABLE kbg_edges ADD COLUMN valid_from_ms INTEGER;
+        ALTER TABLE kbg_edges ADD COLUMN valid_until_ms INTEGER;
+        ALTER TABLE kbg_edges ADD COLUMN confidence REAL;
+        ALTER TABLE kbg_edges ADD COLUMN superseded_by_edge_id TEXT;
+        CREATE INDEX IF NOT EXISTS kbg_edges_bitemporal_active_idx ON kbg_edges(deleted, superseded_by_edge_id, valid_until_ms);",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredKbNode {
     pub id: String,
@@ -317,4 +426,115 @@ pub struct StoredReportMeta {
     pub archived: bool,
     pub archived_at: Option<String>,
     pub deleted: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BiTemporalEdgeMeta {
+    pub valid_from_ms: Option<i64>,
+    pub valid_until_ms: Option<i64>,
+    pub confidence: Option<f64>,
+    pub superseded_by_edge_id: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredBiTemporalEdge {
+    pub edge: StoredKbEdge,
+    pub valid_from_ms: Option<i64>,
+    pub valid_until_ms: Option<i64>,
+    pub confidence: Option<f64>,
+    pub superseded_by_edge_id: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredWeaveRun {
+    pub run_id: String,
+    pub mode: String,
+    pub scope_json: String,
+    pub schema_version: i32,
+    pub status: String,
+    pub stage: String,
+    pub backend_label: String,
+    pub estimated_tokens: u64,
+    pub max_token_budget: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub llm_calls: u32,
+    pub total_items: u32,
+    pub completed_items: u32,
+    pub nodes_upserted: u32,
+    pub edges_upserted: u32,
+    pub workstreams_upserted: u32,
+    pub insights_created: u32,
+    pub cursor_json: String,
+    pub pause_reason: Option<String>,
+    pub error_message: Option<String>,
+    pub started_ms: i64,
+    pub updated_ms: i64,
+    pub finished_ms: Option<i64>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredWeaveItem {
+    pub item_key: String,
+    pub schema_version: i32,
+    pub content_sha256: String,
+    pub run_id: String,
+    pub status: String,
+    pub distilled_json: String,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub updated_ms: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredWorkstream {
+    pub id: String,
+    pub title: String,
+    pub workstream_kind: String,
+    pub cadence: String,
+    pub health_status: String,
+    pub summary_md: String,
+    pub current_state: String,
+    pub milestones_json: String,
+    pub member_node_ids: Vec<String>,
+    pub key_people_ids: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_until_ms: Option<i64>,
+    pub last_activity_ms: i64,
+    pub origin: String,
+    pub user_pinned: bool,
+    pub archived: bool,
+    pub run_id: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredWeaveInsight {
+    pub id: String,
+    pub fingerprint: String,
+    pub kind: String,
+    pub severity: String,
+    pub confidence: f64,
+    pub title: String,
+    pub summary: String,
+    pub action_suggestion: String,
+    pub workstream_ids: Vec<String>,
+    pub related_node_ids: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub status: String,
+    pub resolution_note: Option<String>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_until_ms: Option<i64>,
+    pub run_id: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub resolved_ms: Option<i64>,
 }

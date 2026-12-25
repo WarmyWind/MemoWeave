@@ -1489,10 +1489,13 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
             } else {
                 None
             };
-            crate::kb_context::query_kb_context_scoped(
+            let allow_visual_weave_refs =
+                cfg.allow_visual_chat_context && cfg.allowed_source_ids.is_none();
+            crate::kb_context::query_kb_context_scoped_with_visual_weave(
                 kb,
                 pcp_for_scope,
                 Some(&cm_scope),
+                allow_visual_weave_refs,
                 q,
                 hops,
                 limit,
@@ -1594,6 +1597,12 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
     }
     if !sub.open_commitments.is_empty() {
         payload["open_commitments"] = json!(sub.open_commitments);
+    }
+    if !sub.workstreams.is_empty() {
+        payload["workstreams"] = json!(sub.workstreams);
+    }
+    if !sub.weave_insights.is_empty() {
+        payload["weave_insights"] = json!(sub.weave_insights);
     }
     if recency_intent {
         let current_date = crate::kb_context::current_shanghai_date();
@@ -2682,6 +2691,410 @@ mod tests {
         assert!(raw_fb.contains("OUT_OF_ALLOWLIST_TOKEN"), "filter_timeline (Case B) must allow other permitted source when allowlist=None: {raw_fb}");
         assert!(!raw_fb.contains("999万"), "filter_timeline (Case B) leaked permit_source-denied entry: {raw_fb}");
         assert!(!raw_fb.contains("HYBRID_LEAK_TOKEN"), "filter_timeline (Case B) leaked multi-ref denied entry: {raw_fb}");
+        drop(nopcp_h);
+    }
+
+    #[test]
+    fn phase6_query_kg_workstreams_and_weave_insights_fail_closed_privacy() {
+        use crate::kb_store::{StoredKbNode, StoredWeaveInsight, StoredWorkstream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let profile = root.profile().clone();
+        let snap = profile.policy().snapshot().unwrap();
+        let mut grants = snap.grants;
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [crate::profile::memory_resource()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        profile
+            .policy()
+            .replace_grants(snap.epochs.policy, grants, "phase6-weave-scope")
+            .unwrap();
+
+        let sources = Arc::new(SourceStore::new(
+            profile.storage().module_writer("ING").unwrap(),
+            profile.storage().read_view(),
+            Arc::new(profile.blobs().unwrap()),
+            Arc::new(|_, _| true),
+        ));
+        let kb = root.kb_store_for_test().clone();
+        let pcp = root.perception_store_for_test().clone();
+        let dev = profile.identity().device;
+        let epochs = profile.policy().cache_stamp().unwrap().epochs;
+        let now_dt = chrono::Utc::now();
+        let now_ts = now_dt.timestamp_millis();
+        let now_mark = TimeMark {
+            utc: now_dt,
+            original_timezone: "Asia/Shanghai".into(),
+            uncertainty_ms: 0,
+        };
+        let unavailable = Availability::Unavailable {
+            reason: UnavailableReason::Pending,
+        };
+
+        let seed_source = |res_id: &str, name: &str, text: &str| -> SourceRef {
+            let sr = SourceRef {
+                device_id: dev,
+                stream_id: StreamId::new(),
+                sequence: 1,
+            };
+            let rev = RevisionRef {
+                entity_id: EntityId::new(),
+                revision_id: RevisionId::new(),
+                number: 1,
+            };
+            let rec = SourceRecord {
+                schema_version: 1,
+                source: sr.clone(),
+                revision: rev,
+                kind: SourceKind::ImportedDocument,
+                resource: Resource {
+                    channel: Channel::File,
+                    id: res_id.into(),
+                },
+                display_name: name.into(),
+                mime_type: "text/markdown".into(),
+                content_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                content_bytes: text.len() as u64,
+                time: TemporalContext {
+                    occurred: OccurrenceTime::Known {
+                        at: now_mark.clone(),
+                    },
+                    captured_at: now_mark.clone(),
+                    received_at: now_mark.clone(),
+                    recorded_at: now_mark.clone(),
+                    valid: None,
+                    monotonic: None,
+                },
+                provenance: None,
+                purpose: ImportPurpose::Background,
+                use_scope: UseScope::LongTerm,
+                availability: SourceAvailability {
+                    raw: Availability::Available,
+                    excerpt: unavailable.clone(),
+                    transcript: unavailable.clone(),
+                    image: unavailable.clone(),
+                },
+                processing: ProcessingState::Received,
+                lifecycle: SourceLifecycle::Active,
+                epochs: epochs.clone(),
+            };
+            let accepted = sources.accept(rec, text.as_bytes()).unwrap();
+            sources
+                .publish_representation(
+                    &sr,
+                    &accepted.revision,
+                    RepresentationView {
+                        source: sr.clone(),
+                        revision: accepted.revision.clone(),
+                        units: vec![ParsedUnit {
+                            unit: DocumentUnit::Text,
+                            text: text.into(),
+                            audio_range: None,
+                        }],
+                        gaps: vec![],
+                        audio_layout: None,
+                        image_layout: None,
+                        extensions: vec![],
+                    },
+                    false,
+                )
+                .unwrap();
+            sr
+        };
+
+        let ref_ok = seed_source("pub-ws", "凌云主线公开周报.md", "凌云网关主线公开排期正常。");
+        let ref_deny = seed_source("secret-ws", "凌云机密风控报告.md", "凌云机密补偿金细节。");
+        let ref_other = seed_source("other-ws", "凌云非白名单文档.md", "凌云额外协作说明。");
+        let ok_key = ref_ok.idempotency_key();
+        let deny_key = ref_deny.idempotency_key();
+        let other_key = ref_other.idempotency_key();
+
+        let tl_ok_ev = EntityId::new();
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: tl_ok_ev,
+            entry_type: "meeting".into(),
+            source_type: "audio".into(),
+            title: "凌云公开例会".into(),
+            body: "凌云公开排期同步。".into(),
+            occurred_date: "2026-12-25".into(),
+            occurred_time: "10:00".into(),
+            occurred_ms: now_ts - 60_000,
+            tags: vec![],
+            project_id: Some("kg-lingyun".into()),
+            person_ids: vec![],
+            todo_status: None,
+            source_ref: Some(ref_ok.clone()),
+            extra_source_refs: vec![],
+            source_label: Some("公开例会".into()),
+            dedupe_key: Some("p6-priv-tl-ok".into()),
+            created_ms: now_ts - 60_000,
+            updated_ms: now_ts - 60_000,
+            deleted: false,
+        })
+        .unwrap();
+
+        kb.upsert_node(&StoredKbNode {
+            id: "kg-lingyun".into(),
+            kind: "project".into(),
+            title: "凌云网关项目".into(),
+            summary: "凌云网关核心升级主线。".into(),
+            tags: vec![],
+            aliases: vec![],
+            project_id: None,
+            role: None,
+            identity: None,
+            verified: true,
+            origin: "manual".into(),
+            evidence_ids: vec![ok_key.clone()],
+            created_ms: now_ts,
+            updated_ms: now_ts,
+            deleted: false,
+        })
+        .unwrap();
+        kb.upsert_node(&StoredKbNode {
+            id: "kg-secret-node".into(),
+            kind: "topic".into(),
+            title: "机密审计节点".into(),
+            summary: "内部机密审计。".into(),
+            tags: vec![],
+            aliases: vec![],
+            project_id: None,
+            role: None,
+            identity: None,
+            verified: true,
+            origin: "manual".into(),
+            evidence_ids: vec![deny_key.clone()],
+            created_ms: now_ts,
+            updated_ms: now_ts,
+            deleted: false,
+        })
+        .unwrap();
+
+        let mk_ws = |id: &str, title: &str, summary: &str, refs: Vec<String>| StoredWorkstream {
+            id: id.into(),
+            title: title.into(),
+            workstream_kind: "project".into(),
+            cadence: "weekly".into(),
+            health_status: "at_risk".into(),
+            summary_md: summary.into(),
+            current_state: "推进中".into(),
+            milestones_json: "[]".into(),
+            member_node_ids: vec!["kg-lingyun".into()],
+            key_people_ids: vec![],
+            evidence_refs: refs,
+            valid_from_ms: Some(now_ts - 86_400_000),
+            valid_until_ms: None,
+            last_activity_ms: now_ts,
+            origin: "deep_weave".into(),
+            user_pinned: false,
+            archived: false,
+            run_id: Some("run-priv".into()),
+            created_ms: now_ts,
+            updated_ms: now_ts,
+        };
+        kb.upsert_workstreams_batch(
+            &[
+                mk_ws("ws-ok", "凌云公开主线", "WS_OK_TOKEN", vec![ok_key.clone()]),
+                mk_ws("ws-deny", "凌云机密主线", "WS_DENY_TOKEN", vec![deny_key.clone()]),
+                mk_ws("ws-mixed", "凌云混合主线", "WS_MIXED_TOKEN", vec![ok_key.clone(), deny_key.clone()]),
+                mk_ws("ws-other", "凌云白名单外主线", "WS_OTHER_TOKEN", vec![other_key.clone()]),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let mk_ins = |id: &str, title: &str, summary: &str, refs: Vec<String>| StoredWeaveInsight {
+            id: id.into(),
+            fingerprint: format!("fp-{id}"),
+            kind: "blocker".into(),
+            severity: "high".into(),
+            confidence: 0.92,
+            title: title.into(),
+            summary: summary.into(),
+            action_suggestion: String::new(),
+            workstream_ids: vec!["ws-ok".into()],
+            related_node_ids: vec!["kg-lingyun".into()],
+            evidence_refs: refs,
+            status: "active".into(),
+            resolution_note: None,
+            valid_from_ms: Some(now_ts - 86_400_000),
+            valid_until_ms: None,
+            run_id: Some("run-priv".into()),
+            created_ms: now_ts,
+            updated_ms: now_ts,
+            resolved_ms: None,
+        };
+        kb.upsert_weave_insights_batch(
+            &[
+                mk_ins("ins-ok", "凌云公开卡点", "INS_OK_TOKEN", vec![ok_key.clone()]),
+                mk_ins("ins-event-ok", "凌云会议事件卡点", "INS_EVENT_OK_TOKEN", vec![format!("event:{tl_ok_ev}")]),
+                mk_ins("ins-deny", "凌云机密卡点", "INS_DENY_TOKEN", vec![deny_key.clone()]),
+                mk_ins("ins-mixed", "凌云混合卡点", "INS_MIXED_TOKEN", vec![ok_key.clone(), deny_key.clone()]),
+                mk_ins("ins-other", "凌云白名单外卡点", "INS_OTHER_TOKEN", vec![other_key.clone()]),
+                mk_ins("ins-visual", "凌云屏幕卡点", "INS_VISUAL_TOKEN", vec!["visual:evt-1".into()]),
+                mk_ins("ins-empty", "凌云无源卡点", "INS_EMPTY_TOKEN", vec![]),
+            ],
+            false,
+        )
+        .unwrap();
+        // Insight whose `related_node_ids` carries `"node:<denied_node_id>"` MUST be blocked even when `allowed_source_ids = None`!
+        kb.upsert_weave_insight(
+            &StoredWeaveInsight {
+                id: "ins-node-prefix-deny".into(),
+                fingerprint: "fp-ins-node-prefix-deny".into(),
+                kind: "recurring_bottleneck".into(),
+                severity: "high".into(),
+                confidence: 0.96,
+                title: "带前缀机密节点卡点".into(),
+                summary: "INS_NODE_PREFIX_DENY_TOKEN".into(),
+                action_suggestion: String::new(),
+                workstream_ids: vec!["ws-ok".into()],
+                related_node_ids: vec!["node:kg-lingyun".into(), "node:kg-secret-node".into()],
+                evidence_refs: vec![ok_key.clone()],
+                status: "active".into(),
+                resolution_note: None,
+                valid_from_ms: Some(now_ts - 86_400_000),
+                valid_until_ms: None,
+                run_id: Some("run-priv".into()),
+                created_ms: now_ts,
+                updated_ms: now_ts,
+                resolved_ms: None,
+            },
+            false,
+        )
+        .unwrap();
+        // Make ins-empty have empty related_node_ids too so it has ZERO verified sources under strict allowlist
+        kb.upsert_weave_insight(
+            &StoredWeaveInsight {
+                id: "ins-ungrounded".into(),
+                fingerprint: "fp-ins-ungrounded".into(),
+                kind: "blocker".into(),
+                severity: "high".into(),
+                confidence: 0.95,
+                title: "无归属卡点".into(),
+                summary: "INS_UNGROUNDED_TOKEN".into(),
+                action_suggestion: String::new(),
+                workstream_ids: vec![],
+                related_node_ids: vec![],
+                evidence_refs: vec![],
+                status: "active".into(),
+                resolution_note: None,
+                valid_from_ms: Some(now_ts - 86_400_000),
+                valid_until_ms: None,
+                run_id: Some("run-priv".into()),
+                created_ms: now_ts,
+                updated_ms: now_ts,
+                resolved_ms: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        // Case A: strict allowed_source_ids = {ok_key} + permit_source denies "secret-ws"
+        let mut allow = BTreeSet::new();
+        allow.insert(ok_key.clone());
+        let pcp_case_b = pcp.clone();
+        let scoped_h = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources: sources.clone(),
+            memory: None,
+            kb: Some(kb.clone()),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::LongTerm,
+            permit_source: Arc::new(|r| r.resource.id != "secret-ws"),
+            allowed_source_ids: Some(allow),
+            max_calls: 16,
+            allow_visual_chat_context: false,
+            perception: Some(pcp),
+            turn_visuals: None,
+            app_control_root: None,
+            allow_high_risk: false,
+        })
+        .unwrap();
+
+        let (st_a, val_a) = http_post(
+            scoped_h.addr,
+            "/v1/query_kg",
+            Some(scoped_h.spec().token.as_str()),
+            r#"{"query":"凌云网关项目最近有哪些卡点？"}"#,
+        );
+        let raw_a = val_a.to_string();
+        assert_eq!(st_a, 200, "{raw_a}");
+        assert!(raw_a.contains("WS_OK_TOKEN"), "permitted workstream must surface: {raw_a}");
+        assert!(raw_a.contains("INS_OK_TOKEN"), "permitted active insight must surface: {raw_a}");
+        assert!(raw_a.contains("INS_EVENT_OK_TOKEN"), "permitted event:<uuid> insight must surface: {raw_a}");
+        assert!(!raw_a.contains("WS_DENY_TOKEN"), "denied workstream leaked: {raw_a}");
+        assert!(!raw_a.contains("WS_MIXED_TOKEN"), "mixed-source workstream leaked: {raw_a}");
+        assert!(!raw_a.contains("WS_OTHER_TOKEN"), "out-of-allowlist workstream leaked: {raw_a}");
+        assert!(!raw_a.contains("INS_DENY_TOKEN"), "denied insight leaked: {raw_a}");
+        assert!(!raw_a.contains("INS_MIXED_TOKEN"), "mixed-source insight leaked: {raw_a}");
+        assert!(!raw_a.contains("INS_OTHER_TOKEN"), "out-of-allowlist insight leaked: {raw_a}");
+        assert!(!raw_a.contains("INS_VISUAL_TOKEN"), "visual insight leaked under strict allowlist: {raw_a}");
+        assert!(!raw_a.contains("INS_NODE_PREFIX_DENY_TOKEN"), "node:<denied> insight leaked under strict allowlist: {raw_a}");
+        assert!(!raw_a.contains("INS_UNGROUNDED_TOKEN"), "ungrounded empty-ref insight leaked under strict allowlist: {raw_a}");
+
+        // Also test broad strategic query under strict allowlist
+        let (st_s, val_s) = http_post(
+            scoped_h.addr,
+            "/v1/query_kg",
+            Some(scoped_h.spec().token.as_str()),
+            r#"{"query":"最近有哪些卡点、隐性依赖，下周最该优先做什么？"}"#,
+        );
+        let raw_s = val_s.to_string();
+        assert_eq!(st_s, 200, "{raw_s}");
+        assert!(raw_s.contains("WS_OK_TOKEN"), "strategic query must retain permitted workstream: {raw_s}");
+        assert!(raw_s.contains("INS_OK_TOKEN"), "strategic query must retain permitted insight: {raw_s}");
+        assert!(!raw_s.contains("INS_UNGROUNDED_TOKEN"), "strategic query leaked ungrounded insight under strict allowlist: {raw_s}");
+        assert!(!raw_s.contains("INS_DENY_TOKEN"), "strategic query leaked denied insight: {raw_s}");
+        drop(scoped_h);
+
+        // Case B: allowed_source_ids = None, perception = Some(pcp), allow_visual_chat_context = false
+        // -> permit_source & allow_visual_chat_context gate MUST STILL fail closed on visual:* weave refs!
+        let nopcp_h = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources,
+            memory: None,
+            kb: Some(kb),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::LongTerm,
+            permit_source: Arc::new(|r| r.resource.id != "secret-ws"),
+            allowed_source_ids: None,
+            max_calls: 16,
+            allow_visual_chat_context: false,
+            perception: Some(pcp_case_b),
+            turn_visuals: None,
+            app_control_root: None,
+            allow_high_risk: false,
+        })
+        .unwrap();
+        let (st_b, val_b) = http_post(
+            nopcp_h.addr,
+            "/v1/query_kg",
+            Some(nopcp_h.spec().token.as_str()),
+            r#"{"query":"凌云网关项目最近有哪些卡点？"}"#,
+        );
+        let raw_b = val_b.to_string();
+        assert_eq!(st_b, 200, "{raw_b}");
+        assert!(raw_b.contains("WS_OK_TOKEN"), "Case B must retain permitted workstream: {raw_b}");
+        assert!(raw_b.contains("WS_OTHER_TOKEN"), "Case B without allowlist must include other permitted workstream: {raw_b}");
+        assert!(!raw_b.contains("WS_DENY_TOKEN"), "Case B leaked permit_source-denied workstream: {raw_b}");
+        assert!(!raw_b.contains("WS_MIXED_TOKEN"), "Case B leaked mixed-source workstream: {raw_b}");
+        assert!(!raw_b.contains("INS_DENY_TOKEN"), "Case B leaked permit_source-denied insight: {raw_b}");
+        assert!(!raw_b.contains("INS_MIXED_TOKEN"), "Case B leaked mixed-source insight: {raw_b}");
+        assert!(!raw_b.contains("INS_VISUAL_TOKEN"), "Case B leaked visual insight when perception=None: {raw_b}");
+        assert!(!raw_b.contains("INS_NODE_PREFIX_DENY_TOKEN"), "Case B leaked node:<denied> insight when allowlist=None: {raw_b}");
         drop(nopcp_h);
     }
 }

@@ -20,6 +20,31 @@ pub(crate) fn fact_state(fact: &FactView) -> &'static str {
         "unconfirmed"
     }
 }
+fn predicate_display_prefix(predicate: &str) -> Option<&'static str> {
+    match predicate.trim().to_ascii_lowercase().as_str() {
+        "budget" => Some("预算"),
+        "metric" | "kpi_target" => Some("指标"),
+        "policy_rule" => Some("规则"),
+        "decision" => Some("决议"),
+        "schedule" => Some("排期"),
+        "risk" => Some("风险"),
+        "dependency" => Some("依赖"),
+        "constraint" => Some("约定"),
+        _ => None,
+    }
+}
+
+fn field_str(fields: &BTreeMap<String, serde_json::Value>, key: &str) -> Option<String> {
+    fields.get(key).and_then(|v| {
+        let s = v
+            .as_str()
+            .map(str::trim)
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string());
+        (!s.is_empty()).then_some(s)
+    })
+}
+
 fn fact_label(fact: &FactView) -> String {
     let fields = &fact.claim.body.fields;
     let raw = if fact.claim.body.predicate.starts_with("mention.") {
@@ -30,25 +55,30 @@ fn fact_label(fact: &FactView) -> String {
                 .and_then(|v| v.as_str())
                 .unwrap_or("待核对对象")
         )
+    } else if let (Some(lbl), Some(val)) = (
+        field_str(fields, "label").or_else(|| field_str(fields, "attribute")),
+        field_str(fields, "value")
+            .or_else(|| field_str(fields, "target"))
+            .or_else(|| field_str(fields, "threshold"))
+            .or_else(|| field_str(fields, "terms")),
+    ) {
+        let unit = field_str(fields, "unit")
+            .or_else(|| field_str(fields, "currency"))
+            .unwrap_or_default();
+        format!("{lbl}：{val}{unit}")
     } else if fact.claim.body.predicate == "budget" {
         format!(
             "预算：{}{}",
             ["budget", "amount", "cost"]
                 .iter()
-                .find_map(|k| fields.get(*k))
-                .map(|v| v
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string()))
+                .find_map(|k| field_str(fields, k))
                 .unwrap_or_else(|| "待核对".into()),
-            fields
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
+            field_str(fields, "currency").unwrap_or_default()
         )
     } else {
-        fields
+        let vals = fields
             .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "project_name" | "unit" | "currency"))
             .take(2)
             .map(|(_, v)| {
                 v.as_str()
@@ -56,7 +86,14 @@ fn fact_label(fact: &FactView) -> String {
                     .unwrap_or_else(|| v.to_string())
             })
             .collect::<Vec<_>>()
-            .join("；")
+            .join("；");
+        let unit = field_str(fields, "unit")
+            .or_else(|| field_str(fields, "currency"))
+            .unwrap_or_default();
+        match predicate_display_prefix(&fact.claim.body.predicate) {
+            Some(prefix) if !vals.is_empty() => format!("{prefix}：{vals}{unit}"),
+            _ => format!("{vals}{unit}"),
+        }
     };
     format!(
         "{} · {}",

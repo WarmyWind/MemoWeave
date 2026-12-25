@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..');
+const cacheDir = path.join(root, 'node_modules', '.cache');
+fs.mkdirSync(cacheDir, { recursive: true });
+
+async function loadTs(relPath) {
+  const out = path.join(cacheDir, `mw-r78-${path.basename(relPath)}.${process.pid}.${Date.now()}.mjs`);
+  await build({
+    entryPoints: [path.resolve(root, relPath)],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    jsx: 'automatic',
+    packages: 'external',
+    loader: { '.css': 'empty' },
+    outfile: out,
+  });
+  try {
+    return await import(pathToFileURL(out).href);
+  } finally {
+    fs.rmSync(out, { force: true });
+  }
+}
+
+const weaveHelpersMod = await loadTs('src/features/graph/weaveHelpers.ts');
+const deepWeaveModalMod = await loadTs('src/features/graph/KbDeepWeaveModal.tsx');
+const progressDockMod = await loadTs('src/features/graph/KbWeaveProgressDock.tsx');
+const cockpitMod = await loadTs('src/features/graph/WorkstreamInsightsCockpit.tsx');
+const graphSurfaceMod = await loadTs('src/features/graph/GraphSurface.tsx');
+const paletteMod = await loadTs('src/features/search/commandPaletteHelpers.ts');
+
+function assertAllButtonsHaveType(html, context) {
+  const tags = html.match(/<button\b[^>]*>/g) ?? [];
+  assert.ok(tags.length > 0, `${context}: expected at least one <button>`);
+  for (const tag of tags) {
+    assert.ok(tag.includes('type="button"'), `${context}: button missing explicit type="button": ${tag}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// R78-T1: Fluid Adaptive Typography System & Font-Scale-Aware Graph Cards
+// ---------------------------------------------------------------------------
+test('R78-T1: typography.css defines dual-track scale + CJK/EN wrapping, folder names avoid break-all, and Graph card scaling clamps safely', () => {
+  const typoCss = fs.readFileSync(path.resolve(root, 'src/styles/typography.css'), 'utf8');
+  assert.ok(typoCss.includes('--mw-chrome-scale:'));
+  assert.ok(typoCss.includes('--mw-graph-font-scale:'));
+  assert.ok(typoCss.includes('--type-base:'));
+  assert.ok(typoCss.includes('text-wrap: balance;'));
+  assert.ok(typoCss.includes('text-wrap: pretty;'));
+  assert.ok(typoCss.includes('line-break: strict;'));
+  assert.ok(typoCss.includes(':root[data-font-size-px]'));
+
+  // Synced pre-hydration WCAG AA tokens in theme.css
+  const themeCss = fs.readFileSync(path.resolve(root, 'src/features/appearance/theme.css'), 'utf8');
+  assert.ok(themeCss.includes('--warning: #9a5b0b;'));
+  assert.ok(themeCss.includes('--positive: #0f766e;'));
+  assert.ok(themeCss.includes('--muted: #556377;'));
+
+  // Folder display name no longer splits English words mid-word
+  const fiCss = fs.readFileSync(path.resolve(root, 'src/features/import/folder-import.css'), 'utf8');
+  const rootNameBlock = fiCss.match(/\.fi-root-name\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(rootNameBlock.includes('word-break: normal'));
+  assert.ok(!rootNameBlock.includes('word-break: break-all'));
+
+  // Graph card font scale helper monotonically scales & clamps in [0.95, 1.24]
+  assert.equal(graphSurfaceMod.computeGraphCardFontScale(14), 1);
+  assert.ok(graphSurfaceMod.computeGraphCardFontScale(12) >= 0.95);
+  assert.ok(graphSurfaceMod.computeGraphCardFontScale(18) > 1.12 && graphSurfaceMod.computeGraphCardFontScale(18) < 1.2);
+  assert.ok(graphSurfaceMod.computeGraphCardFontScale(20) <= 1.24);
+  assert.equal(graphSurfaceMod.computeGraphCardFontScale(28), 1.24);
+});
+
+// ---------------------------------------------------------------------------
+// R78-T2: Deep Knowledge Weaving Pure Formatters & Evidence Parsing
+// ---------------------------------------------------------------------------
+test('R78-T2: weaveHelpers formats tokens, durations, calm severities, evidence refs, and clean Chat prompts without UUID leaks', () => {
+  assert.equal(weaveHelpersMod.formatTokenCount(850), '850');
+  assert.equal(weaveHelpersMod.formatTokenCount(12_500), '1.25 万');
+  assert.equal(weaveHelpersMod.formatTokenCount(180_000), '18 万');
+  assert.equal(weaveHelpersMod.formatDurationEstimate(45), '约 45 秒');
+  assert.equal(weaveHelpersMod.formatDurationEstimate(125), '约 2 分钟');
+
+  assert.equal(weaveHelpersMod.pickSuggestedTokenBudget({ estimated_total_tokens: 28_000 }), 50_000);
+  assert.equal(weaveHelpersMod.pickSuggestedTokenBudget({ estimated_total_tokens: 110_000 }), 150_000);
+  assert.equal(weaveHelpersMod.pickSuggestedTokenBudget({ estimated_total_tokens: 240_000 }), 300_000);
+  assert.equal(weaveHelpersMod.pickSuggestedTokenBudget({ estimated_total_tokens: 400_000 }), 0);
+
+  assert.equal(weaveHelpersMod.computeWeaveProgressPercent({ status: 'completed', total_items: 20, completed_items: 20 }), 100);
+  assert.equal(weaveHelpersMod.computeWeaveProgressPercent({ status: 'running', stage: 'link', total_items: 40, completed_items: 18 }), 45);
+
+  // Calm executive labels (zero crimson / zero danger tone)
+  assert.deepEqual(weaveHelpersMod.formatInsightSeverity('high'), { label: '优先关注', tone: 'warning' });
+  assert.deepEqual(weaveHelpersMod.formatWorkstreamHealth('at_risk'), { label: '存在卡点', tone: 'warning' });
+  assert.equal(weaveHelpersMod.formatInsightKindLabel('hidden_dependency'), '隐性跨脉络依赖');
+  assert.equal(weaveHelpersMod.formatWorkstreamKindLabel('recurring_cycle'), '周期运营');
+
+  assert.deepEqual(weaveHelpersMod.parseEvidenceRefTarget('timeline:ev-123'), { kind: 'event', id: 'ev-123' });
+  assert.deepEqual(weaveHelpersMod.parseEvidenceRefTarget('node:proj-1'), { kind: 'node', id: 'proj-1' });
+
+  const prompt = weaveHelpersMod.buildInsightAskPrompt({
+    id: 'ins-1',
+    kind: 'recurring_bottleneck',
+    severity: 'high',
+    confidence: 0.91,
+    title: '跨部门审批节点连续三周超 24h',
+    summary: '多份周报与语音会议均指出异常工单流转停滞。',
+    action_suggestion: '推动建立 24h 自动升级规则并由区域主管兜底。',
+    workstream_ids: ['ws-1'],
+    related_node_ids: ['proj-1'],
+    evidence_refs: ['timeline:550e8400-e29b-41d4-a716-446655440000'],
+    status: 'active',
+    created_ms: 1,
+    updated_ms: 1,
+  });
+  assert.ok(prompt.includes('反复出现的卡点'));
+  assert.ok(prompt.includes('24h 自动升级规则'));
+  assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(prompt), 'Prompt must never leak raw UUIDs');
+});
+
+// ---------------------------------------------------------------------------
+// R78-T3: KbDeepWeaveModal SSR — High-Token Warning, No-LLM Fallback & Live Stepper
+// ---------------------------------------------------------------------------
+test('R78-T3: KbDeepWeaveModal renders transparent token estimate, calm high-token warning, no-LLM fallback, and live stepper', () => {
+  const estimate = {
+    scope: 'recent_7d',
+    total_items: 42,
+    cached_items: 14,
+    pending_items: 28,
+    estimated_input_tokens: 82_000,
+    estimated_output_tokens: 18_000,
+    estimated_total_tokens: 100_000,
+    estimated_llm_calls: 12,
+    estimated_duration_secs: 95,
+    backend_label: '内置助手 · claude-sonnet-4',
+    is_local_model: false,
+    llm_ready: true,
+    high_cost_warning: true,
+  };
+
+  const htmlEstimate = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: null,
+      initialEstimate: estimate,
+      onClose: () => {},
+      onRunUpdated: () => {},
+      onOpenLocalCurate: () => {},
+    }),
+  );
+  assert.ok(htmlEstimate.includes('data-testid="kb-deep-weave-modal"'));
+  assert.ok(htmlEstimate.includes('data-testid="weave-high-token-warning"'));
+  assert.ok(htmlEstimate.includes('高 Token 消耗提醒'));
+  assert.ok(htmlEstimate.includes('10 万 Token'));
+  assert.ok(htmlEstimate.includes('28 项'));
+  assert.ok(htmlEstimate.includes('确认额度并开始梳理'));
+  assertAllButtonsHaveType(htmlEstimate, 'KbDeepWeaveModal estimate');
+
+  // Unconfigured LLM graceful state
+  const htmlNoLlm = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: null,
+      initialEstimate: { ...estimate, llm_ready: false },
+      onClose: () => {},
+      onRunUpdated: () => {},
+      onOpenModelSettings: () => {},
+    }),
+  );
+  assert.ok(htmlNoLlm.includes('data-testid="weave-no-llm-notice"'));
+  assert.ok(htmlNoLlm.includes('前往配置模型'));
+
+  // Active running progress stepper
+  const htmlRunning = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: {
+        run_id: 'run-42',
+        mode: 'deep',
+        status: 'running',
+        stage: 'workstream',
+        backend_label: '内置助手 · claude-sonnet-4',
+        estimated_tokens: 100_000,
+        max_token_budget: 150_000,
+        tokens_in: 41_000,
+        tokens_out: 9_000,
+        llm_calls: 6,
+        total_items: 28,
+        completed_items: 17,
+        nodes_upserted: 9,
+        edges_upserted: 21,
+        workstreams_upserted: 4,
+        insights_created: 3,
+        started_ms: 1,
+        updated_ms: 2,
+      },
+      onClose: () => {},
+      onRunUpdated: () => {},
+    }),
+  );
+  assert.ok(htmlRunning.includes('data-testid="weave-live-progress-panel"'));
+  assert.ok(htmlRunning.includes('17/28'));
+  assert.ok(htmlRunning.includes('5 万'));
+  assert.ok(htmlRunning.includes('转入后台运行'));
+  assertAllButtonsHaveType(htmlRunning, 'KbDeepWeaveModal running');
+});
+
+// ---------------------------------------------------------------------------
+// R78-T4: KbWeaveProgressDock & WorkstreamInsightsCockpit SSR
+// ---------------------------------------------------------------------------
+test('R78-T4: KbWeaveProgressDock & WorkstreamInsightsCockpit render grounded actionable insights and clean empty states', () => {
+  const dockHtml = renderToStaticMarkup(
+    createElement(progressDockMod.KbWeaveProgressDock, {
+      run: {
+        run_id: 'run-99',
+        mode: 'deep',
+        status: 'completed',
+        stage: 'done',
+        backend_label: 'claude-sonnet-4',
+        estimated_tokens: 60_000,
+        max_token_budget: 150_000,
+        tokens_in: 45_000,
+        tokens_out: 11_000,
+        llm_calls: 8,
+        total_items: 20,
+        completed_items: 20,
+        nodes_upserted: 6,
+        edges_upserted: 18,
+        workstreams_upserted: 5,
+        insights_created: 4,
+        started_ms: 1,
+        updated_ms: 2,
+      },
+      onRunUpdated: () => {},
+      onDismissCompleted: () => {},
+      onOpenModal: () => {},
+      onOpenCockpit: () => {},
+    }),
+  );
+  assert.ok(dockHtml.includes('data-testid="weave-progress-dock"'));
+  assert.ok(dockHtml.includes('新增 5 条脉络、4 项行动洞察'));
+  assertAllButtonsHaveType(dockHtml, 'KbWeaveProgressDock');
+
+  const sampleInsight = {
+    id: 'ins-1',
+    kind: 'hidden_dependency',
+    severity: 'high',
+    confidence: 0.92,
+    title: '月度报表口径变更直接影响华东履约考核看板',
+    summary: '财务修订统计维度后，运营侧 KPI 看板尚未同步更新字段。',
+    action_suggestion: '本周四前拉齐财务与数据平台团队确认统一口径。',
+    workstream_ids: ['ws-1'],
+    related_node_ids: ['proj-ops'],
+    evidence_refs: ['node:proj-ops', 'timeline:ev-1'],
+    status: 'active',
+    created_ms: 1,
+    updated_ms: 1,
+  };
+  const sampleWorkstream = {
+    id: 'ws-1',
+    title: '华东履约提效与跨部门协同专项',
+    workstream_kind: 'recurring_cycle',
+    cadence: 'weekly',
+    health_status: 'at_risk',
+    summary_md: '持续追踪华东区域 SLA 与跨部门异常处理效率。',
+    current_state: '本周聚焦 24h 自动升级落地。',
+    milestones: [{ date: '2026-12-25', title: '确认 24h 自动升级方案' }],
+    member_node_ids: ['proj-ops', 'p-lin'],
+    key_people_ids: ['p-lin'],
+    evidence_refs: ['timeline:ev-1'],
+    last_activity_ms: 1,
+    origin: 'llm_woven',
+    user_pinned: false,
+    archived: false,
+    updated_ms: 1,
+  };
+
+  const cockpitHtml = renderToStaticMarkup(
+    createElement(cockpitMod.WorkstreamInsightsCockpit, {
+      open: true,
+      insights: [sampleInsight],
+      workstreams: [sampleWorkstream],
+      onClose: () => {},
+      onRefresh: () => {},
+      onOpenDeepWeave: () => {},
+      onFocusNodeIds: () => {},
+      onOpenEvent: () => {},
+      onAskInChat: () => {},
+      onResolveInsight: () => {},
+    }),
+  );
+  assert.ok(cockpitHtml.includes('data-testid="workstream-insights-cockpit"'));
+  assert.ok(cockpitHtml.includes('优先关注'));
+  assert.ok(cockpitHtml.includes('隐性跨脉络依赖'));
+  assert.ok(cockpitHtml.includes('建议下一步：'));
+  assert.ok(cockpitHtml.includes('图谱高亮'));
+  assert.ok(cockpitHtml.includes('查看依据'));
+  assert.ok(cockpitHtml.includes('带入对话'));
+  assert.ok(cockpitHtml.includes('已采纳'));
+  assertAllButtonsHaveType(cockpitHtml, 'WorkstreamInsightsCockpit');
+
+  const emptyHtml = renderToStaticMarkup(
+    createElement(cockpitMod.WorkstreamInsightsCockpit, {
+      open: true,
+      insights: [],
+      workstreams: [],
+      onClose: () => {},
+      onOpenDeepWeave: () => {},
+      onFocusNodeIds: () => {},
+    }),
+  );
+  assert.ok(emptyHtml.includes('data-testid="cockpit-insights-empty"'));
+  assert.ok(emptyHtml.includes('启动 AI 深度梳理'));
+});
+
+// ---------------------------------------------------------------------------
+// R78-T5: Command Palette, MemoryGraphPane & main.tsx Integration
+// ---------------------------------------------------------------------------
+test('R78-T5: Ctrl+K ranks AI 深度梳理 at #1 and MemoryGraphPane/main wire weaving progress, cockpit & fontSizePx cleanly', () => {
+  const actions = paletteMod.buildInstantActions({
+    effectiveTheme: 'light',
+    appearanceMode: 'light',
+    today: '2026-12-25',
+  });
+  assert.equal(paletteMod.filterInstantActions(actions, '深度梳理')[0]?.id, 'open_deep_weave');
+  assert.equal(paletteMod.filterInstantActions(actions, 'weave')[0]?.id, 'open_deep_weave');
+  assert.equal(paletteMod.filterInstantActions(actions, '洞察')[0]?.id, 'open_deep_weave');
+
+  const graphSrc = fs.readFileSync(path.resolve(root, 'src/features/graph/MemoryGraphPane.tsx'), 'utf8');
+  assert.ok(graphSrc.includes('memoweave-kb-weave-progress'));
+  assert.ok(graphSrc.includes('<KbDeepWeaveModal'));
+  assert.ok(graphSrc.includes('<KbWeaveProgressDock'));
+  assert.ok(graphSrc.includes('<WorkstreamInsightsCockpit'));
+  assert.ok(graphSrc.includes('isWeaveIpcUnavailableError'));
+
+  const mainSrc = fs.readFileSync(path.resolve(root, 'src/main.tsx'), 'utf8');
+  assert.ok(mainSrc.includes("import './styles/typography.css'"));
+  assert.ok(mainSrc.includes('fontSizePx={appearance.font_size_px}'));
+  assert.ok(mainSrc.includes('openDeepWeaveNonce={graphDeepWeaveNonce}'));
+  assert.ok(mainSrc.includes('onOpenDeepWeave'));
+});
+
+// ---------------------------------------------------------------------------
+// R78-T6: Phase 6 CSS Accessibility, Collision-Free Graph Bar & Zero Crimson
+// ---------------------------------------------------------------------------
+test('R78-T6: weave-cockpit.css & graph-flagship.css enforce :focus-visible, reduced-motion, zero crimson, and collision-free 1024px layout', () => {
+  const weaveCss = fs.readFileSync(path.resolve(root, 'src/features/graph/weave-cockpit.css'), 'utf8');
+  assert.ok(weaveCss.includes(':focus-visible'));
+  assert.ok(weaveCss.includes('prefers-reduced-motion: reduce'));
+  assert.ok(!/#(?:dc2626|ef4444|b91c1c|991b1b)/i.test(weaveCss), 'weave-cockpit.css must never use crimson red');
+
+  const graphCss = fs.readFileSync(path.resolve(root, 'src/features/graph/graph-flagship.css'), 'utf8');
+  assert.ok(graphCss.includes('.graph-single-node-bar .graph-kind-badge'));
+  assert.ok(graphCss.includes('bottom: 62px;'));
+  assert.ok(graphCss.includes('--mw-graph-font-scale'));
+});

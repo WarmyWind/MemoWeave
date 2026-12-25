@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   ArrowLeft,
   Check,
   ChevronDown,
+  Compass,
   Copy,
   Download,
   FolderPlus,
@@ -23,7 +26,11 @@ import {
   kbArchiveItems,
   kbBuildNodesChatContext,
   kbCreateEdge,
+  kbGetWeaveStatus,
   kbListGraph,
+  kbListWeaveInsights,
+  kbListWorkstreams,
+  kbResolveWeaveInsight,
   kbUnarchiveItems,
   listKbGroomProposals,
   redoKbAction,
@@ -36,6 +43,9 @@ import {
   type KbNodesChatContextPayload,
   type KbReorganizeMode,
   type KbUndoState,
+  type KbWeaveInsightItem,
+  type KbWeaveRunStatusView,
+  type KbWorkstreamItem,
   type MemoryGraph,
 } from '../../bridge';
 import { InlineAlert } from '../../components/ui/InlineAlert';
@@ -79,8 +89,12 @@ import {
 import { GraphSurface, type GraphCamera, type GraphToolMode } from './GraphSurface';
 import { buildGraphExportSvg, exportGraphPng, type GraphVisualExportInput } from './graphVisualExport';
 import { KbCurateModal } from './KbCurateModal';
+import { KbDeepWeaveModal } from './KbDeepWeaveModal';
 import { KbExportModal } from './KbExportModal';
 import { KbNodeModal } from './KbNodeModal';
+import { KbWeaveProgressDock } from './KbWeaveProgressDock';
+import { WorkstreamInsightsCockpit } from './WorkstreamInsightsCockpit';
+import { isWeaveIpcUnavailableError } from './weaveHelpers';
 import {
   formatRedoTooltip,
   formatUndoTooltip,
@@ -100,6 +114,7 @@ import {
 } from './useAsyncGraphLayout';
 import './graph.css';
 import './graph-flagship.css';
+import './weave-cockpit.css';
 
 const EMPTY_GRAPH_NODES: readonly GraphNode[] = [];
 const EMPTY_GRAPH_EDGES: MemoryGraph['edges'] = [];
@@ -141,15 +156,19 @@ interface Props {
   peopleNonce?: number;
   refreshRevision: number;
   colors: AppearanceTokens;
+  fontSizePx?: number;
+  openDeepWeaveNonce?: number;
   returnTrailLabel?: string | null;
   onReturnTrail?: () => void;
   onEvent: (id: string) => void;
   onObservation: (id: string) => void;
   onClear: () => void;
   onOpenMemorySettings?: () => void;
+  onOpenModelSettings?: () => void;
   onOpenWatchedFolders?: () => void;
   onStartFolderImport?: () => void;
   onStartChatWithGraphContext?: (context: KbNodesChatContextPayload) => void;
+  onAskChatPrompt?: (prompt: string) => void;
 }
 
 export function MemoryGraphPane({
@@ -161,14 +180,18 @@ export function MemoryGraphPane({
   peopleNonce = 0,
   refreshRevision,
   colors,
+  fontSizePx = 14,
+  openDeepWeaveNonce = 0,
   returnTrailLabel = null,
   onReturnTrail,
   onEvent,
   onObservation,
   onClear,
   onOpenMemorySettings,
+  onOpenModelSettings,
   onStartFolderImport,
   onStartChatWithGraphContext,
+  onAskChatPrompt,
 }: Props) {
   const [snapshot, setSnapshot] = useState<KbGraphSnapshot | null>(null);
   const [groomSnapshot, setGroomSnapshot] = useState<KbGroomSnapshot | null>(null);
@@ -220,7 +243,17 @@ export function MemoryGraphPane({
   // Knowledge Base Modals & Context Menu
   const [createOpen, setCreateOpen] = useState(false);
   const [curateOpen, setCurateOpen] = useState(false);
+  const [deepWeaveOpen, setDeepWeaveOpen] = useState(false);
+  const [cockpitOpen, setCockpitOpen] = useState(false);
+  const [weaveRun, setWeaveRun] = useState<KbWeaveRunStatusView | null>(null);
+  const [dismissedWeaveRunId, setDismissedWeaveRunId] = useState<string | null>(null);
+  const [weaveInsights, setWeaveInsights] = useState<KbWeaveInsightItem[]>([]);
+  const [workstreams, setWorkstreams] = useState<KbWorkstreamItem[]>([]);
+  const [cockpitLoading, setCockpitLoading] = useState(false);
+  const [resolvingInsightId, setResolvingInsightId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const lastDeepWeaveNonceRef = useRef(0);
+  const lastWeaveStatusRef = useRef<string | null>(null);
   const [contextMenu, setContextMenu] = useState<GraphContextMenuState | null>(null);
   const [reorgModal, setReorgModal] = useState<{ open: boolean; mode: KbReorganizeMode; ids: string[] }>({
     open: false,
@@ -242,6 +275,158 @@ export function MemoryGraphPane({
   const lastCanvasNodeClickRef = useRef<{ nodeId: string; clientX: number; clientY: number; at: number } | null>(null);
 
   const triggerReload = useCallback(() => setLocalRev(n => n + 1), []);
+
+  const refreshWeaveCockpit = useCallback(async () => {
+    if (!connected) return;
+    setCockpitLoading(true);
+    try {
+      const [runRes, insightsRes, wsRes] = await Promise.all([
+        kbGetWeaveStatus().catch(err => (isWeaveIpcUnavailableError(err) ? null : undefined)),
+        kbListWeaveInsights({ limit: 40 }).catch(err => (isWeaveIpcUnavailableError(err) ? null : undefined)),
+        kbListWorkstreams({ include_archived: false, limit: 24 }).catch(err =>
+          isWeaveIpcUnavailableError(err) ? null : undefined,
+        ),
+      ]);
+      if (runRes !== undefined) {
+        setWeaveRun(runRes);
+        lastWeaveStatusRef.current = runRes?.status ?? null;
+      }
+      if (insightsRes !== undefined) setWeaveInsights(insightsRes?.insights ?? []);
+      if (wsRes !== undefined) setWorkstreams(wsRes?.workstreams ?? []);
+    } finally {
+      setCockpitLoading(false);
+    }
+  }, [connected]);
+
+  useEffect(() => {
+    if (!connected) {
+      setWeaveRun(null);
+      lastWeaveStatusRef.current = null;
+      setWeaveInsights([]);
+      setWorkstreams([]);
+      return;
+    }
+    void refreshWeaveCockpit();
+  }, [connected, refreshRevision, localRev, refreshWeaveCockpit]);
+
+  useEffect(() => {
+    if (openDeepWeaveNonce > 0 && openDeepWeaveNonce !== lastDeepWeaveNonceRef.current) {
+      lastDeepWeaveNonceRef.current = openDeepWeaveNonce;
+      setTopTab('canvas');
+      setDeepWeaveOpen(true);
+    }
+  }, [openDeepWeaveNonce]);
+
+  useEffect(() => {
+    if (!connected || !isTauri()) return;
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    void listen<KbWeaveRunStatusView>('memoweave-kb-weave-progress', ev => {
+      if (!alive || !ev.payload) return;
+      const next = ev.payload;
+      setWeaveRun(next);
+      if (next.status === 'completed' && lastWeaveStatusRef.current !== 'completed') {
+        void refreshWeaveCockpit();
+        triggerReload();
+      }
+      lastWeaveStatusRef.current = next.status;
+    })
+      .then(fn => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [connected, refreshWeaveCockpit, triggerReload]);
+
+  useEffect(() => {
+    if (!connected || weaveRun?.status !== 'running') return;
+    const timer = window.setInterval(() => {
+      void kbGetWeaveStatus(weaveRun.run_id)
+        .then(next => {
+          if (!next) return;
+          setWeaveRun(next);
+          if (next.status === 'completed' && lastWeaveStatusRef.current !== 'completed') {
+            lastWeaveStatusRef.current = 'completed';
+            void refreshWeaveCockpit();
+            triggerReload();
+          } else {
+            lastWeaveStatusRef.current = next.status;
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [connected, weaveRun?.status, weaveRun?.run_id, refreshWeaveCockpit, triggerReload]);
+
+  const activeInsightCount = useMemo(
+    () => weaveInsights.filter(i => i.status === 'active').length,
+    [weaveInsights],
+  );
+
+  const handleToggleCockpit = useCallback(() => {
+    setCockpitOpen(prev => {
+      const next = !prev;
+      if (next && typeof window !== 'undefined' && window.innerWidth <= 1180) {
+        setSelected(null);
+        setSelectedIds(new Set());
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (selected && cockpitOpen && typeof window !== 'undefined' && window.innerWidth <= 1180) {
+      setCockpitOpen(false);
+    }
+  }, [selected, cockpitOpen]);
+
+  const handleResolveWeaveInsight = useCallback(
+    async (insight: KbWeaveInsightItem, status: 'accepted' | 'dismissed' | 'active') => {
+      if (resolvingInsightId) return;
+      setResolvingInsightId(insight.id);
+      const prevStatus = insight.status;
+      setWeaveInsights(prev =>
+        prev.map(i => (i.id === insight.id ? { ...i, status } : i)),
+      );
+      try {
+        await kbResolveWeaveInsight({ insight_id: insight.id, status });
+        toast.success(status === 'accepted' ? '已采纳该条工作洞察' : '已标记暂不关注', {
+          duration: 4200,
+          action: {
+            label: '撤销',
+            onClick: () => {
+              const undoStatus: 'active' | 'accepted' | 'dismissed' | 'resolved' =
+                prevStatus === 'accepted' || prevStatus === 'dismissed' || prevStatus === 'resolved'
+                  ? prevStatus
+                  : 'active';
+              void kbResolveWeaveInsight({
+                insight_id: insight.id,
+                status: undoStatus,
+              })
+                .then(() => {
+                  setWeaveInsights(prev =>
+                    prev.map(i => (i.id === insight.id ? { ...i, status: undoStatus } : i)),
+                  );
+                })
+                .catch(() => {});
+            },
+          },
+        });
+      } catch (err) {
+        setWeaveInsights(prev =>
+          prev.map(i => (i.id === insight.id ? { ...i, status: prevStatus } : i)),
+        );
+        toast.warning(err instanceof Error ? err.message : '更新洞察状态失败');
+      } finally {
+        setResolvingInsightId(null);
+      }
+    },
+    [resolvingInsightId],
+  );
 
   const handleLayoutChoice = useCallback((next: CanvasLayoutChoice) => {
     setViewMode(next);
@@ -721,7 +906,8 @@ export function MemoryGraphPane({
 
   // Global keyboard shortcuts inside Graph: Ctrl+Z/Y undo/redo, Ctrl+A select all, V/H tool mode, Escape clear
   useEffect(() => {
-    const modalOpen = createOpen || curateOpen || exportOpen || reorgModal.open || Boolean(deleteDialogIds);
+    const modalOpen =
+      createOpen || curateOpen || deepWeaveOpen || exportOpen || reorgModal.open || Boolean(deleteDialogIds);
     if (!connected || topTab === 'people' || modalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -808,6 +994,7 @@ export function MemoryGraphPane({
     isList,
     createOpen,
     curateOpen,
+    deepWeaveOpen,
     exportOpen,
     reorgModal.open,
     deleteDialogIds,
@@ -1446,18 +1633,66 @@ export function MemoryGraphPane({
               );
             })}
           </div>
-          <button
-            type="button"
-            className={`graph-copy-brief-btn${copiedBrief ? ' is-copied' : ''}`}
-            data-testid="graph-copy-brief-btn"
-            disabled={!nodes.length}
-            title="将当前核心枢纽或展开子图导出为结构化中文 Markdown 简报"
-            onClick={() => void handleCopySubgraphBrief()}
-          >
-            {copiedBrief ? <Check size={12.5} strokeWidth={2.2} aria-hidden="true" /> : <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />}
-            <span>{copiedBrief ? '已复制简报' : '复制脉络简报'}</span>
-          </button>
+          <div className="graph-quick-bar-right">
+            <button
+              type="button"
+              className="graph-cockpit-toggle-btn"
+              data-testid="graph-deep-weave-btn"
+              title="启动大模型跨文档深度梳理，发现隐性依赖、工作脉络与优先行动建议"
+              onClick={() => setDeepWeaveOpen(true)}
+            >
+              <Sparkles size={12.5} strokeWidth={2} aria-hidden="true" />
+              <span>AI 深度梳理</span>
+            </button>
+            <button
+              type="button"
+              className="graph-cockpit-toggle-btn"
+              data-testid="graph-cockpit-toggle-btn"
+              aria-pressed={cockpitOpen}
+              title="展开或收起工作脉络与行动洞察面板"
+              onClick={handleToggleCockpit}
+            >
+              <Compass size={12.5} strokeWidth={2} aria-hidden="true" />
+              <span>脉络洞察</span>
+              {activeInsightCount > 0 && (
+                <span className="graph-cockpit-count">{activeInsightCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`graph-copy-brief-btn${copiedBrief ? ' is-copied' : ''}`}
+              data-testid="graph-copy-brief-btn"
+              disabled={!nodes.length}
+              title="将当前核心枢纽或展开子图导出为结构化中文 Markdown 简报"
+              onClick={() => void handleCopySubgraphBrief()}
+            >
+              {copiedBrief ? <Check size={12.5} strokeWidth={2.2} aria-hidden="true" /> : <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />}
+              <span>{copiedBrief ? '已复制简报' : '复制脉络简报'}</span>
+            </button>
+          </div>
         </div>
+      )}
+
+      {connected && !isPeople && !error && (
+        <KbWeaveProgressDock
+          run={weaveRun}
+          cockpitOpen={cockpitOpen}
+          dismissedCompletedRunId={dismissedWeaveRunId}
+          onRunUpdated={next => {
+            setWeaveRun(next);
+            lastWeaveStatusRef.current = next?.status ?? null;
+            if (next?.status === 'completed') {
+              void refreshWeaveCockpit();
+              triggerReload();
+            }
+          }}
+          onDismissCompleted={runId => setDismissedWeaveRunId(runId)}
+          onOpenModal={() => setDeepWeaveOpen(true)}
+          onOpenCockpit={() => {
+            setCockpitOpen(true);
+            if (weaveRun?.run_id) setDismissedWeaveRunId(weaveRun.run_id);
+          }}
+        />
       )}
 
       {connected && !isPeople && !error && snapshot && totalVisibleOrAvailable > 0 && activeFocusSeeds && (
@@ -1608,6 +1843,40 @@ export function MemoryGraphPane({
             }
           }}
         >
+          <WorkstreamInsightsCockpit
+            open={cockpitOpen}
+            loading={cockpitLoading}
+            insights={weaveInsights}
+            workstreams={workstreams}
+            resolvingId={resolvingInsightId}
+            onClose={() => setCockpitOpen(false)}
+            onRefresh={() => void refreshWeaveCockpit()}
+            onOpenDeepWeave={() => setDeepWeaveOpen(true)}
+            onFocusNodeIds={(nodeIds, label) => {
+              const valid = nodeIds.filter(id => kbNodeMap.has(id));
+              if (!valid.length) {
+                toast.info(`「${label}」暂无可定位的活跃图谱节点`);
+                return;
+              }
+              setTopTab('canvas');
+              setFilterKind('all');
+              setRadarFilter('none');
+              setFocusNodeIds(valid);
+              setFocusTrail(valid.slice(0, 1));
+              setSelectedIds(new Set(valid));
+              setSelected(valid.length === 1 ? valid[0] : null);
+              requestAnimationFrame(() => camera.current?.focusNode(valid[0]));
+            }}
+            onOpenEvent={onEvent}
+            onAskInChat={(prompt, relatedIds) => {
+              if (onAskChatPrompt) {
+                onAskChatPrompt(prompt);
+              } else if (relatedIds.length > 0 && onStartChatWithGraphContext) {
+                void handleStartChatFromNodes(relatedIds);
+              }
+            }}
+            onResolveInsight={(insight, status) => void handleResolveWeaveInsight(insight, status)}
+          />
           <div className="graph-main-column">
             {!isList && canvasCapped.truncated && (
               <div
@@ -1644,6 +1913,7 @@ export function MemoryGraphPane({
               layoutMode={layoutMode}
               layoutComputing={layoutComputing}
               scopeKey={graphScopeKey}
+              fontSizePx={fontSizePx}
               zoom={zoom}
               center={center}
               selected={selected}
@@ -1818,6 +2088,22 @@ export function MemoryGraphPane({
         onGroomSnapshotChange={setGroomSnapshot}
         onClose={() => setCurateOpen(false)}
         onApplied={triggerReload}
+      />
+      <KbDeepWeaveModal
+        open={deepWeaveOpen}
+        activeRun={weaveRun}
+        onClose={() => setDeepWeaveOpen(false)}
+        onRunUpdated={next => {
+          setWeaveRun(next);
+          lastWeaveStatusRef.current = next?.status ?? null;
+          if (next?.status === 'completed') {
+            void refreshWeaveCockpit();
+            triggerReload();
+          }
+        }}
+        onOpenLocalCurate={() => setCurateOpen(true)}
+        onOpenModelSettings={onOpenModelSettings}
+        onOpenInsights={() => setCockpitOpen(true)}
       />
       <KbExportModal
         open={exportOpen}

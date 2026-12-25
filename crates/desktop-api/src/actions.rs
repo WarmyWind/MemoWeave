@@ -1097,4 +1097,53 @@ pub enum DesktopAction {
         #[serde(default)]
         note: Option<String>,
     },
+    KbEstimateWeaveCost {
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    KbGetWeaveStatus {
+        #[serde(default)]
+        run_id: Option<String>,
+    },
+    KbStartWeaveRun {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        confirmed_token_estimate: Option<u64>,
+        #[serde(default)]
+        max_token_budget: Option<u64>,
+        #[serde(default)]
+        engine_override: Option<String>,
+    },
+    KbResumeWeaveRun {
+        run_id: String,
+        #[serde(default)]
+        max_token_budget: Option<u64>,
+    },
+    KbPauseOrCancelWeaveRun {
+        run_id: String,
+        cancel: bool,
+    },
+    KbListWorkstreams {
+        #[serde(default)]
+        include_archived: Option<bool>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    KbListWeaveInsights {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        kind_filter: Option<String>,
+        #[serde(default)]
+        workstream_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    KbResolveWeaveInsight {
+        insight_id: String,
+        status: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
 }

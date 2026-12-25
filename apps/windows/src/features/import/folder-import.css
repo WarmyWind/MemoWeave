@@ -61,10 +61,12 @@
 }
 
 .fi-root-name {
-  font-size: 14.5px;
+  font-size: var(--type-md, 14.5px);
   font-weight: 650;
   color: var(--ink);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
+  text-wrap: balance;
 }
 
 .fi-root-path {

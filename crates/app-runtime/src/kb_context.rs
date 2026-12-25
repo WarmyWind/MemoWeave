@@ -23,7 +23,10 @@ use crate::{
         phonetic_score_precomputed_runs, phonetic_syllable_bucket,
         phonetic_title_match_score_with_runs, strip_asr_spoken_fillers,
     },
-    kb_store::{KbStore, StoredArchive, StoredKbEdge, StoredKbNode, StoredNodeOverride, now_ms},
+    kb_store::{
+        BiTemporalEdgeMeta, KbStore, StoredArchive, StoredKbEdge, StoredKbNode,
+        StoredNodeOverride, StoredWeaveInsight, StoredWorkstream, now_ms,
+    },
     perception_policy::PerceptionStore,
 };
 use chrono::Datelike;
@@ -1079,6 +1082,39 @@ pub struct KbContextEdge {
     pub origin: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbContextWorkstream {
+    pub id: String,
+    pub title: String,
+    pub workstream_kind: String,
+    pub cadence: String,
+    pub health_status: String,
+    pub current_state: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbContextInsight {
+    pub id: String,
+    pub kind: String,
+    pub severity: String,
+    pub confidence: f64,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action_suggestion: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workstream_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KbContextSubgraph {
     pub nodes: Vec<KbContextNode>,
@@ -1091,6 +1127,10 @@ pub struct KbContextSubgraph {
     pub decision_evolutions: Vec<DecisionEvolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_commitments: Vec<OpenCommitment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workstreams: Vec<KbContextWorkstream>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weave_insights: Vec<KbContextInsight>,
 }
 
 #[derive(Clone)]
@@ -1153,16 +1193,16 @@ fn eval_candidates(
     let q_years = extract_query_explicit_years(query);
     let has_explicit_period = extract_query_target_period(query).is_some();
     let has_cross_modal_cue = query_has_cross_modal_cue(query);
+    let rel_intent = spreading::detect_relational_query_intent(query);
+    let is_relational_q = rel_intent.bridge_intent || !rel_intent.target_relations.is_empty();
     let skip_cjk_attr_trap_check = is_broad_recency_work_query(query)
         || has_explicit_period
         || has_cross_modal_cue
         || intel::query_has_commitment_intent(query)
         || intel::query_has_blocker_or_weekly_intent(query)
         || intel::query_has_evolution_intent(query)
-        || {
-            let ri = spreading::detect_relational_query_intent(query);
-            ri.bridge_intent || !ri.target_relations.is_empty() || ri.commitment_intent
-        }
+        || is_relational_q
+        || rel_intent.commitment_intent
         || !decompose_comparative_query(query).is_empty();
     // Precompute post-'的' distinctive CJK attribute clause once per query so near-miss pure-CJK
     // attribute traps (e.g. "<Project>的卫星链路带宽规格") reject BOTH direct exact-title nodes
@@ -1221,16 +1261,6 @@ fn eval_candidates(
             head.push(' ');
             head.push_str(&fast_lowercase(t));
         }
-        if !q_years.is_empty() {
-            let node_year = crate::folder_organizer::shanghai_ymd_hm(n.updated_ms).map(|(y, _, _, _, _)| y);
-            let year_hit = q_years.iter().any(|&y| {
-                let ys = y.to_string();
-                node_year == Some(y) || head.contains(&ys) || sum_lc.contains(&ys)
-            });
-            if !year_hit {
-                continue;
-            }
-        }
         let exact_title = !title_lc.is_empty()
             && (title_lc == q_lc
                 || contains_exact_phrase(&q_lc, &title_lc)
@@ -1254,6 +1284,20 @@ fn eval_candidates(
             .then_some(al)
         });
         let exact_alias = matched_alias_lc.is_some();
+        if !q_years.is_empty() {
+            let node_year = crate::folder_organizer::shanghai_ymd_hm(n.updated_ms).map(|(y, _, _, _, _)| y);
+            let year_hit = q_years.iter().any(|&y| {
+                let ys = y.to_string();
+                node_year == Some(y) || head.contains(&ys) || sum_lc.contains(&ys)
+            });
+            // For point-in-time historical relational queries (e.g. `"2025年8月华东退费审批线由谁负责？"`),
+            // allow an exact-title/alias long-running anchor through so 1-hop bi-temporal edge
+            // traversal can inspect historical edges/neighbors; post-spreading verifies year grounding
+            // fail-closed so wrong-year traps still abstain (`FP = 0`).
+            if !year_hit && !(is_relational_q && (exact_title || exact_alias)) {
+                continue;
+            }
+        }
         let tag_hit = n.tags.iter().any(|t| {
             let tl = t.trim().to_lowercase();
             tl.chars().count() >= 2 && contains_exact_phrase(&q_lc, &tl)
@@ -1315,10 +1359,17 @@ fn eval_candidates(
                 .iter()
                 .any(|a| a.trim().eq_ignore_ascii_case(&q_lc));
         let allow_cross_modal_anchor_ascii = (exact_title || exact_alias) && has_cross_modal_cue;
+        let all_dist_asc_are_query_years = !q_years.is_empty()
+            && dist_asc
+                .iter()
+                .all(|w| w.parse::<i32>().ok().is_some_and(|y| q_years.contains(&y)));
+        let allow_bitemporal_anchor_year =
+            (exact_title || exact_alias) && is_relational_q && all_dist_asc_are_query_years;
         let unmatched_concrete_ascii = !dist_asc.is_empty()
             && dist_asc_hits == 0
             && !exact_full_query_match
             && !allow_cross_modal_anchor_ascii
+            && !allow_bitemporal_anchor_year
             && !neural_cosine.is_some_and(|nc| nc >= 0.66);
         if unmatched_concrete_ascii {
             continue;
@@ -1910,6 +1961,8 @@ fn finalize_subgraph(
     cross_modal_links: Vec<CrossModalLink>,
     decision_evolutions: Vec<DecisionEvolution>,
     open_commitments: Vec<OpenCommitment>,
+    workstreams: Vec<KbContextWorkstream>,
+    weave_insights: Vec<KbContextInsight>,
     query: &str,
     max_bytes: usize,
     ref_now_ms: i64,
@@ -2006,12 +2059,18 @@ fn finalize_subgraph(
         cross_modal_links,
         decision_evolutions,
         open_commitments,
+        workstreams,
+        weave_insights,
     };
     while max_bytes > 0
         && serde_json::to_vec(&sub).is_ok_and(|b| b.len() > max_bytes)
     {
         if sub.cross_modal_links.len() > 2 {
             sub.cross_modal_links.pop();
+        } else if sub.weave_insights.len() > 2 {
+            sub.weave_insights.pop();
+        } else if sub.workstreams.len() > 1 {
+            sub.workstreams.pop();
         } else if sub.open_commitments.len() > 2 {
             sub.open_commitments.pop();
         } else if sub.cross_modal_evidence.len() > 2 {
@@ -2025,6 +2084,10 @@ fn finalize_subgraph(
             sub.cross_modal_evidence.pop();
         } else if !sub.open_commitments.is_empty() {
             sub.open_commitments.pop();
+        } else if !sub.weave_insights.is_empty() {
+            sub.weave_insights.pop();
+        } else if !sub.workstreams.is_empty() {
+            sub.workstreams.pop();
         } else if !sub.decision_evolutions.is_empty() {
             sub.decision_evolutions.pop();
         } else {
@@ -2155,15 +2218,18 @@ pub fn select_kb_context_subgraph(
             )
         })
         .collect();
+    let query_period_ms = query_point_in_time_window_ms(query, extract_query_target_period(query));
     let sp_cfg = spreading::SpreadingConfig {
         exclude_historical: exclude_historical_in_bfs,
         ref_now_ms,
-        explicit_period: extract_query_target_period(query).is_some(),
+        explicit_period: extract_query_target_period(query).is_some() || query_period_ms.is_some(),
+        query_period_ms,
         ..Default::default()
     };
     let sp_out = spreading::compute_spreading_activation(
         &seed_pairs,
         &live_edges,
+        None,
         &sp_nodes,
         None,
         query,
@@ -2206,7 +2272,15 @@ pub fn select_kb_context_subgraph(
             cand_edges.push(e.clone());
         }
     }
-    let mut picked_edges = spreading::prioritize_edges(cand_edges, &sp_out, max_edges);
+    let mut picked_edges = spreading::prioritize_edges(
+        cand_edges,
+        None,
+        &sp_out,
+        ref_now_ms,
+        sp_cfg.explicit_period,
+        sp_cfg.query_period_ms,
+        max_edges,
+    );
     if picked_edges.len() < max_edges {
         for e in &live_edges {
             if picked_edges.len() >= max_edges {
@@ -2268,12 +2342,32 @@ pub fn select_kb_context_subgraph(
         6,
     );
 
+    let q_years_chk = extract_query_explicit_years(query);
+    let ri_chk = spreading::detect_relational_query_intent(query);
+    if !q_years_chk.is_empty()
+        && (ri_chk.bridge_intent || !ri_chk.target_relations.is_empty())
+        && !subgraph_grounded_in_query_years(
+            &visited,
+            &node_map,
+            &picked_edges,
+            None,
+            &q_years_chk,
+            sp_cfg.query_period_ms,
+        )
+    {
+        return KbContextSubgraph::default();
+    }
+
     let promoted_targets = spreading::compute_relational_target_promotions(
         query,
         &visited,
         &picked_edges,
+        None,
         &sp_nodes,
         &sp_out,
+        ref_now_ms,
+        sp_cfg.explicit_period,
+        sp_cfg.query_period_ms,
     );
 
     finalize_subgraph(
@@ -2290,6 +2384,8 @@ pub fn select_kb_context_subgraph(
         Vec::new(),
         evolutions,
         open_commitments,
+        Vec::new(),
+        Vec::new(),
         query,
         max_bytes,
         ref_now_ms,
@@ -2547,6 +2643,622 @@ fn list_merges_cached(kb: &KbStore, key_opt: Option<&KbCacheKey>) -> Arc<BTreeMa
     }
 }
 
+fn list_edge_temporal_meta_cached(
+    kb: &KbStore,
+    key_opt: Option<&KbCacheKey>,
+) -> Arc<BTreeMap<String, BiTemporalEdgeMeta>> {
+    static META_CACHE: OnceLock<Mutex<Vec<(KbCacheKey, Arc<BTreeMap<String, BiTemporalEdgeMeta>>)>>> =
+        OnceLock::new();
+    let cache = META_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    if let Some(key) = key_opt {
+        if let Ok(guard) = cache.lock()
+            && let Some((_, val)) = guard.iter().find(|(k, _)| k == key)
+        {
+            return Arc::clone(val);
+        }
+        let val = Arc::new(kb.list_edge_temporal_meta().unwrap_or_default());
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((key.clone(), Arc::clone(&val)));
+        }
+        val
+    } else {
+        Arc::new(kb.list_edge_temporal_meta().unwrap_or_default())
+    }
+}
+
+type WeaveFeedbackSnapshot = (Vec<StoredWorkstream>, Vec<StoredWeaveInsight>);
+
+fn list_weave_feedback_cached(
+    kb: &KbStore,
+    key_opt: Option<&KbCacheKey>,
+) -> Arc<WeaveFeedbackSnapshot> {
+    static WEAVE_CACHE: OnceLock<Mutex<Vec<(KbCacheKey, Arc<WeaveFeedbackSnapshot>)>>> =
+        OnceLock::new();
+    let cache = WEAVE_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    if let Some(key) = key_opt {
+        if let Ok(guard) = cache.lock()
+            && let Some((_, val)) = guard.iter().find(|(k, _)| k == key)
+        {
+            return Arc::clone(val);
+        }
+        let ws = kb.list_workstreams(false, 64).unwrap_or_default();
+        let ins = kb
+            .list_weave_insights(Some("active"), None, None, 64)
+            .unwrap_or_default();
+        let val = Arc::new((ws, ins));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((key.clone(), Arc::clone(&val)));
+        }
+        val
+    } else {
+        Arc::new((
+            kb.list_workstreams(false, 64).unwrap_or_default(),
+            kb.list_weave_insights(Some("active"), None, None, 64)
+                .unwrap_or_default(),
+        ))
+    }
+}
+
+pub(crate) fn query_has_strategic_workstream_intent(query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    const STRATEGIC_CUES: &[&str] = &[
+        "卡点", "瓶颈", "阻塞", "隐性依赖", "潜在依赖", "跨项目依赖", "风险隐患", "最大风险",
+        "下周最该", "最该优先", "优先做什么", "优先推进", "优先级", "工作主线", "工作流",
+        "主线进展", "项目健康", "停滞", "搁置", "滞后", "预警", "需要关注", "重点关注",
+        "全局视角", "战略复盘", "周报总结", "下周计划", "next priority", "what should i prioritize",
+        "hidden dependenc", "workstream", "bottleneck", "at risk", "stalled",
+    ];
+    STRATEGIC_CUES.iter().any(|c| q.contains(c))
+        || (query_has_recency_intent(query) && is_broad_recency_work_query(query))
+}
+
+fn is_broad_strategic_query(query: &str) -> bool {
+    if !query_has_strategic_workstream_intent(query) {
+        return false;
+    }
+    if is_broad_recency_work_query(query) {
+        return true;
+    }
+    let mut s = query.to_lowercase();
+    const STRIP: &[&str] = &[
+        "what should i prioritize", "hidden dependencies", "hidden dependency", "next priority",
+        "next week", "workstreams", "workstream", "bottlenecks", "bottleneck", "prioritize",
+        "priority", "blockers", "blocker", "stalled", "at risk", "recent", "current", "active",
+        "risks", "risk", "focus", "what", "which", "should", "are", "the", "top", "key", "my",
+        "our", "to", "do", "on", "in", "and", "or", "i",
+        "跨项目依赖", "隐性依赖", "潜在依赖", "风险隐患", "最大风险", "下周最该", "最该优先",
+        "优先做什么", "优先推进", "工作主线", "主线进展", "项目健康", "健康度", "需要关注",
+        "重点关注", "全局视角", "战略复盘", "周报总结", "下周计划", "优先级", "工作流",
+        "最近", "近期", "本周", "下周", "当前", "目前", "有哪些", "有什么", "最该", "应该",
+        "优先", "做什么", "推进", "卡点", "瓶颈", "阻塞", "依赖", "风险", "隐患", "工作",
+        "项目", "事项", "进展", "健康", "状态", "情况", "问题", "停滞", "搁置", "滞后",
+        "预警", "需要", "重点", "关注", "全局", "战略", "复盘", "总结", "梳理", "一下",
+        "帮我", "看看", "请问", "列出", "计划", "安排", "我们", "咱们", "团队", "部门",
+        "我", "的", "和", "与", "及", "或", "吗", "呢", "最", "该", "做", "什么", "哪些",
+        "有", "在", "了", "啊", "吧",
+    ];
+    for tok in STRIP {
+        s = s.replace(tok, " ");
+    }
+    let remaining: String = s
+        .chars()
+        .filter(|c| c.is_alphanumeric() && !c.is_whitespace())
+        .collect();
+    remaining.chars().count() < 2
+}
+
+fn query_point_in_time_window_ms(
+    query: &str,
+    target_period: Option<(Option<i32>, u32)>,
+) -> Option<(i64, i64)> {
+    use chrono::TimeZone;
+    if let Some((Some(year), month)) = target_period
+        && (1..=12).contains(&month)
+    {
+        let start = chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(year, month, 1, 0, 0, 0)
+            .single()?
+            .to_utc()
+            .timestamp_millis();
+        let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+        let end = chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(ny, nm, 1, 0, 0, 0)
+            .single()?
+            .to_utc()
+            .timestamp_millis();
+        return Some((start, end));
+    }
+    let years = extract_query_explicit_years(query);
+    if years.len() == 1 {
+        let y = years[0];
+        let start = chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(y, 1, 1, 0, 0, 0)
+            .single()?
+            .to_utc()
+            .timestamp_millis();
+        let end = chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(y + 1, 1, 1, 0, 0, 0)
+            .single()?
+            .to_utc()
+            .timestamp_millis();
+        return Some((start, end));
+    }
+    None
+}
+
+/// Fail-closed post-spreading check for relational queries carrying explicit years
+/// (e.g. `"2025年8月华东退费审批线由谁负责？"` vs wrong-year trap `"2021年华东退费审批线由谁负责？"`):
+/// requires at least one retrieved node OR bi-temporal edge interval to match `q_years`.
+fn subgraph_grounded_in_query_years(
+    visited: &BTreeMap<String, usize>,
+    node_map: &BTreeMap<String, ResolvedNode>,
+    edges: &[StoredKbEdge],
+    edge_meta: Option<&BTreeMap<String, BiTemporalEdgeMeta>>,
+    q_years: &[i32],
+    query_period_ms: Option<(i64, i64)>,
+) -> bool {
+    if q_years.is_empty() {
+        return true;
+    }
+    for id in visited.keys() {
+        if let Some(n) = node_map.get(id) {
+            let ny = crate::folder_organizer::shanghai_ymd_hm(n.updated_ms).map(|(y, _, _, _, _)| y);
+            let hit = q_years.iter().any(|&y| {
+                let ys = y.to_string();
+                ny == Some(y)
+                    || n.title.contains(&ys)
+                    || n.summary.contains(&ys)
+                    || n.tags.iter().any(|t| t.contains(&ys))
+                    || n.aliases.iter().any(|a| a.contains(&ys))
+            });
+            if hit {
+                return true;
+            }
+        }
+    }
+    if let Some((p_start, p_end)) = query_period_ms
+        && let Some(meta_map) = edge_meta
+    {
+        for e in edges {
+            if !visited.contains_key(&e.from_id) || !visited.contains_key(&e.to_id) {
+                continue;
+            }
+            if let Some(m) = meta_map.get(&e.id) {
+                let has_vf = m.valid_from_ms.is_some_and(|vf| vf >= MIN_VALID_WORK_MS);
+                let has_vu = m.valid_until_ms.is_some_and(|vu| vu >= MIN_VALID_WORK_MS);
+                if (has_vf || has_vu)
+                    && !m.valid_from_ms.is_some_and(|vf| vf >= MIN_VALID_WORK_MS && vf >= p_end)
+                    && !m.valid_until_ms.is_some_and(|vu| vu >= MIN_VALID_WORK_MS && vu < p_start)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fail-closed privacy & bi-temporal feedback selector for Phase 6 Deep-Weave workstreams
+/// (top 1–3) and active weave insights (top 1–4). Runs in <1ms over cached SQLite snapshots
+/// with zero query-time LLM cost, and strictly excludes any item citing a denied or
+/// out-of-allowlist source under `cross_modal_scope`.
+#[allow(clippy::too_many_arguments)]
+fn select_weave_context_feedback(
+    kb: &KbStore,
+    cache_key: Option<&KbCacheKey>,
+    cross_modal_scope: Option<&cross_modal::CrossModalScope<'_>>,
+    allow_visual_weave_refs: bool,
+    merges: &BTreeMap<String, String>,
+    visited: &BTreeMap<String, usize>,
+    query: &str,
+    ref_now_ms: i64,
+    explicit_period: bool,
+) -> (Vec<KbContextWorkstream>, Vec<KbContextInsight>) {
+    let snap = list_weave_feedback_cached(kb, cache_key);
+    let (all_ws, all_ins) = (&snap.0, &snap.1);
+    if all_ws.is_empty() && all_ins.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let broad_strategic = is_broad_strategic_query(query);
+    let strategic_intent = query_has_strategic_workstream_intent(query);
+    let q_lc = query.trim().to_lowercase();
+    let (q_dist_bg, q_dist_asc) = extract_distinctive_terms(&q_lc);
+    let total_q_dist = q_dist_bg.len() + q_dist_asc.len();
+    let visited_canon: BTreeSet<String> = visited
+        .keys()
+        .map(|id| KbStore::resolve_merge_target(merges, id))
+        .collect();
+
+    // Batch-load any KG nodes referenced by workstreams/insights when a privacy scope is active
+    // so fail-closed source verification executes in a single SQLite round-trip.
+    let (strict_allowlist, ref_nodes, ref_archived, ref_overrides) =
+        if let Some(scope) = cross_modal_scope {
+            let empty_tls = BTreeSet::new();
+            let strict = scope
+                .allow_bookmark
+                .is_some_and(|f| !f(None, None, &empty_tls));
+            let mut node_ref_ids: BTreeSet<String> = BTreeSet::new();
+            let collect_node_id = |r: &str, out: &mut BTreeSet<String>| {
+                let t = r.trim();
+                if t.is_empty()
+                    || t.starts_with("visual:")
+                    || t.starts_with("screen:")
+                    || t.starts_with("timeline:")
+                    || t.starts_with("event:")
+                    || t.starts_with("source:")
+                    || crate::kb_retrieval_bridge::parse_source_ref_key(t).is_some()
+                    || uuid::Uuid::parse_str(t).is_ok()
+                {
+                    return;
+                }
+                let nid = t.strip_prefix("node:").unwrap_or(t);
+                if !nid.is_empty() {
+                    out.insert(KbStore::resolve_merge_target(merges, nid));
+                }
+            };
+            for ws in all_ws {
+                for r in &ws.evidence_refs {
+                    collect_node_id(r, &mut node_ref_ids);
+                }
+                for nid in ws.member_node_ids.iter().chain(ws.key_people_ids.iter()) {
+                    collect_node_id(nid, &mut node_ref_ids);
+                }
+            }
+            for ins in all_ins {
+                for r in &ins.evidence_refs {
+                    collect_node_id(r, &mut node_ref_ids);
+                }
+                for nid in &ins.related_node_ids {
+                    collect_node_id(nid, &mut node_ref_ids);
+                }
+            }
+            if node_ref_ids.is_empty() {
+                (strict, BTreeMap::new(), BTreeSet::new(), BTreeMap::new())
+            } else {
+                let ids: Vec<String> = node_ref_ids.into_iter().collect();
+                let nodes_map: BTreeMap<String, StoredKbNode> = kb
+                    .get_nodes_by_ids(&ids)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|n| (n.id.clone(), n))
+                    .collect();
+                let arch = kb.list_archived_node_ids(&ids).unwrap_or_default();
+                let ov = kb.get_overrides_by_ids(&ids).unwrap_or_default();
+                (strict, nodes_map, arch, ov)
+            }
+        } else {
+            (false, BTreeMap::new(), BTreeSet::new(), BTreeMap::new())
+        };
+
+    let empty_tls = BTreeSet::new();
+    // Returns `(is_recognized_atomic_ref, permitted)`.
+    let check_atomic_ref = |raw: &str, scope: &cross_modal::CrossModalScope<'_>| -> (bool, bool) {
+        let r = raw.trim();
+        if r.is_empty() {
+            return (false, true);
+        }
+        if r.starts_with("visual:") || r.starts_with("screen:") {
+            return (true, allow_visual_weave_refs && scope.allow_screen_visuals);
+        }
+        if let Some(tid) = r.strip_prefix("timeline:").or_else(|| r.strip_prefix("event:")) {
+            let ok = scope.allow_bookmark.is_none_or(|f| f(None, Some(tid), &empty_tls));
+            return (true, ok);
+        }
+        if let Some(sid) = r.strip_prefix("source:") {
+            let ok = scope.allow_bookmark.is_none_or(|f| f(Some(sid), None, &empty_tls));
+            return (true, ok);
+        }
+        if crate::kb_retrieval_bridge::parse_source_ref_key(r).is_some() {
+            let ok = scope.allow_bookmark.is_none_or(|f| f(Some(r), None, &empty_tls));
+            return (true, ok);
+        }
+        if uuid::Uuid::parse_str(r).is_ok() {
+            let ok = scope.allow_bookmark.is_none_or(|f| f(None, Some(r), &empty_tls));
+            return (true, ok);
+        }
+        (false, false)
+    };
+
+    // Returns `true` iff every evidence ref and backing node source is permitted under `scope`.
+    let item_permitted = |evidence_refs: &[String], linked_nodes: &[String]| -> bool {
+        let Some(scope) = cross_modal_scope else {
+            return true;
+        };
+        let mut verified_source_count = 0usize;
+        for raw in evidence_refs {
+            let r = raw.trim();
+            if r.is_empty() {
+                continue;
+            }
+            let (is_atomic, atomic_ok) = check_atomic_ref(r, scope);
+            if is_atomic {
+                if !atomic_ok {
+                    return false;
+                }
+                verified_source_count += 1;
+                continue;
+            }
+            // Treat as KG node reference: fail closed if deleted/archived/missing or any
+            // backing `evidence_ids` source is denied.
+            let nid = KbStore::resolve_merge_target(merges, r.strip_prefix("node:").unwrap_or(r));
+            if ref_archived.contains(&nid) || ref_overrides.get(&nid).is_some_and(|o| o.deleted) {
+                return false;
+            }
+            let Some(node) = ref_nodes.get(&nid) else {
+                return false;
+            };
+            if node.deleted {
+                return false;
+            }
+            if node.evidence_ids.is_empty() {
+                if strict_allowlist {
+                    return false;
+                }
+            } else {
+                for eid in &node.evidence_ids {
+                    let (eid_atomic, eid_ok) = check_atomic_ref(eid, scope);
+                    if eid_atomic {
+                        if !eid_ok {
+                            return false;
+                        }
+                        verified_source_count += 1;
+                    }
+                }
+            }
+        }
+        for raw_nid in linked_nodes {
+            let trimmed = raw_nid.trim();
+            let stripped = trimmed.strip_prefix("node:").unwrap_or(trimmed);
+            let nid = KbStore::resolve_merge_target(merges, stripped);
+            if let Some(node) = ref_nodes.get(&nid) {
+                if node.deleted
+                    || ref_archived.contains(&nid)
+                    || ref_overrides.get(&nid).is_some_and(|o| o.deleted)
+                {
+                    continue;
+                }
+                for eid in &node.evidence_ids {
+                    let (eid_atomic, eid_ok) = check_atomic_ref(eid, scope);
+                    if eid_atomic {
+                        if !eid_ok {
+                            return false;
+                        }
+                        verified_source_count += 1;
+                    }
+                }
+            }
+        }
+        if strict_allowlist && verified_source_count == 0 {
+            return false;
+        }
+        true
+    };
+
+    let lexical_match_score = |title: &str, body: &str| -> f64 {
+        let t_lc = title.trim().to_lowercase();
+        if t_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc, &t_lc) {
+            return 2.5;
+        }
+        if total_q_dist == 0 {
+            return 0.0;
+        }
+        let b_lc = body.chars().take(480).collect::<String>().to_lowercase();
+        let mut hits = 0usize;
+        for bg in &q_dist_bg {
+            if t_lc.contains(bg.as_str()) || b_lc.contains(bg.as_str()) {
+                hits += 1;
+            }
+        }
+        for w in &q_dist_asc {
+            if contains_ascii_word(&t_lc, w) || contains_ascii_word(&b_lc, w) {
+                hits += 1;
+            }
+        }
+        let cov = hits as f64 / total_q_dist as f64;
+        if hits >= 2 && cov >= 0.5 {
+            1.0 + cov
+        } else {
+            0.0
+        }
+    };
+
+    let health_urgency = |status: &str| -> f64 {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "at_risk" | "blocked" => 1.2,
+            "stalled" | "delayed" => 0.9,
+            "active" | "on_track" => 0.4,
+            _ => 0.1,
+        }
+    };
+    let severity_weight = |sev: &str| -> f64 {
+        match sev.trim().to_ascii_lowercase().as_str() {
+            "high" | "critical" => 1.2,
+            "medium" | "warning" => 0.75,
+            _ => 0.35,
+        }
+    };
+
+    // 1. Score & select top 1–3 overlapping or strategically relevant workstreams.
+    let mut scored_ws: Vec<(f64, &StoredWorkstream)> = Vec::new();
+    for ws in all_ws {
+        if ws.archived {
+            continue;
+        }
+        if !explicit_period
+            && ref_now_ms >= MIN_VALID_WORK_MS
+            && ws
+                .valid_until_ms
+                .is_some_and(|u| u >= MIN_VALID_WORK_MS && u < ref_now_ms)
+        {
+            continue;
+        }
+        let linked_all: Vec<String> = ws
+            .member_node_ids
+            .iter()
+            .chain(ws.key_people_ids.iter())
+            .cloned()
+            .collect();
+        if !item_permitted(&ws.evidence_refs, &linked_all) {
+            continue;
+        }
+        let overlap = linked_all
+            .iter()
+            .filter(|id| {
+                let raw = id.trim();
+                let stripped = raw.strip_prefix("node:").unwrap_or(raw);
+                visited_canon.contains(&KbStore::resolve_merge_target(merges, stripped))
+            })
+            .count();
+        let lex = lexical_match_score(&ws.title, &format!("{} {}", ws.current_state, ws.summary_md));
+        if overlap == 0 && lex <= 0.0 && !broad_strategic {
+            continue;
+        }
+        let mut sc = (overlap as f64) * 1.35 + lex;
+        if strategic_intent {
+            sc += health_urgency(&ws.health_status);
+        }
+        if ws.user_pinned {
+            sc += 0.25;
+        }
+        if ws.last_activity_ms >= MIN_VALID_WORK_MS && ref_now_ms >= MIN_VALID_WORK_MS {
+            let age_days = (ref_now_ms.saturating_sub(ws.last_activity_ms) as f64) / 86_400_000.0;
+            sc += 0.20 * (-age_days / 60.0).exp();
+        }
+        scored_ws.push((sc, ws));
+    }
+    scored_ws.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.last_activity_ms.cmp(&a.1.last_activity_ms))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let out_workstreams: Vec<KbContextWorkstream> = scored_ws
+        .into_iter()
+        .take(3)
+        .map(|(_, ws)| KbContextWorkstream {
+            id: ws.id.clone(),
+            title: ws.title.clone(),
+            workstream_kind: ws.workstream_kind.clone(),
+            cadence: ws.cadence.clone(),
+            health_status: ws.health_status.clone(),
+            current_state: ws.current_state.chars().take(160).collect(),
+            summary: ws.summary_md.chars().take(320).collect(),
+            member_node_ids: ws.member_node_ids.iter().take(12).cloned().collect(),
+            last_activity_date: format_work_date(ws.last_activity_ms),
+        })
+        .collect();
+    let selected_ws_ids: BTreeSet<&str> = out_workstreams.iter().map(|w| w.id.as_str()).collect();
+
+    // 2. Score & select top 1–4 policy-filtered `status == "active"` weave insights.
+    let mut scored_ins: Vec<(f64, &StoredWeaveInsight)> = Vec::new();
+    for ins in all_ins {
+        if ins.status != "active" {
+            continue;
+        }
+        if !explicit_period
+            && ref_now_ms >= MIN_VALID_WORK_MS
+            && ins
+                .valid_until_ms
+                .is_some_and(|u| u >= MIN_VALID_WORK_MS && u < ref_now_ms)
+        {
+            continue;
+        }
+        if !item_permitted(&ins.evidence_refs, &ins.related_node_ids) {
+            continue;
+        }
+        let node_overlap = ins
+            .related_node_ids
+            .iter()
+            .filter(|id| {
+                let raw = id.trim();
+                let stripped = raw.strip_prefix("node:").unwrap_or(raw);
+                visited_canon.contains(&KbStore::resolve_merge_target(merges, stripped))
+            })
+            .count();
+        let ws_overlap = ins
+            .workstream_ids
+            .iter()
+            .filter(|wid| selected_ws_ids.contains(wid.as_str()))
+            .count();
+        let lex = lexical_match_score(
+            &ins.title,
+            &format!("{} {}", ins.summary, ins.action_suggestion),
+        );
+        if node_overlap == 0 && ws_overlap == 0 && lex <= 0.0 && !broad_strategic {
+            continue;
+        }
+        let kind_lc = ins.kind.trim().to_ascii_lowercase();
+        let is_bottleneck_kind = kind_lc.contains("bottleneck")
+            || kind_lc.contains("blocker")
+            || matches!(kind_lc.as_str(), "risk" | "stalled");
+        let is_drift_or_commit_kind = kind_lc.contains("orphan")
+            || kind_lc.contains("commitment")
+            || kind_lc.contains("drift");
+        let kind_bonus = if (q_lc.contains("隐性依赖") || q_lc.contains("潜在依赖") || q_lc.contains("hidden dependenc"))
+            && kind_lc.contains("depend")
+        {
+            0.9
+        } else if (q_lc.contains("卡点") || q_lc.contains("阻塞") || q_lc.contains("瓶颈") || q_lc.contains("blocker") || q_lc.contains("bottleneck"))
+            && is_bottleneck_kind
+        {
+            0.9
+        } else if (q_lc.contains("承诺") || q_lc.contains("搁置") || q_lc.contains("滞后") || q_lc.contains("待跟进") || q_lc.contains("停滞") || q_lc.contains("drift") || q_lc.contains("commitment"))
+            && is_drift_or_commit_kind
+        {
+            0.9
+        } else if (q_lc.contains("优先") || q_lc.contains("下一步") || q_lc.contains("priorit"))
+            && (kind_lc.contains("priorit") || is_bottleneck_kind)
+        {
+            0.8
+        } else if (q_lc.contains("冲突") || q_lc.contains("矛盾") || q_lc.contains("contradict"))
+            && (kind_lc.contains("contradict") || kind_lc.contains("drift"))
+        {
+            0.9
+        } else {
+            0.0
+        };
+        let sc = (node_overlap as f64) * 1.25
+            + (ws_overlap as f64) * 0.90
+            + lex
+            + severity_weight(&ins.severity)
+            + ins.confidence.clamp(0.0, 1.0) * 0.35
+            + kind_bonus;
+        scored_ins.push((sc, ins));
+    }
+    scored_ins.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.updated_ms.cmp(&a.1.updated_ms))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let out_insights: Vec<KbContextInsight> = scored_ins
+        .into_iter()
+        .take(4)
+        .map(|(_, ins)| KbContextInsight {
+            id: ins.id.clone(),
+            kind: ins.kind.clone(),
+            severity: ins.severity.clone(),
+            confidence: ins.confidence,
+            title: ins.title.clone(),
+            summary: ins.summary.chars().take(280).collect(),
+            action_suggestion: ins.action_suggestion.chars().take(180).collect(),
+            workstream_ids: ins.workstream_ids.clone(),
+            related_node_ids: ins.related_node_ids.iter().take(10).cloned().collect(),
+            evidence_refs: ins.evidence_refs.iter().take(8).cloned().collect(),
+        })
+        .collect();
+
+    (out_workstreams, out_insights)
+}
+
 fn sync_neural_vectors_cached(
     kb: &KbStore,
     emb: &dyn KbTextEmbedder,
@@ -2732,6 +3444,32 @@ pub(crate) fn query_kb_context_scoped(
     kb: &KbStore,
     perception: Option<&PerceptionStore>,
     cross_modal_scope: Option<&cross_modal::CrossModalScope<'_>>,
+    query: &str,
+    max_hops: usize,
+    max_nodes: usize,
+    max_edges: usize,
+    embedder: Option<&dyn KbTextEmbedder>,
+) -> Option<KbContextSubgraph> {
+    let allow_visual_weave_refs = cross_modal_scope.is_none_or(|s| s.allow_screen_visuals);
+    query_kb_context_scoped_with_visual_weave(
+        kb,
+        perception,
+        cross_modal_scope,
+        allow_visual_weave_refs,
+        query,
+        max_hops,
+        max_nodes,
+        max_edges,
+        embedder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_kb_context_scoped_with_visual_weave(
+    kb: &KbStore,
+    perception: Option<&PerceptionStore>,
+    cross_modal_scope: Option<&cross_modal::CrossModalScope<'_>>,
+    allow_visual_weave_refs: bool,
     query: &str,
     max_hops: usize,
     max_nodes: usize,
@@ -3046,7 +3784,19 @@ pub(crate) fn query_kb_context_scoped(
             ref_now_ms,
             6,
         );
-        if cm.items.is_empty() {
+        let empty_visited = BTreeMap::new();
+        let (workstreams, weave_insights) = select_weave_context_feedback(
+            kb,
+            cache_key.as_ref(),
+            cross_modal_scope,
+            allow_visual_weave_refs,
+            &merges,
+            &empty_visited,
+            query,
+            ref_now_ms,
+            target_period.is_some(),
+        );
+        if cm.items.is_empty() && workstreams.is_empty() && weave_insights.is_empty() {
             return None;
         }
         let intel_recs: Vec<intel::IntelEvidenceRecord> = cm
@@ -3100,6 +3850,8 @@ pub(crate) fn query_kb_context_scoped(
             cross_modal_links: cm.links,
             decision_evolutions: evolutions,
             open_commitments,
+            workstreams,
+            weave_insights,
         });
     }
 
@@ -3142,6 +3894,30 @@ pub(crate) fn query_kb_context_scoped(
                     {
                         seed_ids_vec.push(id.clone());
                     }
+                }
+            }
+        }
+    }
+    // On explicit period/year relational queries (e.g. `"2026年1月银河风控引擎由谁负责？"`),
+    // ensure an exact-title canonical entity hub (whose bi-temporal edges carry the historical
+    // answer) is never starved out of seeds by a period-boosted child/archive document.
+    let rel_seed_intent = spreading::detect_relational_query_intent(query);
+    if seed_ids_vec.len() < seed_cap
+        && (target_period.is_some() || !extract_query_explicit_years(query).is_empty())
+        && (rel_seed_intent.bridge_intent || !rel_seed_intent.target_relations.is_empty())
+    {
+        let q_lc_seed = query.trim().to_lowercase();
+        for (id, _) in &ranked {
+            if seed_ids_vec.len() >= seed_cap {
+                break;
+            }
+            if seed_ids_vec.contains(id) {
+                continue;
+            }
+            if let Some(n) = node_map.get(id) {
+                let t_lc = n.title.trim().to_lowercase();
+                if t_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc_seed, &t_lc) {
+                    seed_ids_vec.push(id.clone());
                 }
             }
         }
@@ -3340,15 +4116,20 @@ pub(crate) fn query_kb_context_scoped(
             )
         })
         .collect();
+    let edge_temporal_meta = list_edge_temporal_meta_cached(kb, cache_key.as_ref());
+    let edge_meta_opt = (!edge_temporal_meta.is_empty()).then_some(edge_temporal_meta.as_ref());
+    let query_period_ms = query_point_in_time_window_ms(query, target_period);
     let sp_cfg = spreading::SpreadingConfig {
         exclude_historical: exclude_historical_in_bfs,
         ref_now_ms,
-        explicit_period: target_period.is_some(),
+        explicit_period: target_period.is_some() || query_period_ms.is_some(),
+        query_period_ms,
         ..Default::default()
     };
     let sp_out = spreading::compute_spreading_activation(
         &seed_pairs,
         &all_hop_edges,
+        edge_meta_opt,
         &sp_nodes,
         Some(&cached_vectors),
         query,
@@ -3385,7 +4166,15 @@ pub(crate) fn query_kb_context_scoped(
         .into_iter()
         .filter(|e| visited.contains_key(&e.from_id) && visited.contains_key(&e.to_id))
         .collect();
-    let mut picked_edges = spreading::prioritize_edges(internal_edges, &sp_out, max_edges);
+    let mut picked_edges = spreading::prioritize_edges(
+        internal_edges,
+        edge_meta_opt,
+        &sp_out,
+        ref_now_ms,
+        sp_cfg.explicit_period,
+        sp_cfg.query_period_ms,
+        max_edges,
+    );
     if picked_edges.len() < max_edges {
         let mut picked_eids: BTreeSet<String> = picked_edges.iter().map(|e| e.id.clone()).collect();
         for e in external_edges {
@@ -3635,16 +4424,58 @@ pub(crate) fn query_kb_context_scoped(
         commit_cap,
     );
 
+    let q_years_chk = extract_query_explicit_years(query);
+    let ri_chk = spreading::detect_relational_query_intent(query);
+    if !q_years_chk.is_empty()
+        && (ri_chk.bridge_intent || !ri_chk.target_relations.is_empty())
+        && !subgraph_grounded_in_query_years(
+            &visited,
+            &node_map,
+            &picked_edges,
+            edge_meta_opt,
+            &q_years_chk,
+            sp_cfg.query_period_ms,
+        )
+    {
+        return None;
+    }
+
     let promoted_targets = spreading::compute_relational_target_promotions(
         query,
         &visited,
         &picked_edges,
+        edge_meta_opt,
         &sp_nodes,
         &sp_out,
+        ref_now_ms,
+        sp_cfg.explicit_period,
+        sp_cfg.query_period_ms,
     );
 
-    let has_enriched = !cm.items.is_empty() || !evolutions.is_empty() || !open_commitments.is_empty();
-    let max_bytes = if has_enriched { 9600 } else { 6000 };
+    let (workstreams, weave_insights) = select_weave_context_feedback(
+        kb,
+        cache_key.as_ref(),
+        cross_modal_scope,
+        allow_visual_weave_refs,
+        &merges,
+        &visited,
+        query,
+        ref_now_ms,
+        sp_cfg.explicit_period,
+    );
+
+    let has_weave = !workstreams.is_empty() || !weave_insights.is_empty();
+    let has_enriched = !cm.items.is_empty()
+        || !evolutions.is_empty()
+        || !open_commitments.is_empty()
+        || has_weave;
+    let max_bytes = if has_weave {
+        11_200
+    } else if has_enriched {
+        9600
+    } else {
+        6000
+    };
     let sub = finalize_subgraph(
         &node_map,
         &overrides,
@@ -3659,11 +4490,17 @@ pub(crate) fn query_kb_context_scoped(
         cm.links,
         evolutions,
         open_commitments,
+        workstreams,
+        weave_insights,
         query,
         max_bytes,
         ref_now_ms,
     );
-    if sub.nodes.is_empty() && sub.cross_modal_evidence.is_empty() {
+    if sub.nodes.is_empty()
+        && sub.cross_modal_evidence.is_empty()
+        && sub.workstreams.is_empty()
+        && sub.weave_insights.is_empty()
+    {
         None
     } else {
         Some(sub)

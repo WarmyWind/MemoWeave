@@ -25,6 +25,8 @@ mod vectors;
 mod batch;
 mod merges;
 mod nodes;
+#[allow(dead_code)]
+mod weave;
 
 pub use schema::*;
 pub(crate) use batch::ActiveKbNodeLookup;

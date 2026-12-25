@@ -1227,9 +1227,53 @@ pub(crate) fn exec_kb_query_with_cfg(
             let cfg = resolve_cfg();
             exec_get_daily_digest(root, args, &cfg)
         }
+        "estimate_weave_cost" => {
+            let scope = args.get("scope").and_then(Value::as_str);
+            let estimate = root.kb_estimate_weave_cost_impl(scope)?;
+            serde_json::to_value(estimate)
+                .map_err(|_| error("serialize_failed", "序列化结果失败。"))
+        }
+        "get_weave_status" => {
+            let run_id = args.get("run_id").and_then(Value::as_str);
+            let run = root.kb_get_weave_status_impl(run_id)?;
+            Ok(json!({ "run": run }))
+        }
+        "list_workstreams" => {
+            let cfg = resolve_cfg();
+            let include_archived = args
+                .get("include_archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(1, 50) as usize;
+            let view = root.kb_list_workstreams_scoped(include_archived, limit, &cfg)?;
+            serde_json::to_value(view).map_err(|_| error("serialize_failed", "序列化结果失败。"))
+        }
+        "list_weave_insights" => {
+            let cfg = resolve_cfg();
+            let status = args.get("status").and_then(Value::as_str);
+            let kind_filter = args.get("kind_filter").and_then(Value::as_str);
+            let workstream_id = args.get("workstream_id").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(40)
+                .clamp(1, 50) as usize;
+            let view = root.kb_list_weave_insights_scoped(
+                status,
+                kind_filter,
+                workstream_id,
+                limit,
+                &cfg,
+            )?;
+            serde_json::to_value(view).map_err(|_| error("serialize_failed", "序列化结果失败。"))
+        }
         _ => Err(error(
             "invalid_action",
-            "memoweave_kb_query 仅支持 search_memory、query_kg、filter_timeline、get_source_slice、list_visual_sources、build_nodes_chat_context、backlinks、health_report、list_watched_folders、list_voice_bookmarks、get_node_neighborhood、list_open_commitments 或 get_daily_digest。",
+            "memoweave_kb_query 仅支持 search_memory、query_kg、filter_timeline、get_source_slice、list_visual_sources、build_nodes_chat_context、backlinks、health_report、list_watched_folders、list_voice_bookmarks、get_node_neighborhood、list_open_commitments、get_daily_digest、estimate_weave_cost、get_weave_status、list_workstreams 或 list_weave_insights。",
         )),
     }
 }
@@ -1237,6 +1281,7 @@ pub(crate) fn exec_kb_query_with_cfg(
 fn risk_kb_manage(args: &Value) -> RiskTier {
     match args.get("action").and_then(Value::as_str).unwrap_or("") {
         "suggest_grooming" => RiskTier::ReadOnly,
+        "start_deep_weave" | "resume_deep_weave" => RiskTier::ApprovalRequired,
         _ => RiskTier::ReversibleLocal,
     }
 }
@@ -1775,6 +1820,85 @@ fn exec_kb_manage(root: &DesktopRoot, args: &Value) -> Result<Value, UiError> {
                 "undo_available": true,
             }))
         }
+        "start_deep_weave" => {
+            let scope = args.get("scope").and_then(Value::as_str);
+            let confirmed_token_estimate = args
+                .get("confirmed_token_estimate")
+                .and_then(Value::as_u64);
+            let max_token_budget = args.get("max_token_budget").and_then(Value::as_u64);
+            let engine_override = args.get("engine_override").and_then(Value::as_str);
+            let run = root.kb_start_weave_run_impl(
+                scope,
+                confirmed_token_estimate,
+                max_token_budget,
+                engine_override,
+            )?;
+            Ok(json!({ "run": run }))
+        }
+        "resume_deep_weave" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    error("invalid_arguments", "resume_deep_weave 需要提供 run_id。")
+                })?;
+            let max_token_budget = args.get("max_token_budget").and_then(Value::as_u64);
+            let run = root.kb_resume_weave_run_impl(run_id, max_token_budget)?;
+            Ok(json!({ "run": run }))
+        }
+        "pause_or_cancel_deep_weave" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    error(
+                        "invalid_arguments",
+                        "pause_or_cancel_deep_weave 需要提供 run_id。",
+                    )
+                })?;
+            let cancel = args
+                .get("cancel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let run = root.kb_pause_or_cancel_weave_run_impl(run_id, cancel)?;
+            Ok(json!({ "run": run }))
+        }
+        "resolve_weave_insight" => {
+            let insight_id = args
+                .get("insight_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    error(
+                        "invalid_arguments",
+                        "resolve_weave_insight 需要提供 insight_id。",
+                    )
+                })?;
+            let status = args
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    error(
+                        "invalid_arguments",
+                        "resolve_weave_insight 需要提供 status（active/accepted/dismissed/resolved）。",
+                    )
+                })?;
+            let note = args.get("note").and_then(Value::as_str);
+            let (insight, active_count) =
+                root.kb_resolve_weave_insight_impl(insight_id, status, note)?;
+            Ok(json!({
+                "insight": insight,
+                "active_count": active_count,
+                "undo_available": true,
+            }))
+        }
         _ => Err(error(
             "invalid_action",
             "memoweave_kb_manage 不支持该 action。",
@@ -1805,7 +1929,11 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                             "list_voice_bookmarks",
                             "get_node_neighborhood",
                             "list_open_commitments",
-                            "get_daily_digest"
+                            "get_daily_digest",
+                            "estimate_weave_cost",
+                            "get_weave_status",
+                            "list_workstreams",
+                            "list_weave_insights"
                         ],
                         "description": "Read-only query operation to perform."
                     },
@@ -1853,8 +1981,25 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["open", "done", "all"],
-                        "description": "Commitment status filter for list_open_commitments (default 'open')."
+                        "enum": ["open", "done", "all", "active", "accepted", "resolved", "dismissed"],
+                        "description": "Status filter for list_open_commitments (open/done/all) or list_weave_insights (active/accepted/resolved/dismissed/all)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["recent_7d", "recent_30d", "all", "incremental"],
+                        "description": "Weave scope for estimate_weave_cost."
+                    },
+                    "run_id": {
+                        "type": "string",
+                        "description": "Optional weave run ID for get_weave_status."
+                    },
+                    "kind_filter": {
+                        "type": "string",
+                        "description": "Optional insight kind filter for list_weave_insights (hidden_dependency, contradiction_or_supersession, recurring_bottleneck, orphan_commitment_or_drift, prioritized_next_action)."
+                    },
+                    "workstream_id": {
+                        "type": "string",
+                        "description": "Optional workstream ID filter for list_weave_insights."
                     },
                     "include_timeline": {
                         "type": "boolean",
@@ -1932,7 +2077,11 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                             "link_mention",
                             "reassign_audio_project",
                             "complete_commitment",
-                            "quick_capture_note"
+                            "quick_capture_note",
+                            "start_deep_weave",
+                            "resume_deep_weave",
+                            "pause_or_cancel_deep_weave",
+                            "resolve_weave_insight"
                         ],
                         "description": "Knowledge base management operation."
                     },
@@ -1990,6 +2139,43 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                         "type": "string",
                         "enum": ["accept", "dismiss", "merge", "supersede"],
                         "description": "Resolution decision for apply_grooming."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["recent_7d", "recent_30d", "all", "incremental"],
+                        "description": "Scope for start_deep_weave."
+                    },
+                    "confirmed_token_estimate": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Confirmed upfront token estimate from estimate_weave_cost for start_deep_weave."
+                    },
+                    "max_token_budget": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000000,
+                        "description": "Optional hard token ceiling for start_deep_weave or resume_deep_weave."
+                    },
+                    "engine_override": {
+                        "type": "string",
+                        "description": "Optional engine selector ('builtin' or 'external') for start_deep_weave."
+                    },
+                    "run_id": {
+                        "type": "string",
+                        "description": "Target deep-weave run ID for resume_deep_weave or pause_or_cancel_deep_weave."
+                    },
+                    "cancel": {
+                        "type": "boolean",
+                        "description": "For pause_or_cancel_deep_weave: true to cancel, false to pause."
+                    },
+                    "insight_id": {
+                        "type": "string",
+                        "description": "Target insight ID for resolve_weave_insight."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "accepted", "dismissed", "resolved"],
+                        "description": "Target status for resolve_weave_insight."
                     }
                 },
                 "required": ["action"],

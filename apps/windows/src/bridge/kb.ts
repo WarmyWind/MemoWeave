@@ -29,6 +29,12 @@ import type {
   KbVaultExportResult,
   KbVaultImportResult,
   KbView,
+  KbWeaveCostEstimate,
+  KbWeaveInsightItem,
+  KbWeaveInsightsView,
+  KbWeaveRunStatusView,
+  KbWeaveScope,
+  KbWorkstreamsView,
   PendingAudioAttribution,
   ShortNoiseAudioCleanedResult,
   VoiceBookmarkCategory,
@@ -680,4 +686,130 @@ export async function kbCompleteCommitment(params: {
     throw new BridgeError('unexpected_view', '更新待办完成状态失败。');
   }
   return v.result;
+}
+
+export async function kbEstimateWeaveCost(
+  scope: KbWeaveScope = 'recent_7d',
+): Promise<KbWeaveCostEstimate> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_estimate_weave_cost',
+    scope,
+  });
+  if (v.kind !== 'kb_weave_cost_estimate') {
+    throw new BridgeError('unexpected_view', '无法获取深度梳理预估信息。');
+  }
+  return v.estimate;
+}
+
+export async function kbGetWeaveStatus(
+  runId?: string | null,
+): Promise<KbWeaveRunStatusView | null> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_get_weave_status',
+    run_id: runId ?? undefined,
+  });
+  if (v.kind !== 'kb_weave_status') {
+    throw new BridgeError('unexpected_view', '无法读取深度梳理运行状态。');
+  }
+  return v.run;
+}
+
+export async function kbStartWeaveRun(params: {
+  scope: KbWeaveScope;
+  confirmed_token_estimate?: number | null;
+  max_token_budget?: number | null;
+  engine_override?: string | null;
+}): Promise<KbWeaveRunStatusView | null> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_start_weave_run',
+    scope: params.scope,
+    confirmed_token_estimate: params.confirmed_token_estimate ?? undefined,
+    max_token_budget: params.max_token_budget ?? undefined,
+    engine_override: params.engine_override ?? undefined,
+  });
+  if (v.kind !== 'kb_weave_status') {
+    throw new BridgeError('unexpected_view', '启动深度梳理任务失败。');
+  }
+  return v.run;
+}
+
+export async function kbResumeWeaveRun(params: {
+  run_id: string;
+  max_token_budget?: number | null;
+}): Promise<KbWeaveRunStatusView | null> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_resume_weave_run',
+    run_id: params.run_id,
+    max_token_budget: params.max_token_budget ?? undefined,
+  });
+  if (v.kind !== 'kb_weave_status') {
+    throw new BridgeError('unexpected_view', '恢复深度梳理任务失败。');
+  }
+  return v.run;
+}
+
+export async function kbPauseOrCancelWeaveRun(
+  runId: string,
+  cancel: boolean,
+): Promise<KbWeaveRunStatusView | null> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_pause_or_cancel_weave_run',
+    run_id: runId,
+    cancel,
+  });
+  if (v.kind !== 'kb_weave_status') {
+    throw new BridgeError('unexpected_view', '更新深度梳理任务状态失败。');
+  }
+  return v.run;
+}
+
+export async function kbListWorkstreams(params?: {
+  include_archived?: boolean | null;
+  limit?: number | null;
+}): Promise<KbWorkstreamsView> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_list_workstreams',
+    include_archived: params?.include_archived ?? undefined,
+    limit: params?.limit ?? undefined,
+  });
+  if (v.kind !== 'kb_workstreams') {
+    throw new BridgeError('unexpected_view', '无法读取工作脉络列表。');
+  }
+  return v.result;
+}
+
+export async function kbListWeaveInsights(params?: {
+  status?: string | null;
+  kind_filter?: string | null;
+  workstream_id?: string | null;
+  limit?: number | null;
+}): Promise<KbWeaveInsightsView> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_list_weave_insights',
+    status: params?.status ?? undefined,
+    kind_filter: params?.kind_filter ?? undefined,
+    workstream_id: params?.workstream_id ?? undefined,
+    limit: params?.limit ?? undefined,
+  });
+  if (v.kind !== 'kb_weave_insights') {
+    throw new BridgeError('unexpected_view', '无法读取工作脉络洞察列表。');
+  }
+  return v.result;
+}
+
+export async function kbResolveWeaveInsight(params: {
+  insight_id: string;
+  status: 'active' | 'accepted' | 'dismissed' | 'resolved';
+  note?: string | null;
+}): Promise<{ insight: KbWeaveInsightItem; active_count: number }> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_resolve_weave_insight',
+    insight_id: params.insight_id,
+    status: params.status,
+    note: params.note ?? undefined,
+  });
+  if (v.kind !== 'kb_weave_insight_resolved') {
+    throw new BridgeError('unexpected_view', '更新洞察状态失败。');
+  }
+  return { insight: v.insight, active_count: v.active_count };
 }

@@ -2941,3 +2941,308 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     assert_eq!(fp_count, 0, "EVAL-Hard v2 FP count {fp_count} != 0");
     assert!(p95_ms < 50.0, "EVAL-Hard v2 p95 {p95_ms:.2}ms >= 50ms");
 }
+
+#[test]
+fn phase6_bitemporal_spreading_workstreams_and_weave_insights_e2e() {
+    use crate::kb_store::{StoredBiTemporalEdge, StoredWeaveInsight, StoredWorkstream};
+
+    let (_dir, kb) = open_eval_kb();
+    let now = now_ms();
+    let recent_2d = now - 2 * 86_400_000;
+    let old_90d = now - 90 * 86_400_000;
+    // Anchor an explicit historical timestamp in January 2026 (Asia/Shanghai)
+    let jan_2026_ms = 1_768_435_200_000i64; // 2026-01-15 UTC
+
+    let nodes = vec![
+        mk_node(
+            "p6-proj",
+            "project",
+            "银河风控引擎",
+            "银河风控引擎承接华东区实时风控校验，含本月调账金额 12500元 与退费金额 3200元 的日常核销统计。",
+            recent_2d,
+        ),
+        mk_node(
+            "p6-proj-jan",
+            "project",
+            "银河风控引擎2026年1月立项档案",
+            "2026年1月启动银河风控引擎一期筹备。",
+            jan_2026_ms,
+        ),
+        mk_node(
+            "p6-old-owner",
+            "person",
+            "赵明轩",
+            "原一期对接工程师，已转岗其他业务线。",
+            jan_2026_ms,
+        ),
+        mk_node(
+            "p6-new-owner",
+            "person",
+            "林知微",
+            "现任风控架构负责人，主导当前版本交付。",
+            recent_2d,
+        ),
+        mk_node(
+            "p6-blocker-node",
+            "topic",
+            "华东核心合规审批队列",
+            "风控上线前必经的合规审批节点，目前排期阻塞。",
+            recent_2d,
+        ),
+        mk_node(
+            "p6-ops-doc",
+            "document",
+            "华东运营月度对账摘要",
+            "本月开票金额 85000元，账单金额 85000元，回现费用 4800元，结算金额 26万元，考核口径：按月度实收计算。",
+            old_90d,
+        ),
+        mk_node(
+            "p6-ops-new",
+            "decision",
+            "华东运营考核口径最新决议",
+            "王总拍板：正式施行新规，考核口径由月度实收调整为季度净回款。",
+            recent_2d,
+        ),
+    ];
+    kb.bulk_upsert_nodes_and_edges(&nodes, &[]).unwrap();
+
+    // 1. Seed bi-temporal edges: superseded/expired old owner vs active current owner + active blocker
+    let old_owner_edge = StoredBiTemporalEdge {
+        edge: mk_edge("p6-e-old-owner", "p6-old-owner", "p6-proj", "owned_by", "原负责"),
+        valid_from_ms: Some(jan_2026_ms),
+        valid_until_ms: Some(old_90d),
+        confidence: Some(0.95),
+        superseded_by_edge_id: Some("p6-e-new-owner".into()),
+    };
+    let new_owner_edge = StoredBiTemporalEdge {
+        edge: mk_edge("p6-e-new-owner", "p6-new-owner", "p6-proj", "owned_by", "现任负责"),
+        valid_from_ms: Some(old_90d),
+        valid_until_ms: None,
+        confidence: Some(0.98),
+        superseded_by_edge_id: None,
+    };
+    let blocker_edge = StoredBiTemporalEdge {
+        edge: mk_edge("p6-e-blocks", "p6-blocker-node", "p6-proj", "blocks", "阻塞"),
+        valid_from_ms: Some(recent_2d),
+        valid_until_ms: None,
+        confidence: Some(0.92),
+        superseded_by_edge_id: None,
+    };
+    kb.upsert_bitemporal_edges_batch(&[old_owner_edge, new_owner_edge, blocker_edge], false)
+        .unwrap();
+
+    // 2. Seed active + archived workstreams and active + dismissed + expired weave insights
+    let ws_active = StoredWorkstream {
+        id: "ws-galaxy-risk".into(),
+        title: "银河风控引擎上线推进主线".into(),
+        workstream_kind: "project".into(),
+        cadence: "weekly".into(),
+        health_status: "at_risk".into(),
+        summary_md: "银河风控引擎核心灰度验证完成，目前卡在华东核心合规审批队列。".into(),
+        current_state: "等待合规终审签批".into(),
+        milestones_json: "[]".into(),
+        member_node_ids: vec!["p6-proj".into(), "p6-blocker-node".into()],
+        key_people_ids: vec!["p6-new-owner".into()],
+        evidence_refs: vec!["p6-proj".into()],
+        valid_from_ms: Some(old_90d),
+        valid_until_ms: None,
+        last_activity_ms: recent_2d,
+        origin: "deep_weave".into(),
+        user_pinned: true,
+        archived: false,
+        run_id: Some("run-p6-1".into()),
+        created_ms: old_90d,
+        updated_ms: recent_2d,
+    };
+    let ws_archived = StoredWorkstream {
+        id: "ws-archived-old".into(),
+        title: "已归档旧版迁移主线".into(),
+        workstream_kind: "project".into(),
+        cadence: "ad_hoc".into(),
+        health_status: "completed".into(),
+        summary_md: "已归档历史记录，不应出现在活跃推荐中。".into(),
+        current_state: "已归档".into(),
+        milestones_json: "[]".into(),
+        member_node_ids: vec!["p6-proj".into()],
+        key_people_ids: vec![],
+        evidence_refs: vec!["p6-proj".into()],
+        valid_from_ms: Some(jan_2026_ms),
+        valid_until_ms: None,
+        last_activity_ms: jan_2026_ms,
+        origin: "deep_weave".into(),
+        user_pinned: false,
+        archived: true,
+        run_id: Some("run-p6-1".into()),
+        created_ms: jan_2026_ms,
+        updated_ms: jan_2026_ms,
+    };
+    kb.upsert_workstreams_batch(&[ws_active, ws_archived], false)
+        .unwrap();
+
+    let ins_active = StoredWeaveInsight {
+        id: "ins-galaxy-blocker".into(),
+        fingerprint: "fp-galaxy-blocker".into(),
+        kind: "recurring_bottleneck".into(),
+        severity: "high".into(),
+        confidence: 0.94,
+        title: "银河风控引擎存在隐性合规审批卡点".into(),
+        summary: "华东核心合规审批队列已持续阻塞银河风控引擎全量切流，需下周优先协调签批。".into(),
+        action_suggestion: "下周一由林知微发起合规联合评审会，确认放行清单。".into(),
+        workstream_ids: vec!["ws-galaxy-risk".into()],
+        related_node_ids: vec!["p6-proj".into(), "p6-blocker-node".into()],
+        evidence_refs: vec!["p6-proj".into(), "p6-blocker-node".into()],
+        status: "active".into(),
+        resolution_note: None,
+        valid_from_ms: Some(recent_2d),
+        valid_until_ms: None,
+        run_id: Some("run-p6-1".into()),
+        created_ms: recent_2d,
+        updated_ms: recent_2d,
+        resolved_ms: None,
+    };
+    let ins_dismissed = StoredWeaveInsight {
+        id: "ins-dismissed".into(),
+        fingerprint: "fp-dismissed".into(),
+        kind: "risk".into(),
+        severity: "high".into(),
+        confidence: 0.90,
+        title: "已忽略的误报风险".into(),
+        summary: "用户已手动忽略的风险提示，不得再召回。".into(),
+        action_suggestion: String::new(),
+        workstream_ids: vec!["ws-galaxy-risk".into()],
+        related_node_ids: vec!["p6-proj".into()],
+        evidence_refs: vec!["p6-proj".into()],
+        status: "dismissed".into(),
+        resolution_note: Some("not applicable".into()),
+        valid_from_ms: Some(recent_2d),
+        valid_until_ms: None,
+        run_id: Some("run-p6-1".into()),
+        created_ms: recent_2d,
+        updated_ms: recent_2d,
+        resolved_ms: Some(recent_2d),
+    };
+    let ins_expired = StoredWeaveInsight {
+        id: "ins-expired".into(),
+        fingerprint: "fp-expired".into(),
+        kind: "blocker".into(),
+        severity: "high".into(),
+        confidence: 0.91,
+        title: "已过期的旧阶段预警".into(),
+        summary: "valid_until_ms 在过去，当前态查询应自动衰减过滤。".into(),
+        action_suggestion: String::new(),
+        workstream_ids: vec!["ws-galaxy-risk".into()],
+        related_node_ids: vec!["p6-proj".into()],
+        evidence_refs: vec!["p6-proj".into()],
+        status: "active".into(),
+        resolution_note: None,
+        valid_from_ms: Some(jan_2026_ms),
+        valid_until_ms: Some(old_90d),
+        run_id: Some("run-p6-1".into()),
+        created_ms: jan_2026_ms,
+        updated_ms: old_90d,
+        resolved_ms: None,
+    };
+    kb.upsert_weave_insights_batch(&[ins_active, ins_dismissed, ins_expired], false)
+        .unwrap();
+
+    // A. Current-state relational owner query: active owner 林知微 MUST outrank superseded 赵明轩!
+    let sub_owner = query_kb_context(&kb, "银河风控引擎现在由谁负责？", 2, 10, 24)
+        .expect("current owner query must return subgraph");
+    let pos_new = sub_owner
+        .nodes
+        .iter()
+        .position(|n| n.id == "p6-new-owner")
+        .expect("active owner 林知微 must be present");
+    let pos_old = sub_owner.nodes.iter().position(|n| n.id == "p6-old-owner");
+    assert!(
+        pos_old.is_none_or(|o| pos_new < o),
+        "Active owner 林知微 (pos={pos_new}) must decisively outrank superseded 赵明轩 (pos={pos_old:?}), got {:?}",
+        sub_owner.nodes.iter().map(|n| (&n.id, &n.title)).collect::<Vec<_>>()
+    );
+    assert_eq!(sub_owner.nodes[0].id, "p6-new-owner", "Active owner 林知微 must rank #1");
+
+    // A2. Point-in-time historical bi-temporal relational query recovers superseded 2026年1月 owner at Rank #1,
+    //     while a wrong-year relational trap (`2021年`) abstains cleanly (`FP = 0`)!
+    let sub_hist = query_kb_context(&kb, "2026年1月银河风控引擎由谁负责？", 2, 10, 24)
+        .expect("point-in-time 2026年1月 owner query must return historical owner");
+    assert_eq!(
+        sub_hist.nodes[0].id, "p6-old-owner",
+        "2026年1月 point-in-time query must promote historically valid 赵明轩 to Rank #1, got {:?}",
+        sub_hist.nodes.iter().map(|n| (&n.id, &n.title)).collect::<Vec<_>>()
+    );
+    assert!(
+        query_kb_context(&kb, "2021年银河风控引擎由谁负责？", 2, 10, 24).is_none(),
+        "wrong-year relational query (2021年) with zero matching nodes/edges must abstain (FP = 0)"
+    );
+
+    // B. Active `blocks` relational query surfaces the blocking node at Rank #1
+    let sub_blk = query_kb_context(&kb, "银河风控引擎被什么阻塞？", 2, 10, 24)
+        .expect("blocks relational query must return subgraph");
+    assert_eq!(
+        sub_blk.nodes[0].id, "p6-blocker-node",
+        "Active blocks source 华东核心合规审批队列 must rank #1, got {:?}",
+        sub_blk.nodes.iter().map(|n| (&n.id, &n.title)).collect::<Vec<_>>()
+    );
+
+    // C. Entity query surfaces overlapping active workstream & active insight ONLY (never archived/dismissed/expired)
+    assert!(
+        sub_owner.workstreams.iter().any(|w| w.id == "ws-galaxy-risk"),
+        "overlapping active workstream must surface: {:?}",
+        sub_owner.workstreams
+    );
+    assert!(
+        !sub_owner.workstreams.iter().any(|w| w.id == "ws-archived-old"),
+        "archived workstream must be excluded: {:?}",
+        sub_owner.workstreams
+    );
+    assert!(
+        sub_owner.weave_insights.iter().any(|i| i.id == "ins-galaxy-blocker"),
+        "overlapping active insight must surface: {:?}",
+        sub_owner.weave_insights
+    );
+    assert!(
+        !sub_owner
+            .weave_insights
+            .iter()
+            .any(|i| i.id == "ins-dismissed" || i.id == "ins-expired"),
+        "dismissed & expired insights must be excluded: {:?}",
+        sub_owner.weave_insights
+    );
+
+    // D. Broad strategic executive query surfaces workstreams & weave insights even with zero named entities
+    let sub_strat = query_kb_context(&kb, "最近有哪些卡点、隐性依赖，下周最该优先做什么？", 2, 10, 24)
+        .expect("broad strategic query must surface workstreams and active insights");
+    assert!(
+        sub_strat.workstreams.iter().any(|w| w.id == "ws-galaxy-risk"),
+        "broad strategic query must surface at_risk workstream: {:?}",
+        sub_strat.workstreams
+    );
+    assert!(
+        sub_strat.weave_insights.iter().any(|i| i.id == "ins-galaxy-blocker"),
+        "broad strategic query must surface active high-severity insight: {:?}",
+        sub_strat.weave_insights
+    );
+
+    // E. Zero FP on unrelated entity strategic trap even when workstreams/insights are populated
+    assert!(
+        query_kb_context(&kb, "火星殖民基地有哪些卡点？", 2, 10, 24).is_none(),
+        "unrelated entity strategic query MUST still abstain (FP = 0)"
+    );
+
+    // F. Operational transaction amounts NEVER emit false "预算金额" evolution, while real governance rule evolution DOES
+    let sub_ops = query_kb_context(&kb, "华东运营考核口径最新变化是什么？", 2, 10, 24)
+        .expect("governance query must match");
+    assert!(
+        !sub_ops.decision_evolutions.iter().any(|e| e.dimension == "预算金额"),
+        "operational transaction amounts MUST NOT misfire as 预算金额: {:?}",
+        sub_ops.decision_evolutions
+    );
+    assert!(
+        sub_ops
+            .decision_evolutions
+            .iter()
+            .any(|e| e.dimension == "规则与标准" && e.latest.value.contains("季度净回款")),
+        "governance policy rule evolution must be detected: {:?}",
+        sub_ops.decision_evolutions
+    );
+}

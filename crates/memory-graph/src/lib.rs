@@ -1,5 +1,6 @@
 //! Ephemeral evidence graph. Business owners supply current, readable records.
 pub mod hub_ranking;
+pub mod weaving_topology;
 
 use memoweave_domain::{EntityId, Epochs, RevisionRef, SourceRef, Validate};
 use schemars::JsonSchema;

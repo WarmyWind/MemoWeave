@@ -31,6 +31,7 @@ fn mk_node(
         updated_ms: REF_NOW_MS - age_days * DAY_MS,
         is_historical,
         tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+        ..Default::default()
     }
 }
 
@@ -41,6 +42,7 @@ fn mk_edge(from: &str, to: &str, relation: &str, age_days: i64) -> HubEdgeInput 
         relation: relation.into(),
         updated_ms: REF_NOW_MS - age_days * DAY_MS,
         evidence_count: 1,
+        ..Default::default()
     }
 }
 

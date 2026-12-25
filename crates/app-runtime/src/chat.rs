@@ -2286,6 +2286,8 @@ mod tests {
                 evidence_quote: "何志远承诺周五前提交回滚清单".into(),
                 confidence: 0.91,
             }],
+            workstreams: vec![],
+            weave_insights: vec![],
         };
 
         let (ev, links, evos, commits) = map_subgraph_insights(Some(&sub));

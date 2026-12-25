@@ -349,8 +349,122 @@ pub(super) fn split_corpus_sections(
         .collect()
 }
 
+/// Operational / transactional monetary compounds that are NOT project/procurement budgets
+/// and must never trigger `"预算金额"` value-conflict proposals.
+const OPERATIONAL_AMOUNT_COMPOUNDS: &[&str] = &[
+    "调账金额", "退费金额", "开票金额", "账单金额", "赔付金额", "减免金额", "回现费用",
+    "结算金额", "交易金额", "扣款金额", "违约金", "滞纳金", "营收金额", "流水金额",
+    "订单金额", "实收金额", "应收金额", "调账费用", "退费费用", "开票费用", "账单费用",
+    "赔付费用", "减免费用", "结算费用", "交易费用", "扣款费用", "订单费用", "营收成本",
+    "交易成本", "回现金额", "回款金额", "收款金额", "付款金额", "退款金额", "补偿金额",
+    "核销金额", "冲正金额", "欠费金额", "欠费费用",
+];
+
+fn is_clause_boundary(c: char) -> bool {
+    matches!(
+        c,
+        '，' | ',' | '；' | ';' | '。' | '！' | '!' | '？' | '?' | '\n' | '\r'
+    )
+}
+
+fn has_operational_amount_context(line: &str, kw_pos: usize, kw_len: usize) -> bool {
+    let prefix_chars: String = line[..kw_pos.min(line.len())]
+        .chars()
+        .rev()
+        .take_while(|&c| !is_clause_boundary(c))
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let suffix_chars: String = line[(kw_pos + kw_len).min(line.len())..]
+        .chars()
+        .take_while(|&c| !is_clause_boundary(c))
+        .take(18)
+        .collect();
+    let window = format!(
+        "{prefix_chars}{}{suffix_chars}",
+        &line[kw_pos..(kw_pos + kw_len).min(line.len())]
+    );
+    OPERATIONAL_AMOUNT_COMPOUNDS
+        .iter()
+        .any(|c| window.contains(c))
+}
+
+fn has_leading_currency_marker(chars: &[char], num_start: usize) -> Option<&'static str> {
+    let mut k = num_start;
+    while k > 0 && chars[k - 1].is_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return None;
+    }
+    if matches!(chars[k - 1], '¥' | '￥') {
+        return Some("元");
+    }
+    if chars[k - 1] == '$' {
+        return Some("$");
+    }
+    let pre: String = chars[k.saturating_sub(4)..k].iter().collect();
+    let pre_lc = pre.to_ascii_lowercase();
+    if pre_lc.ends_with("cny") || pre_lc.ends_with("rmb") {
+        Some("元")
+    } else if pre_lc.ends_with("usd") {
+        Some("usd")
+    } else {
+        None
+    }
+}
+
+/// Non-currency Chinese compound words beginning with `'元'` (`元旦`, `元件`, `元素`, ...)
+/// so calendar holidays / technical nouns immediately following an ID/count NEVER parse as CNY.
+const NON_CURRENCY_YUAN_WORDS: &[&str] = &[
+    "元旦", "元件", "元素", "元年", "元月", "元宵", "元老", "元音", "元数据", "元宇宙",
+];
+
+/// Identifier/code prefixes immediately preceding digits (`预算单号 1024`, `编号：2048`, `ID: 1024`, `#1024`)
+/// that identify a ticket/batch/document ID rather than a monetary budget amount.
+fn has_identifier_prefix(chars: &[char], num_start: usize) -> bool {
+    let mut k = num_start;
+    while k > 0 && chars[k - 1].is_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    if matches!(chars[k - 1], '#' | '№') {
+        return true;
+    }
+    while k > 0 && matches!(chars[k - 1], ':' | '：' | '-' | '_' | '—' | '/' | '（' | '(' | ' ') {
+        k -= 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    let pre: String = chars[k.saturating_sub(6)..k].iter().collect();
+    const ZH_ID_SUFFIXES: &[&str] = &[
+        "工单号", "订单号", "流水号", "审批号", "凭证号", "合同号", "批次号", "单号", "编号",
+        "工单", "批次", "序号", "案号", "代码", "代号", "编码",
+    ];
+    if ZH_ID_SUFFIXES.iter().any(|suf| pre.ends_with(suf)) {
+        return true;
+    }
+    let pre_lc = pre.to_ascii_lowercase();
+    for suf in ["no.", "no", "id", "code"] {
+        if let Some(head) = pre_lc.strip_suffix(suf)
+            && !head
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_first_budget(s: &str) -> Option<(String, String)> {
-    let chars: Vec<char> = s.chars().take(32).collect();
+    let chars: Vec<char> = s.chars().take(36).collect();
     let mut i = 0;
     while i < chars.len() && !chars[i].is_ascii_digit() {
         i += 1;
@@ -363,11 +477,37 @@ fn parse_first_budget(s: &str) -> Option<(String, String)> {
         i += 1;
     }
     let num: String = chars[start..i].iter().filter(|&&c| c != ',').collect();
-    if num.is_empty() {
+    if num.is_empty() || num.starts_with('.') || num.ends_with('.') {
         return None;
     }
-    let rest: String = chars[i..].iter().take(3).collect();
-    if rest.starts_with('-') || rest.starts_with('/') || rest.starts_with('年') {
+    let leading_currency = has_leading_currency_marker(&chars, start);
+    if leading_currency.is_none() && has_identifier_prefix(&chars, start) {
+        return None;
+    }
+    // Skip optional spaces between digits and unit (`380000 元`, `180 万元`).
+    let mut unit_i = i;
+    while unit_i < chars.len() && matches!(chars[unit_i], ' ' | '\t') {
+        unit_i += 1;
+    }
+    let rest: String = chars[unit_i..].iter().take(6).collect();
+    // Reject dates, percentages, non-currency `元*` compounds (`元旦`/`元件`/`元年`), and operational counts.
+    if rest.starts_with('-')
+        || rest.starts_with('/')
+        || rest.starts_with('%')
+        || rest.starts_with('％')
+        || rest.starts_with('‰')
+        || rest.starts_with("小时")
+        || rest.starts_with("分钟")
+        || NON_CURRENCY_YUAN_WORDS.iter().any(|w| rest.starts_with(w))
+        || matches!(
+            rest.chars().next(),
+            Some(
+                '年' | '月' | '日' | '号' | '人' | '次' | '天' | '个' | '条' | '份' | '单'
+                    | '笔' | '家' | '台' | '小' | '倍' | '折' | '点' | '名' | '例' | '位'
+                    | '套' | '项' | '级' | '档' | '秒'
+            )
+        )
+    {
         return None;
     }
     // Canonicalize trailing fractional zeros (`180.0` -> `180`) so equivalent budgets never false-conflict.
@@ -375,6 +515,13 @@ fn parse_first_budget(s: &str) -> Option<(String, String)> {
         num.trim_end_matches('0').trim_end_matches('.').to_owned()
     } else {
         num
+    };
+    let rest_lc = rest.to_ascii_lowercase();
+    let ascii_boundary = |n: usize| -> bool {
+        !rest_lc
+            .chars()
+            .nth(n)
+            .is_some_and(|c| c.is_ascii_alphanumeric())
     };
     let (unit, norm) = if rest.starts_with("百万元") {
         let scaled = clean_num
@@ -398,14 +545,23 @@ fn parse_first_budget(s: &str) -> Option<(String, String)> {
         ("亿元", format!("{clean_num}亿"))
     } else if rest.starts_with('亿') {
         ("亿", format!("{clean_num}亿"))
+    } else if rest.starts_with("千元") {
+        ("千元", format!("{clean_num}千"))
     } else if rest.starts_with('元') {
         ("元", clean_num.clone())
-    } else if rest.to_ascii_lowercase().starts_with('k') {
+    } else if (rest_lc.starts_with("cny") || rest_lc.starts_with("rmb")) && ascii_boundary(3) {
+        ("元", clean_num.clone())
+    } else if rest_lc.starts_with("usd") && ascii_boundary(3) {
+        ("USD", format!("{clean_num}usd"))
+    } else if rest_lc.starts_with('k') && ascii_boundary(1) {
         ("k", format!("{clean_num}k"))
-    } else if rest.to_ascii_lowercase().starts_with('m') {
+    } else if rest_lc.starts_with('m') && ascii_boundary(1) {
         ("m", format!("{clean_num}m"))
+    } else if let Some(lead_unit) = leading_currency {
+        (lead_unit, format!("{clean_num}{lead_unit}"))
     } else {
-        ("", clean_num.clone())
+        // Mandatory currency/magnitude unit: never capture bare unitless counts/IDs/KPIs as budget!
+        return None;
     };
     let raw = format!("{clean_num}{unit}");
     Some((raw, norm.to_ascii_lowercase()))
@@ -631,7 +787,9 @@ pub(super) fn extract_claims_from_text(
     out: &mut Vec<FieldClaim>,
 ) {
     let specs: [(&'static str, &[&str]); 5] = [
-        ("budget", &["预算", "经费", "报价", "费用", "成本", "金额"]),
+        // Strict explicit budget/quotation cues ONLY: never match bare "金额"/"费用"/"成本"
+        // which cause massive false positives on operational billing/refund/invoice figures!
+        ("budget", &["预算", "经费", "报价", "核定费用", "项目费用", "预算成本", "采购成本", "budget"]),
         ("owner", &["对接人", "负责人", "牵头人", "主责人", "联络人", "owner"]),
         ("deadline", &["延期至", "推迟至", "顺延至", "上线评审", "上线日期", "交付时间", "交付日期", "截止", "到期", "有效期"]),
         ("status", &["状态", "当前进展"]),
@@ -663,7 +821,13 @@ pub(super) fn extract_claims_from_text(
                 }
                 let tail = &line[start..];
                 let parsed = match field {
-                    "budget" => extract_budget_claim(tail),
+                    "budget" => {
+                        if has_operational_amount_context(line, pos, kw.len()) {
+                            None
+                        } else {
+                            extract_budget_claim(tail)
+                        }
+                    }
                     "owner" => extract_owner_claim(tail),
                     "deadline" => extract_deadline_claim(line, pos, kw.len()),
                     "status" => extract_status_val(tail).map(|v| (v, None)),

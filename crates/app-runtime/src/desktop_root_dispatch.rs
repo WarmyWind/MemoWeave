@@ -56,6 +56,9 @@ impl DesktopCore for DesktopRoot {
         }
         self.audio.set_activity_callback(callback);
     }
+    fn native_kb_weave_progress(&self, callback: Arc<dyn Fn(serde_json::Value) + Send + Sync>) {
+        self.kb_weave.set_progress_callback(callback);
+    }
     fn native_shortcuts_changed(
         &self,
         callback: Arc<dyn Fn(SystemErgonomicsSettings) -> Vec<String> + Send + Sync>,
@@ -94,6 +97,7 @@ impl DesktopCore for DesktopRoot {
             self.screen.restrict();
             self.pi.request_global_stop();
             self.llm.request_global_stop();
+            self.kb_weave.signal_stop_nonblocking();
             self.imports.request_global_stop();
             if self.local_owners_quiescent() && self.import_workers_stopped() && !self.phone_sync.listening() {
                 return Ok(());
@@ -1929,6 +1933,75 @@ impl DesktopCore for DesktopRoot {
                     todo_status,
                     note.as_deref(),
                 );
+            }
+            DesktopAction::KbEstimateWeaveCost { scope } => {
+                let estimate = self.kb_estimate_weave_cost_impl(scope.as_deref())?;
+                return Ok(DesktopView::KbWeaveCostEstimate { estimate });
+            }
+            DesktopAction::KbGetWeaveStatus { run_id } => {
+                let run = self.kb_get_weave_status_impl(run_id.as_deref())?;
+                return Ok(DesktopView::KbWeaveStatus { run });
+            }
+            DesktopAction::KbStartWeaveRun {
+                scope,
+                confirmed_token_estimate,
+                max_token_budget,
+                engine_override,
+            } => {
+                let run = self.kb_start_weave_run_impl(
+                    scope.as_deref(),
+                    *confirmed_token_estimate,
+                    *max_token_budget,
+                    engine_override.as_deref(),
+                )?;
+                return Ok(DesktopView::KbWeaveStatus { run: Some(run) });
+            }
+            DesktopAction::KbResumeWeaveRun {
+                run_id,
+                max_token_budget,
+            } => {
+                let run = self.kb_resume_weave_run_impl(run_id, *max_token_budget)?;
+                return Ok(DesktopView::KbWeaveStatus { run: Some(run) });
+            }
+            DesktopAction::KbPauseOrCancelWeaveRun { run_id, cancel } => {
+                let run = self.kb_pause_or_cancel_weave_run_impl(run_id, *cancel)?;
+                return Ok(DesktopView::KbWeaveStatus { run });
+            }
+            DesktopAction::KbListWorkstreams {
+                include_archived,
+                limit,
+            } => {
+                let result = self.kb_list_workstreams_impl(
+                    include_archived.unwrap_or(false),
+                    limit.unwrap_or(24) as usize,
+                )?;
+                return Ok(DesktopView::KbWorkstreams { result });
+            }
+            DesktopAction::KbListWeaveInsights {
+                status,
+                kind_filter,
+                workstream_id,
+                limit,
+            } => {
+                let result = self.kb_list_weave_insights_impl(
+                    status.as_deref(),
+                    kind_filter.as_deref(),
+                    workstream_id.as_deref(),
+                    limit.unwrap_or(40) as usize,
+                )?;
+                return Ok(DesktopView::KbWeaveInsights { result });
+            }
+            DesktopAction::KbResolveWeaveInsight {
+                insight_id,
+                status,
+                note,
+            } => {
+                let (insight, active_count) =
+                    self.kb_resolve_weave_insight_impl(insight_id, status, note.as_deref())?;
+                return Ok(DesktopView::KbWeaveInsightResolved {
+                    insight,
+                    active_count,
+                });
             }
             _ => {}
         }

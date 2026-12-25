@@ -882,6 +882,146 @@ pub fn dispatch(
                 return Err(error("invalid_request", "完成备注长度超出限制或包含非法字符。"));
             }
         }
+        DesktopAction::KbEstimateWeaveCost { scope } => {
+            if scope.as_deref().is_some_and(|s| {
+                let norm = s.trim().to_ascii_lowercase();
+                !norm.is_empty()
+                    && !matches!(
+                        norm.as_str(),
+                        "recent_7d" | "recent_30d" | "all" | "incremental"
+                    )
+            }) {
+                return Err(error(
+                    "invalid_request",
+                    "深度梳理范围仅支持 recent_7d、recent_30d、all 或 incremental。",
+                ));
+            }
+        }
+        DesktopAction::KbGetWeaveStatus { run_id } => {
+            if run_id
+                .as_deref()
+                .is_some_and(|id| id.len() > 128 || id.chars().any(char::is_control))
+            {
+                return Err(error("invalid_request", "深度梳理任务标识格式无效。"));
+            }
+        }
+        DesktopAction::KbStartWeaveRun {
+            scope,
+            max_token_budget,
+            engine_override,
+            ..
+        } => {
+            if scope.as_deref().is_some_and(|s| {
+                let norm = s.trim().to_ascii_lowercase();
+                !norm.is_empty()
+                    && !matches!(
+                        norm.as_str(),
+                        "recent_7d" | "recent_30d" | "all" | "incremental"
+                    )
+            }) {
+                return Err(error(
+                    "invalid_request",
+                    "深度梳理范围仅支持 recent_7d、recent_30d、all 或 incremental。",
+                ));
+            }
+            if max_token_budget.is_some_and(|b| b > 10_000_000) {
+                return Err(error(
+                    "invalid_request",
+                    "单次深度梳理 Token 上限不可超过 10,000,000。",
+                ));
+            }
+            if engine_override
+                .as_deref()
+                .is_some_and(|e| e.len() > 64 || e.chars().any(char::is_control))
+            {
+                return Err(error("invalid_request", "引擎覆盖参数格式无效。"));
+            }
+        }
+        DesktopAction::KbResumeWeaveRun {
+            run_id,
+            max_token_budget,
+        } => {
+            if run_id.trim().is_empty()
+                || run_id.len() > 128
+                || run_id.chars().any(char::is_control)
+            {
+                return Err(error("invalid_request", "恢复深度梳理任务需要有效的任务标识。"));
+            }
+            if max_token_budget.is_some_and(|b| b > 10_000_000) {
+                return Err(error(
+                    "invalid_request",
+                    "单次深度梳理 Token 上限不可超过 10,000,000。",
+                ));
+            }
+        }
+        DesktopAction::KbPauseOrCancelWeaveRun { run_id, .. } => {
+            if run_id.trim().is_empty()
+                || run_id.len() > 128
+                || run_id.chars().any(char::is_control)
+            {
+                return Err(error("invalid_request", "暂停或停止深度梳理任务需要有效的任务标识。"));
+            }
+        }
+        DesktopAction::KbListWorkstreams { limit, .. } => {
+            if limit.is_some_and(|n| n == 0 || n > 100) {
+                return Err(error("invalid_request", "工作脉络条数上限需在 1 至 100 之间。"));
+            }
+        }
+        DesktopAction::KbListWeaveInsights {
+            status,
+            kind_filter,
+            workstream_id,
+            limit,
+        } => {
+            if status.as_deref().is_some_and(|s| {
+                let norm = s.trim().to_ascii_lowercase();
+                !norm.is_empty()
+                    && !matches!(
+                        norm.as_str(),
+                        "all" | "active" | "accepted" | "resolved" | "dismissed"
+                    )
+            }) {
+                return Err(error(
+                    "invalid_request",
+                    "洞察状态筛选仅支持 all、active、accepted、resolved 或 dismissed。",
+                ));
+            }
+            if kind_filter.as_deref().is_some_and(|k| {
+                k.len() > 64 || k.chars().any(char::is_control)
+            }) || workstream_id
+                .as_deref()
+                .is_some_and(|w| w.len() > 128 || w.chars().any(char::is_control))
+            {
+                return Err(error("invalid_request", "洞察筛选参数格式无效。"));
+            }
+            if limit.is_some_and(|n| n == 0 || n > 100) {
+                return Err(error("invalid_request", "洞察条数上限需在 1 至 100 之间。"));
+            }
+        }
+        DesktopAction::KbResolveWeaveInsight {
+            insight_id,
+            status,
+            note,
+        } => {
+            if insight_id.trim().is_empty()
+                || insight_id.len() > 128
+                || insight_id.chars().any(char::is_control)
+            {
+                return Err(error("invalid_request", "洞察标识格式无效。"));
+            }
+            let norm = status.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "active" | "accepted" | "dismissed" | "resolved") {
+                return Err(error(
+                    "invalid_request",
+                    "洞察状态仅支持 active、accepted、dismissed 或 resolved。",
+                ));
+            }
+            if note.as_deref().is_some_and(|n| {
+                n.chars().count() > 1000 || n.chars().any(|c| c.is_control() && c != '\n')
+            }) {
+                return Err(error("invalid_request", "洞察备注长度超出限制或包含非法字符。"));
+            }
+        }
         _ => {}
     }
     core.handle(request)

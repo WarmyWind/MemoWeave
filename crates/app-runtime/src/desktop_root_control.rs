@@ -8,6 +8,7 @@ impl DesktopRoot {
         self.screen.restrict();
         self.pi.request_global_stop();
         self.llm.request_global_stop();
+        self.kb_weave.signal_stop_nonblocking();
         self.imports.request_global_stop();
         self.phone_sync.cancel_pairing();
         self.phone_sync.restrict_capture();
@@ -51,6 +52,7 @@ impl DesktopRoot {
                 }
                 self.pi.request_global_stop();
                 self.llm.request_global_stop();
+                self.kb_weave.signal_stop_nonblocking();
                 self.imports.request_global_stop();
             })?;
             for ticket in self.controls.tickets()? {

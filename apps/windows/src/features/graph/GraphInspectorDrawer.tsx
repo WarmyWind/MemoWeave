@@ -321,6 +321,7 @@ export function GraphInspectorDrawer({
           {node.archived && <span className="kb-chip is-warn">已归档</span>}
           {node.origin === 'manual' && <span className="kb-chip">手动创建</span>}
           {node.origin === 'curated' && <span className="kb-chip is-accent">智能梳理</span>}
+          {node.origin === 'llm_woven' && <span className="kb-chip is-accent">AI 织网</span>}
         </div>
         <button type="button" aria-label="关闭节点详情" onClick={onClose}><X size={16} strokeWidth={1.8} /></button>
       </div>

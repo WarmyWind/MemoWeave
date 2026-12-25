@@ -223,7 +223,19 @@ const VARIANT_FAMILIES: &[&[&[&str]]] = &[
     // Plan label
     &[&["方案a"], &["方案b"], &["方案c"]],
     // Region
-    &[&["华东"], &["华西"], &["华南"], &["华北"], &["国内"], &["海外"]],
+    &[
+        &["华东"],
+        &["华西"],
+        &["华南"],
+        &["华北"],
+        &["华中"],
+        &["西南"],
+        &["西北"],
+        &["东北"],
+        &["东南"],
+        &["国内"],
+        &["海外"],
+    ],
     // Deployment environment
     &[
         &["生产", "正式", "线上", "production", "prod"],
@@ -304,7 +316,8 @@ pub(crate) fn strip_variant_suffix_or_prefix(s: &str) -> Option<(String, String)
         "q1", "q2", "q3", "q4", "h1", "h2", "r1", "r2", "r3", "az1", "az2", "az3",
         "alpha", "beta", "gamma", "rc1", "rc2", "ga",
         "初版", "终版", "旧版", "新版", "一版", "二版", "三版", "四版",
-        "方案a", "方案b", "方案c", "华东", "华西", "华南", "华北", "国内", "海外",
+        "方案a", "方案b", "方案c", "华东", "华西", "华南", "华北", "华中", "西南", "西北", "东北",
+        "东南", "国内", "海外",
         "生产", "测试", "预发", "灰度", "正式", "线上", "线下", "开发", "沙箱", "仿真", "压测",
         "主库", "从库", "冷备", "热备", "主集群", "备集群", "主节点", "备节点",
         "前端", "后端", "服务端", "客户端",
@@ -1282,10 +1295,21 @@ pub(crate) fn resolve_entity_clusters(
                 }
             }
 
-            // 7. Safe 1-edit typo match (and co-occurring long-name 2-edit OSA typo match), non-variant only
+            // 7. Safe 1-edit typo match (and co-occurring long-name 2-edit OSA typo match), non-variant only.
+            // Never apply raw 1-char edit distance to Chinese person names (`陈明远` vs `陈明峰`,
+            // `林志远` vs `林志峰`, `周嘉宁` vs `周嘉航`): distinct Chinese people routinely share
+            // surname + 1 given-name char; genuine Chinese person ASR typos are handled by Rule 3
+            // (`corroborated_asr_phonetic_match`). Short non-person Han/ASCII names (< 5 chars, e.g.
+            // `退费单`/`退费率`, `SLA`/`SLO`) and short Latin person names (< 6 chars, e.g. `Tim`/`Tom`)
+            // also require stricter guards to preserve FMR = 0.0000.
             if matched.is_none() {
-                if a_len >= 3
-                    && b_len >= 3
+                let any_han = han_count(a_lc) > 0 || han_count(b_lc) > 0;
+                let allow_1edit = if a.kind == "person" {
+                    !any_han && shared_cooccurrence && a_len >= 6 && b_len >= 6
+                } else {
+                    a_len >= 5 && b_len >= 5
+                };
+                if allow_1edit
                     && edit_distance_le_1(a_lc, b_lc)
                     && a_lc.chars().next() == b_lc.chars().next()
                 {

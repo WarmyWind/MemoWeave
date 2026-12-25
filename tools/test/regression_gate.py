@@ -313,11 +313,13 @@ def _check_security_and_compliance(check_staging: bool = False) -> dict:
             'memoweave://kb/open-commitments',
             'memoweave://kb/daily-digest',
             'memoweave://kb/weekly-briefing',
+            'memoweave://kb/workstream-insights',
             "'daily_review'",
             "'commitment_audit'",
             "'decision_evolution'",
             "'project_briefing'",
             "'meeting_prep'",
+            "'strategic_review'",
             '--doctor',
             '--print-config',
         ):

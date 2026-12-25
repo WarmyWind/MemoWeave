@@ -131,9 +131,27 @@ pub(crate) fn semantic(
             }
         };
     }
-    if matches!(field, "amount" | "budget" | "cost") {
-        if !literal(value, raw)
-            || ["至少", "至多", "超过", "不超过", "约", "大概", "可能"]
+    if matches!(
+        field,
+        "amount"
+            | "budget"
+            | "cost"
+            | "metric"
+            | "value"
+            | "rate"
+            | "ratio"
+            | "count"
+            | "threshold"
+            | "target"
+            | "quantity"
+            | "duration"
+    ) {
+        if !literal(value, raw) {
+            return false;
+        }
+        let is_currency_field = matches!(field, "amount" | "budget" | "cost");
+        if is_currency_field
+            && ["大概", "可能", "或许"]
                 .iter()
                 .any(|word| quote.contains(word))
         {
@@ -145,11 +163,23 @@ pub(crate) fn semantic(
         let before = quote[..position].chars().next_back();
         let after = quote[position + raw.len()..].chars().next();
         let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_digit() && c != '.');
-        return boundary(before)
-            && boundary(after)
-            && ["元", "¥", "￥", "CNY"]
-                .iter()
-                .any(|word| quote.contains(word));
+        if raw.as_bytes().first().is_some_and(u8::is_ascii_digit) && !boundary(before) {
+            return false;
+        }
+        if raw.as_bytes().last().is_some_and(u8::is_ascii_digit) && !boundary(after) {
+            return false;
+        }
+        if !is_currency_field {
+            return true;
+        }
+        const OPEN_METRIC_OR_CURRENCY_CUES: &[&str] = &[
+            "元", "万", "亿", "¥", "￥", "CNY", "RMB", "USD", "$", "%", "％", "人", "天", "日",
+            "单", "笔", "件", "条", "次", "小时", "个", "家", "台", "月", "年", "分", "倍", "约",
+            "超过", "不超过", "至少", "至多", "以上", "以下", "以内",
+        ];
+        return OPEN_METRIC_OR_CURRENCY_CUES
+            .iter()
+            .any(|word| quote.contains(word));
     }
     if matches!(field, "stage" | "status" | "action") {
         if value == "completed" {
@@ -367,5 +397,158 @@ impl MemoryRepository {
             return self.insert_conflict_guarded(proposal, known_at, &raw_hash, guard);
         }
         self.apply_verified_guarded(proposal, known_at, &raw_hash, guard)
+    }
+}
+
+#[cfg(test)]
+mod phase6_open_metric_tests {
+    use super::*;
+    use memoweave_ingestion::*;
+    use memoweave_policy::UseScope;
+    use serde_json::json;
+
+    fn resolved_stub(quote: &str) -> ResolvedEvidence {
+        let now = TimeMark {
+            utc: chrono::Utc::now(),
+            original_timezone: "Asia/Shanghai".into(),
+            uncertainty_ms: 0,
+        };
+        let rev = RevisionRef {
+            entity_id: EntityId::new(),
+            revision_id: RevisionId::new(),
+            number: 1,
+        };
+        let ev_ref = EvidenceRef {
+            source: SourceRef {
+                device_id: DeviceId::new(),
+                stream_id: StreamId::new(),
+                sequence: 1,
+            },
+            source_revision: rev.clone(),
+            locator: EvidenceLocator::Text {
+                unit: DocumentUnit::Text,
+                start_char: 0,
+                end_char: quote.chars().count() as u32,
+            },
+        };
+        ResolvedEvidence {
+            reference: ev_ref,
+            current_revision: rev,
+            availability: SourceAvailability {
+                raw: Availability::Available,
+                transcript: Availability::Unavailable {
+                    reason: UnavailableReason::NotCollected,
+                },
+                excerpt: Availability::Available,
+                image: Availability::Unavailable {
+                    reason: UnavailableReason::NotCollected,
+                },
+            },
+            exact_text: Some(quote.to_owned()),
+            use_scope: UseScope::LongTerm,
+            canonical_group: "test".into(),
+            time: TemporalContext {
+                occurred: OccurrenceTime::Known { at: now.clone() },
+                captured_at: now.clone(),
+                received_at: now.clone(),
+                recorded_at: now,
+                valid: None,
+                monotonic: None,
+            },
+            source_kind: SourceKind::ImportedDocument,
+        }
+    }
+
+    fn witness_for(field: &str, quote: &str, literal_value: &str) -> FieldWitness {
+        FieldWitness {
+            field: field.into(),
+            evidence: EvidenceRef {
+                source: SourceRef {
+                    device_id: DeviceId::new(),
+                    stream_id: StreamId::new(),
+                    sequence: 1,
+                },
+                source_revision: RevisionRef {
+                    entity_id: EntityId::new(),
+                    revision_id: RevisionId::new(),
+                    number: 1,
+                },
+                locator: EvidenceLocator::Text {
+                    unit: DocumentUnit::Text,
+                    start_char: 0,
+                    end_char: quote.chars().count() as u32,
+                },
+            },
+            exact_quote: quote.into(),
+            literal_value: Some(literal_value.into()),
+        }
+    }
+
+    #[test]
+    fn phase6_supports_open_operational_metrics_and_ranges_without_currency_lock_in() {
+        let valid_cases = [
+            ("amount", "专项成本压降目标约 15%。", "15", json!("15")),
+            ("amount", "跨部门审批周期不超过 3 天。", "3", json!("3")),
+            ("amount", "本周待复核工单超过 120 单。", "120", json!("120")),
+            ("amount", "核心值班团队至少 6 人。", "6", json!("6")),
+            ("budget", "项目核定预算约 180 万元。", "180", json!("180")),
+            ("metric", "月度投诉处理及时率达到 98.6%。", "98.6%", json!("98.6%")),
+            ("threshold", "异常单笔阈值不超过 5000 元。", "5000", json!("5000")),
+            ("duration", "全量切换停机窗口控制在 15 分钟内。", "15", json!("15")),
+        ];
+        for (field, quote, raw, val) in valid_cases {
+            let w = witness_for(field, quote, raw);
+            let r = resolved_stub(quote);
+            assert!(
+                semantic(field, &val, &w, &r),
+                "expected open operational metric to pass: field={field} quote={quote} raw={raw}"
+            );
+        }
+
+        // Exact numeric boundary (both leading & trailing edges, even with units) & speculation guards remain enforced!
+        let trunc_q = "预算100.00元。";
+        assert!(!semantic(
+            "budget",
+            &json!("100"),
+            &witness_for("budget", trunc_q, "100"),
+            &resolved_stub(trunc_q),
+        ));
+        let prefix_unit_q = "月度及时率 198.6%。";
+        assert!(
+            !semantic(
+                "metric",
+                &json!("98.6%"),
+                &witness_for("metric", prefix_unit_q, "98.6%"),
+                &resolved_stub(prefix_unit_q),
+            ),
+            "leading digit boundary must reject matching 98.6% inside 198.6%"
+        );
+        let prefix_day_q = "交付周期 215天。";
+        assert!(
+            !semantic(
+                "amount",
+                &json!("15天"),
+                &witness_for("amount", prefix_day_q, "15天"),
+                &resolved_stub(prefix_day_q),
+            ),
+            "leading digit boundary must reject matching 15天 inside 215天"
+        );
+        let suffix_curr_q = "预算 ¥100.50。";
+        assert!(
+            !semantic(
+                "budget",
+                &json!("¥100"),
+                &witness_for("budget", suffix_curr_q, "¥100"),
+                &resolved_stub(suffix_curr_q),
+            ),
+            "trailing digit boundary must reject matching ¥100 inside ¥100.50"
+        );
+        let spec_q = "预算可能 200 万元。";
+        assert!(!semantic(
+            "budget",
+            &json!("200"),
+            &witness_for("budget", spec_q, "200"),
+            &resolved_stub(spec_q),
+        ));
     }
 }

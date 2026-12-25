@@ -1031,6 +1031,135 @@ pub struct KbCommitmentCompletedView {
     pub undo_available: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbWeaveCostEstimate {
+    pub scope: String,
+    pub total_items: u32,
+    pub cached_items: u32,
+    pub pending_items: u32,
+    pub estimated_input_tokens: u64,
+    pub estimated_output_tokens: u64,
+    pub estimated_total_tokens: u64,
+    pub estimated_llm_calls: u32,
+    pub estimated_duration_secs: u64,
+    pub backend_label: String,
+    pub is_local_model: bool,
+    pub llm_ready: bool,
+    pub high_cost_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbWeaveRunStatusView {
+    pub run_id: String,
+    pub mode: String,
+    pub status: String,
+    pub stage: String,
+    pub backend_label: String,
+    pub estimated_tokens: u64,
+    pub max_token_budget: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub llm_calls: u32,
+    pub total_items: u32,
+    pub completed_items: u32,
+    pub nodes_upserted: u32,
+    pub edges_upserted: u32,
+    pub workstreams_upserted: u32,
+    pub insights_created: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub started_ms: i64,
+    pub updated_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbWorkstreamMilestone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbWorkstreamItem {
+    pub id: String,
+    pub title: String,
+    pub workstream_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cadence: Option<String>,
+    pub health_status: String,
+    pub summary_md: String,
+    pub current_state: String,
+    #[serde(default)]
+    pub milestones: Vec<KbWorkstreamMilestone>,
+    #[serde(default)]
+    pub member_node_ids: Vec<String>,
+    #[serde(default)]
+    pub key_people_ids: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    pub last_activity_ms: i64,
+    pub origin: String,
+    pub user_pinned: bool,
+    pub archived: bool,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KbWeaveInsightItem {
+    pub id: String,
+    pub kind: String,
+    pub severity: String,
+    pub confidence: f64,
+    pub title: String,
+    pub summary: String,
+    pub action_suggestion: String,
+    #[serde(default)]
+    pub workstream_ids: Vec<String>,
+    #[serde(default)]
+    pub related_node_ids: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbWorkstreamsView {
+    #[serde(default)]
+    pub workstreams: Vec<KbWorkstreamItem>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KbWeaveInsightsView {
+    #[serde(default)]
+    pub insights: Vec<KbWeaveInsightItem>,
+    pub total: usize,
+    pub active_count: usize,
+    pub high_severity_count: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,5 +1423,39 @@ mod tests {
         assert!(python_path.is_none());
         assert!(mcp_script_path.is_none());
         assert!(capabilities.is_empty());
+
+        // Phase 6 Deep Weaving IPC validation & JSON wire shape parity with apps/windows/src/kbContracts.ts
+        let bad_scope = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(DesktopAction::KbEstimateWeaveCost {
+                scope: Some("invalid_window".into()),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_scope.code, "invalid_request");
+
+        let bad_status = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(DesktopAction::KbResolveWeaveInsight {
+                insight_id: "ins-1".into(),
+                status: "deleted".into(),
+                note: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_status.code, "invalid_request");
+
+        let ok_weave_act: DesktopAction = serde_json::from_value(serde_json::json!({
+            "kind": "kb_start_weave_run",
+            "scope": "recent_7d",
+            "confirmed_token_estimate": 25000,
+            "max_token_budget": 150000
+        }))
+        .unwrap();
+        assert!(matches!(ok_weave_act, DesktopAction::KbStartWeaveRun { .. }));
     }
 }

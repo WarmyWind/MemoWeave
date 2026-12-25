@@ -83,6 +83,7 @@ type Props = {
   onOpenTimelineDate?: (date: string) => void;
   onOpenCommitments?: () => void;
   onOpenWeeklyBriefing?: () => void;
+  onOpenDeepWeave?: () => void;
   onOpenPeople?: () => void;
   onOpenTasksDrawer?: () => void;
   onOpenSettingsTarget?: (target: SettingsTarget) => void;
@@ -173,6 +174,7 @@ function ActionIcon({ id, effectiveTheme }: { id: CommandActionId; effectiveThem
     case 'open_timeline_today': return <Calendar {...p} />;
     case 'open_commitments': return <Clock {...p} />;
     case 'open_weekly_briefing': return <Sparkles {...p} />;
+    case 'open_deep_weave': return <Sparkles {...p} />;
     case 'open_local_mcp': return <Plug {...p} />;
     case 'open_people': return <Users {...p} />;
     case 'open_tasks': return <CheckSquare {...p} />;
@@ -217,6 +219,7 @@ export function QuickSearchModal({
   onOpenTimelineDate,
   onOpenCommitments,
   onOpenWeeklyBriefing,
+  onOpenDeepWeave,
   onOpenPeople,
   onOpenTasksDrawer,
   onOpenSettingsTarget,
@@ -335,6 +338,10 @@ export function QuickSearchModal({
         onOpenWeeklyBriefing?.();
         closeWithRestore(false);
         return;
+      case 'open_deep_weave':
+        onOpenDeepWeave?.();
+        closeWithRestore(false);
+        return;
       case 'open_local_mcp':
         if (onOpenSettingsTarget) {
           logRecent({ id: 'settings:local_mcp', kind: 'settings', label: '外部代理 MCP 接入', subtitle: '进阶与开发者选项', targetId: 'local_mcp' });
@@ -387,6 +394,7 @@ export function QuickSearchModal({
     onOpenTimelineDate,
     onOpenCommitments,
     onOpenWeeklyBriefing,
+    onOpenDeepWeave,
     onStartFolderImport,
     onToggleCapture,
     onOpenShortcuts,

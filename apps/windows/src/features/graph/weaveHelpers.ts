@@ -1,0 +1,269 @@
+import type {
+  KbWeaveCostEstimate,
+  KbWeaveInsightItem,
+  KbWeaveRunStatusView,
+  KbWeaveScope,
+  KbWorkstreamItem,
+} from '../../bridge';
+
+export const WEAVE_SCOPE_OPTIONS: ReadonlyArray<{
+  value: KbWeaveScope;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: 'recent_7d',
+    label: '近 7 天增量',
+    desc: '聚焦本周新沉淀的会议、文档与手记，消耗较低、反馈最快',
+  },
+  {
+    value: 'recent_30d',
+    label: '近 30 天工作',
+    desc: '串联月度周期项目、决策演进与跨团队协作依赖',
+  },
+  {
+    value: 'all',
+    label: '全量知识库',
+    desc: '通读全部活跃资料并重构完整工作脉络与战略洞察（首次推荐）',
+  },
+];
+
+export const WEAVE_BUDGET_PRESETS: ReadonlyArray<{
+  tokens: number;
+  label: string;
+}> = [
+  { tokens: 50_000, label: '5 万 Token' },
+  { tokens: 150_000, label: '15 万 Token' },
+  { tokens: 300_000, label: '30 万 Token' },
+  { tokens: 0, label: '不设上限' },
+];
+
+export const WEAVE_STAGE_STEPS: ReadonlyArray<{
+  id: string;
+  label: string;
+  shortLabel: string;
+}> = [
+  { id: 'distill', label: '语义提炼', shortLabel: '1. 提炼' },
+  { id: 'link', label: '跨文档关联', shortLabel: '2. 关联' },
+  { id: 'workstream', label: '脉络重构', shortLabel: '3. 脉络' },
+  { id: 'insight', label: '战略洞察', shortLabel: '4. 洞察' },
+];
+
+export function formatTokenCount(tokens?: number | null): string {
+  const n = Math.max(0, Math.round(Number(tokens) || 0));
+  if (n >= 100_000) return `${(n / 10_000).toFixed(1).replace(/\.0$/, '')} 万`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(2).replace(/\.?0+$/, '')} 万`;
+  return n.toLocaleString('en-US');
+}
+
+export function formatDurationEstimate(secs?: number | null): string {
+  const s = Math.max(0, Math.round(Number(secs) || 0));
+  if (s <= 0) return '数秒';
+  if (s < 60) return `约 ${s} 秒`;
+  const mins = Math.max(1, Math.round(s / 60));
+  return `约 ${mins} 分钟`;
+}
+
+export function pickSuggestedTokenBudget(estimate?: KbWeaveCostEstimate | null): number {
+  const est = Math.max(0, estimate?.estimated_total_tokens ?? 0);
+  if (est <= 40_000) return 50_000;
+  if (est <= 125_000) return 150_000;
+  if (est <= 260_000) return 300_000;
+  return 0;
+}
+
+export function formatWeaveStageLabel(stage?: string | null): string {
+  switch ((stage || '').toLowerCase()) {
+    case 'distill':
+    case 'extract':
+      return '正在语义提炼文档与会议事实';
+    case 'link':
+    case 'linking':
+      return '正在发现跨文档语义关联与依赖';
+    case 'workstream':
+    case 'workstreams':
+      return '正在重构双时态工作脉络与演进节点';
+    case 'insight':
+    case 'insights':
+      return '正在提炼跨脉络冲突、卡点与行动建议';
+    case 'done':
+    case 'completed':
+      return '深度梳理已完成';
+    default:
+      return '正在准备深度梳理任务';
+  }
+}
+
+export function resolveWeaveStageIndex(stage?: string | null): number {
+  switch ((stage || '').toLowerCase()) {
+    case 'distill':
+    case 'extract':
+      return 0;
+    case 'link':
+    case 'linking':
+      return 1;
+    case 'workstream':
+    case 'workstreams':
+      return 2;
+    case 'insight':
+    case 'insights':
+      return 3;
+    case 'done':
+    case 'completed':
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+export function computeWeaveProgressPercent(run?: KbWeaveRunStatusView | null): number {
+  if (!run) return 0;
+  if (run.status === 'completed') return 100;
+  const total = Math.max(0, run.total_items || 0);
+  const done = Math.max(0, run.completed_items || 0);
+  if (total > 0) {
+    return Math.max(4, Math.min(99, Math.round((done / total) * 100)));
+  }
+  const idx = resolveWeaveStageIndex(run.stage);
+  return Math.min(95, (idx + 1) * 22);
+}
+
+export function formatInsightKindLabel(kind?: string | null): string {
+  switch ((kind || '').toLowerCase()) {
+    case 'hidden_dependency':
+      return '隐性跨脉络依赖';
+    case 'contradiction_or_supersession':
+      return '决策冲突或更替';
+    case 'recurring_bottleneck':
+      return '反复出现的卡点';
+    case 'orphan_commitment_or_drift':
+      return '待跟进承诺偏离';
+    case 'prioritized_next_action':
+      return '建议优先推进';
+    default:
+      return '工作洞察';
+  }
+}
+
+export function formatInsightSeverity(severity?: string | null): {
+  label: string;
+  tone: 'warning' | 'accent' | 'positive';
+} {
+  switch ((severity || '').toLowerCase()) {
+    case 'high':
+    case 'critical':
+      return { label: '优先关注', tone: 'warning' };
+    case 'medium':
+      return { label: '值得留意', tone: 'accent' };
+    default:
+      return { label: '趋势观察', tone: 'positive' };
+  }
+}
+
+export function formatWorkstreamKindLabel(kind?: string | null): string {
+  switch ((kind || '').toLowerCase()) {
+    case 'project':
+      return '专项推进';
+    case 'recurring_cycle':
+      return '周期运营';
+    case 'governance_policy':
+      return '制度治理';
+    case 'incident_resolution':
+      return '问题闭环';
+    case 'strategic_initiative':
+      return '战略方向';
+    default:
+      return '工作脉络';
+  }
+}
+
+export function formatWorkstreamCadenceLabel(cadence?: string | null): string {
+  switch ((cadence || '').toLowerCase()) {
+    case 'daily':
+      return '日度节奏';
+    case 'weekly':
+      return '周度循环';
+    case 'monthly':
+      return '月度循环';
+    case 'quarterly':
+      return '季度周期';
+    case 'milestone':
+    case 'ad_hoc':
+      return '阶段推进';
+    default:
+      return cadence?.trim() || '';
+  }
+}
+
+export function formatWorkstreamHealth(health?: string | null): {
+  label: string;
+  tone: 'positive' | 'warning' | 'accent';
+} {
+  switch ((health || '').toLowerCase()) {
+    case 'at_risk':
+    case 'blocked':
+      return { label: '存在卡点', tone: 'warning' };
+    case 'stalled':
+    case 'needs_review':
+      return { label: '待复核', tone: 'warning' };
+    case 'completed':
+      return { label: '已收口', tone: 'accent' };
+    default:
+      return { label: '推进顺畅', tone: 'positive' };
+  }
+}
+
+export function parseEvidenceRefTarget(
+  rawRef?: string | null,
+): { kind: 'event' | 'node'; id: string } | null {
+  const s = (rawRef || '').trim();
+  if (!s) return null;
+  if (s.startsWith('timeline:')) {
+    const id = s.slice('timeline:'.length).trim();
+    return id ? { kind: 'event', id } : null;
+  }
+  if (s.startsWith('event:')) {
+    const id = s.slice('event:'.length).trim();
+    return id ? { kind: 'event', id } : null;
+  }
+  if (s.startsWith('node:')) {
+    const id = s.slice('node:'.length).trim();
+    return id ? { kind: 'node', id } : null;
+  }
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s)) {
+    return { kind: 'event', id: s };
+  }
+  return { kind: 'node', id: s };
+}
+
+export function buildInsightAskPrompt(insight: KbWeaveInsightItem): string {
+  const kindLabel = formatInsightKindLabel(insight.kind);
+  const parts = [
+    `请结合本地工作记忆，帮我深入分析这条「${kindLabel}」洞察：『${insight.title.trim()}』`,
+  ];
+  if (insight.summary?.trim()) {
+    parts.push(`当前脉络背景：${insight.summary.trim()}`);
+  }
+  if (insight.action_suggestion?.trim()) {
+    parts.push(`请评估建议动作「${insight.action_suggestion.trim()}」的可行性，并给出按优先级排序的具体推进步骤与关键沟通要点。`);
+  } else {
+    parts.push('请列出背后的关键证据时间线、核心风险点以及建议优先推进的下一步动作。');
+  }
+  return parts.join('\n');
+}
+
+export function buildWorkstreamAskPrompt(ws: KbWorkstreamItem): string {
+  const parts = [
+    `请基于本地知识图谱与工作记忆，为工作脉络「${ws.title.trim()}」生成一份最新状态复盘：`,
+    '1. 梳理近期关键进展与决策更替；',
+    '2. 标出当前阻塞卡点、隐性跨团队依赖及未收口承诺；',
+    '3. 给出接下来最值得优先推进的 3 项具体行动建议。',
+  ];
+  return parts.join('\n');
+}
+
+export function isWeaveIpcUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'unknown_action' || code === 'unexpected_view';
+}

@@ -2418,6 +2418,7 @@ class NextGenPlatformTests(unittest.TestCase):
                     'memoweave://kb/open-commitments',
                     'memoweave://kb/daily-digest',
                     'memoweave://kb/weekly-briefing',
+                    'memoweave://kb/workstream-insights',
                 ])
 
                 # 2. resources/read bridge health, open commitments & weekly briefing (days=7)
@@ -2434,6 +2435,11 @@ class NextGenPlatformTests(unittest.TestCase):
                 w_body = json.loads(r_week['result']['contents'][0]['text'])
                 self.assertEqual(w_body['result']['days'], 7)
                 self.assertEqual(w_body['result']['project_rollups'][0]['project_title'], '星桥三期')
+
+                r_ws = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 42, 'method': 'resources/read', 'params': {'uri': 'memoweave://kb/workstream-insights'}})
+                ws_body = json.loads(r_ws['result']['contents'][0]['text'])
+                self.assertIn('workstreams', ws_body)
+                self.assertIn('insights', ws_body)
 
                 r_unknown = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 5, 'method': 'resources/read', 'params': {'uri': 'memoweave://unknown/x'}})
                 self.assertEqual(r_unknown['error']['code'], -32002)
@@ -2507,15 +2513,15 @@ class NextGenPlatformTests(unittest.TestCase):
             t.join(timeout=2)
 
     def test_mcp_prompts_list_get_validation_and_regression_gate_timeout_guard(self):
-        # 1. initialize advertises prompts capability & v2.3.0
+        # 1. initialize advertises prompts capability & v2.4.0
         r_init = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05'}})
         self.assertIn('prompts', r_init['result']['capabilities'])
-        self.assertEqual(r_init['result']['serverInfo']['version'], '2.3.0')
+        self.assertEqual(r_init['result']['serverInfo']['version'], '2.4.0')
 
-        # 2. prompts/list returns all 5 curated Second Brain workflows
+        # 2. prompts/list returns all 6 curated Second Brain workflows
         r_list = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 2, 'method': 'prompts/list'})
         names = [p['name'] for p in r_list['result']['prompts']]
-        self.assertEqual(names, ['daily_review', 'commitment_audit', 'decision_evolution', 'project_briefing', 'meeting_prep'])
+        self.assertEqual(names, ['daily_review', 'commitment_audit', 'decision_evolution', 'project_briefing', 'meeting_prep', 'strategic_review'])
 
         # 3. prompts/get renders structured prompts with sanitized args (incl. 14-day daily_review & meeting_prep)
         r_dr = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 3, 'method': 'prompts/get', 'params': {'name': 'daily_review', 'arguments': {'date': '2026-12-25', 'days': 14}}})
@@ -2538,6 +2544,12 @@ class NextGenPlatformTests(unittest.TestCase):
         mp_text = r_mp['result']['messages'][0]['content']['text']
         self.assertIn('林知微', mp_text)
         self.assertIn('days=14', mp_text)
+
+        r_sr = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 62, 'method': 'prompts/get', 'params': {'name': 'strategic_review', 'arguments': {'workstream_id': 'ws:ops', 'severity': 'high'}}})
+        sr_text = r_sr['result']['messages'][0]['content']['text']
+        self.assertIn('list_workstreams', sr_text)
+        self.assertIn('list_weave_insights', sr_text)
+        self.assertIn('ws:ops', sr_text)
         self.assertIn('get_node_neighborhood', mp_text)
         self.assertIn('list_open_commitments', mp_text)
 
@@ -2622,10 +2634,10 @@ class NextGenPlatformTests(unittest.TestCase):
                 rep_on, rc_on = memoweave_mcp.run_doctor(local_instance=True, discovery_file=str(live_disc))
                 self.assertEqual(rc_on, 0, f'doctor failed: {rep_on}')
                 self.assertTrue(rep_on['ok'])
-                self.assertEqual(rep_on['server_version'], '2.3.0')
+                self.assertEqual(rep_on['server_version'], '2.4.0')
                 self.assertEqual(rep_on['tool_count'], 4)
-                self.assertEqual(rep_on['resource_count'], 5)
-                self.assertEqual(rep_on['prompt_count'], 5)
+                self.assertEqual(rep_on['resource_count'], 6)
+                self.assertEqual(rep_on['prompt_count'], 6)
                 serialized = json.dumps(rep_on, ensure_ascii=False)
                 self.assertNotIn(secret_tok, serialized, 'raw Bearer token must NEVER appear in --doctor output')
 

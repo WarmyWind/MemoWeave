@@ -810,6 +810,7 @@ fn kg_evo_grooming_evolution_and_core_hub_diversity_end_to_end() {
             updated_ms: 0,
             is_historical: false,
             tags: n.tags.clone(),
+            ..Default::default()
         })
         .collect();
     let hub_edges: Vec<HubEdgeInput> = active_snap
@@ -821,6 +822,7 @@ fn kg_evo_grooming_evolution_and_core_hub_diversity_end_to_end() {
             relation: e.relation.clone(),
             updated_ms: 0,
             evidence_count: e.count,
+            ..Default::default()
         })
         .collect();
 

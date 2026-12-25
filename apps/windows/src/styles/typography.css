@@ -1,0 +1,449 @@
+/* ============================================================================
+   MemoWeave — Fluid Adaptive Typography & Natural CJK/EN Layout System (Phase 6)
+   Dual-track scale:
+     1) --mw-font-scale (0.93..1.43): full user preset for content & reading
+     2) --mw-chrome-scale (0.94..1.18): dampened harmonic scale for compact chrome
+     3) --mw-graph-font-scale (0.95..1.24): balanced canvas node card scaling
+   Guarantees harmonious 13px..20px scaling with zero 1024x720 overflow,
+   zero 1-char vertical wraps, zero CJK widow chars, and zero mid-word EN breaks.
+   ============================================================================ */
+
+:root {
+  --mw-font-scale: 1;
+  --mw-chrome-scale: clamp(0.94, calc(1 + (var(--mw-font-scale, 1) - 1) * 0.45), 1.18);
+  --mw-graph-font-scale: clamp(0.95, calc(1 + (var(--mw-font-scale, 1) - 1) * 0.55), 1.24);
+
+  /* Harmonic Dual-Track Type Tokens */
+  --type-2xs: clamp(10.5px, calc(10.5px * var(--mw-chrome-scale)), 13px);
+  --type-xs: clamp(11px, calc(11.5px * var(--mw-chrome-scale)), 14px);
+  --type-ui: clamp(12px, calc(12.5px * var(--mw-chrome-scale)), 15px);
+  --type-ui-md: clamp(12.5px, calc(13.5px * var(--mw-chrome-scale)), 16px);
+
+  --type-sm: clamp(12px, calc(12.5px * var(--mw-font-scale)), 16.5px);
+  --type-base: clamp(13px, calc(14px * var(--mw-font-scale)), 20px);
+  --type-md: clamp(14px, calc(15px * var(--mw-font-scale)), 21px);
+  --type-lg: clamp(15.5px, calc(17px * var(--mw-font-scale)), 24px);
+  --type-xl: clamp(18px, calc(20px * var(--mw-font-scale)), 28px);
+  --type-hero: clamp(20px, calc(23px * var(--mw-font-scale)), 32px);
+
+  /* Natural CJK + EN Line-Height Rhythms */
+  --lh-tight: 1.32;
+  --lh-heading: 1.40;
+  --lh-ui: 1.45;
+  --lh-body: 1.68;
+}
+
+/* ==================== 1. Natural CJK + English Text Wrapping ==================== */
+h1,
+h2,
+h3,
+h4,
+.kb-modal-head h2,
+.reading-inner > h2,
+.graph-detail-bar h2,
+.graph-detail-scroll h2,
+.chat-welcome-hero h2,
+.tl-empty-hero-card h2,
+.graph-empty-card h2,
+.task-queue h2,
+.settings-head h1,
+.settings-section-head h2 {
+  text-wrap: balance;
+  line-height: var(--lh-heading);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+p,
+.graph-kb-summary,
+.kb-backlinks-empty,
+.task-subtitle,
+.tl-empty-hero-card p,
+.graph-empty-card p,
+.person-evidence-quote,
+.chat-start-sub,
+.starter-card-desc,
+.fi-summary,
+.settings-desc {
+  text-wrap: pretty;
+  line-break: strict;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* Badges, pills & status chips must NEVER squeeze into 1-char vertical columns */
+.graph-kind-badge,
+.kb-chip,
+.tl-pulse-mod-pill,
+.tl-pulse-meta-pill,
+.tl-pulse-global-pill,
+.tl-pulse-todo-toggle,
+.tl-pulse-copy-btn,
+.tl-pulse-window-btn,
+.tl-pulse-range-pill,
+.tl-pulse-project-chip-badge,
+.tl-pulse-commitment-overdue,
+.source-ext-badge,
+.local-mcp-cap-pill,
+.unit-speaker-pill,
+.unit-claim-btn,
+.unit-edit-btn,
+.nav-return-pill,
+.graph-kind-pill,
+.graph-copy-brief-btn,
+.graph-hub-badge,
+.tl-reading-time-pill,
+.tl-reading-status-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ==================== 2. Global Controls, Sidebar & Topbar Harmonic Chrome ==================== */
+:root[data-font-size-px] .btn-primary,
+:root[data-font-size-px] .btn-secondary,
+:root[data-font-size-px] .btn-ghost {
+  font-size: var(--type-ui);
+  line-height: var(--lh-ui);
+  min-height: calc(30px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .btn-primary {
+  min-height: calc(32px * var(--mw-chrome-scale));
+}
+
+:root[data-font-size-px] .top {
+  flex: 0 0 auto;
+  height: auto;
+  min-height: calc(48px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .top-back-btn {
+  font-size: var(--type-ui);
+  min-height: calc(30px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .date {
+  font-size: var(--type-ui-md);
+  min-height: calc(30px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .date-today-pill,
+:root[data-font-size-px] .timeline-views button,
+:root[data-font-size-px] .mode-banner {
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .error {
+  font-size: var(--type-sm);
+}
+
+/* Left Sidebar — cohesive chrome scaling across brand, nav, history & footer */
+:root[data-font-size-px] .brand-name {
+  font-size: var(--type-ui-md);
+}
+:root[data-font-size-px] .rail-search {
+  font-size: var(--type-ui);
+  min-height: calc(32px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .rail-shortcut,
+:root[data-font-size-px] .rail-section-label {
+  font-size: var(--type-2xs);
+}
+:root[data-font-size-px] .rail nav button,
+:root[data-font-size-px] .rail .gear,
+:root[data-font-size-px] .rail .settings-exit {
+  height: auto;
+  min-height: calc(32px * var(--mw-chrome-scale));
+  padding-top: 4px;
+  padding-bottom: 4px;
+  font-size: var(--type-ui-md);
+}
+:root[data-font-size-px] .rail-session-item,
+:root[data-font-size-px] .rail-session-title,
+:root[data-font-size-px] .rail-history-empty,
+:root[data-font-size-px] .rail-capture-pill {
+  font-size: var(--type-ui);
+}
+
+/* ==================== 3. Timeline & DailyPulseStrip Adaptive Scale ==================== */
+:root[data-font-size-px] .tl-subbar .tl-chip-btn,
+:root[data-font-size-px] .tl-filter-trigger,
+:root[data-font-size-px] .tl-inline-search input,
+:root[data-font-size-px] .tl-subbar-actions .graph-kb-btn {
+  font-size: var(--type-ui);
+}
+:root[data-font-size-px] .tl-daily-pulse-title {
+  font-size: var(--type-ui-md);
+}
+:root[data-font-size-px] .tl-daily-pulse-total,
+:root[data-font-size-px] .tl-pulse-mod-pill,
+:root[data-font-size-px] .tl-pulse-meta-pill,
+:root[data-font-size-px] .tl-pulse-global-pill,
+:root[data-font-size-px] .tl-pulse-todo-toggle,
+:root[data-font-size-px] .tl-pulse-copy-btn,
+:root[data-font-size-px] .tl-pulse-collapse-btn,
+:root[data-font-size-px] .tl-pulse-window-btn,
+:root[data-font-size-px] .tl-pulse-row-label,
+:root[data-font-size-px] .tl-pulse-entity-chip,
+:root[data-font-size-px] .tl-pulse-project-chip,
+:root[data-font-size-px] .tl-pulse-commitment-chip,
+:root[data-font-size-px] .tl-pulse-todo-link,
+:root[data-font-size-px] .tl-pulse-more-btn,
+:root[data-font-size-px] .tl-pulse-cleared-pill,
+:root[data-font-size-px] .tl-pulse-cleared-note {
+  font-size: var(--type-xs);
+  line-height: var(--lh-ui);
+}
+:root[data-font-size-px] .tl-pulse-range-pill,
+:root[data-font-size-px] .tl-pulse-project-chip-meta,
+:root[data-font-size-px] .tl-pulse-project-chip-badge,
+:root[data-font-size-px] .tl-pulse-commitment-date,
+:root[data-font-size-px] .tl-pulse-commitment-overdue {
+  font-size: var(--type-2xs);
+}
+:root[data-font-size-px] .tl-quick-capture-kinds button,
+:root[data-font-size-px] .tl-quick-capture-submit,
+:root[data-font-size-px] .event-list-meta {
+  font-size: var(--type-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+:root[data-font-size-px] .tl-quick-capture-row input {
+  height: auto;
+  min-height: calc(28px * var(--mw-chrome-scale));
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .event h2,
+:root[data-font-size-px] .tl-entry-card h3 {
+  font-size: var(--type-base);
+  line-height: var(--lh-heading);
+}
+:root[data-font-size-px] .event p,
+:root[data-font-size-px] .tl-entry-card p {
+  font-size: var(--type-sm);
+  line-height: var(--lh-body);
+}
+:root[data-font-size-px] .event time {
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .reading > h2,
+:root[data-font-size-px] .reading-inner > h2 {
+  font-size: var(--type-xl);
+}
+:root[data-font-size-px] .reading-actions button {
+  font-size: var(--type-ui);
+  min-height: calc(28px * var(--mw-chrome-scale));
+}
+
+/* ==================== 4. Knowledge Graph, Inspector & People Adaptive Scale ==================== */
+:root[data-font-size-px] .graph-heading {
+  height: auto;
+  min-height: calc(48px * var(--mw-chrome-scale));
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+:root[data-font-size-px] .graph-heading .graph-seg-pill button,
+:root[data-font-size-px] .graph-heading .graph-kb-btn,
+:root[data-font-size-px] .graph-tools {
+  font-size: var(--type-ui);
+}
+:root[data-font-size-px] .graph-kind-pill,
+:root[data-font-size-px] .graph-copy-brief-btn,
+:root[data-font-size-px] .graph-single-node-name,
+:root[data-font-size-px] .graph-sel-btn {
+  height: auto;
+  min-height: calc(26px * var(--mw-chrome-scale));
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .graph-kind-badge,
+:root[data-font-size-px] .graph-edge-label-pill,
+:root[data-font-size-px] .graph-floating-legend,
+:root[data-font-size-px] .graph-list-meta {
+  font-size: var(--type-2xs);
+}
+:root[data-font-size-px] .graph-detail-drawer .graph-detail-bar {
+  font-size: var(--type-ui);
+}
+:root[data-font-size-px] .graph-detail-drawer .graph-detail-actions button,
+:root[data-font-size-px] .graph-detail-scroll .graph-actions button,
+:root[data-font-size-px] .graph-detail-scroll button.btn-secondary,
+:root[data-font-size-px] .graph-detail-scroll button.btn-primary,
+:root[data-font-size-px] .graph-detail-scroll .kb-node-actions button {
+  font-size: var(--type-ui);
+  min-height: calc(30px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .graph-detail-scroll h2 {
+  font-size: var(--type-lg);
+}
+:root[data-font-size-px] .graph-detail-scroll h3,
+:root[data-font-size-px] .graph-relations-head h3,
+:root[data-font-size-px] .kb-backlinks-toggle {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .graph-kb-summary,
+:root[data-font-size-px] .kb-backlink-head,
+:root[data-font-size-px] .graph-detail-scroll li button strong,
+:root[data-font-size-px] .person-evidence-quote {
+  font-size: var(--type-sm);
+  line-height: var(--lh-body);
+}
+:root[data-font-size-px] .kb-backlinks-empty,
+:root[data-font-size-px] .kb-backlinks-hint,
+:root[data-font-size-px] .graph-detail-scroll li small {
+  font-size: var(--type-xs);
+}
+
+/* ==================== 5. Chat, Composer, Citations & SourceDrawer Adaptive Scale ==================== */
+:root[data-font-size-px] .chat-welcome-hero h2 {
+  font-size: var(--type-hero);
+}
+:root[data-font-size-px] .chat-welcome-hero .chat-start-sub {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .starter-card-head strong {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .starter-card-desc {
+  font-size: var(--type-xs);
+  line-height: 1.55;
+}
+:root[data-font-size-px] .chat-welcome-shortcuts {
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .conversation-toolbar button,
+:root[data-font-size-px] .composer-footer button,
+:root[data-font-size-px] .composer-footer .composer-chip,
+:root[data-font-size-px] .builtin-compose-actions button,
+:root[data-font-size-px] .sources-pill-btn {
+  font-size: var(--type-xs);
+  height: auto;
+  min-height: calc(28px * var(--mw-chrome-scale));
+}
+:root[data-font-size-px] .chat-message-user,
+:root[data-font-size-px] .chat-answer-prose,
+:root[data-font-size-px] .chat-answer-prose p,
+:root[data-font-size-px] .chat-answer-prose li {
+  font-size: var(--type-base);
+  line-height: var(--lh-body);
+}
+:root[data-font-size-px] .source-card-title {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .source-ext-badge {
+  font-size: var(--type-2xs);
+}
+:root[data-font-size-px] .source-unit p {
+  font-size: var(--type-md);
+  line-height: var(--lh-body);
+}
+:root[data-font-size-px] .source-transcript-search-input {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .source-transcript-match-count,
+:root[data-font-size-px] .source-transcript-jump-btn,
+:root[data-font-size-px] .unit-heading,
+:root[data-font-size-px] .unit-speaker-pill,
+:root[data-font-size-px] .unit-claim-btn,
+:root[data-font-size-px] .unit-edit-btn {
+  font-size: var(--type-xs);
+  height: auto;
+  min-height: calc(24px * var(--mw-chrome-scale));
+}
+
+/* ==================== 6. Command Palette, Tasks, Settings, Folders & Modals ==================== */
+:root[data-font-size-px] .quick-search-header input {
+  font-size: var(--type-md);
+}
+:root[data-font-size-px] .quick-search-meta,
+:root[data-font-size-px] .quick-search-filter-chip,
+:root[data-font-size-px] .quick-search-badge,
+:root[data-font-size-px] .quick-search-footer {
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .quick-search-item-copy strong {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .quick-search-item-copy small {
+  font-size: var(--type-xs);
+}
+
+:root[data-font-size-px] .task-queue h2 {
+  font-size: var(--type-xl);
+}
+:root[data-font-size-px] .task-queue h3,
+:root[data-font-size-px] .task-queue h4 {
+  font-size: var(--type-md);
+}
+:root[data-font-size-px] .task-subtitle,
+:root[data-font-size-px] .obs-card-excerpt {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .task-filter-tabs button,
+:root[data-font-size-px] .obs-card-meta {
+  font-size: var(--type-xs);
+}
+
+:root[data-font-size-px] .kb-modal-head h2 {
+  font-size: var(--type-md);
+}
+:root[data-font-size-px] .kb-field > label {
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .kb-field input:not([type="checkbox"]):not([type="radio"]),
+:root[data-font-size-px] .kb-field textarea,
+:root[data-font-size-px] .kb-field select {
+  font-size: var(--type-sm);
+}
+
+:root[data-font-size-px] .settings-workspace h1 {
+  font-size: var(--type-xl);
+}
+:root[data-font-size-px] .settings-workspace h2 {
+  font-size: var(--type-lg);
+}
+:root[data-font-size-px] .settings-workspace h3,
+:root[data-font-size-px] .settings-row-title {
+  font-size: var(--type-sm);
+}
+:root[data-font-size-px] .settings-workspace p,
+:root[data-font-size-px] .settings-row-desc,
+:root[data-font-size-px] .local-mcp-meta-row,
+:root[data-font-size-px] .local-mcp-security-note,
+:root[data-font-size-px] .fi-summary {
+  font-size: var(--type-sm);
+  line-height: var(--lh-body);
+}
+:root[data-font-size-px] .local-mcp-client-tab,
+:root[data-font-size-px] .local-mcp-cap-pill {
+  font-size: var(--type-xs);
+}
+:root[data-font-size-px] .fi-root-name {
+  font-size: var(--type-md);
+}
+
+/* ==================== 7. Responsive 1024x720 Chrome Tightening Under Large Font Presets ==================== */
+@media (max-width: 1180px) {
+  :root {
+    --mw-chrome-scale: clamp(0.92, calc(1 + (var(--mw-font-scale, 1) - 1) * 0.25), 1.08);
+  }
+  :root[data-font-size-px] .tl-quick-capture-hint {
+    display: none;
+  }
+  :root[data-font-size-px] .tl-subbar .tl-subbar-actions .graph-kb-btn {
+    padding: 3px 8px !important;
+    font-size: var(--type-xs);
+  }
+  :root[data-font-size-px] .tl-subbar .tl-filter-trigger {
+    padding: 0 7px;
+    font-size: var(--type-xs);
+  }
+  :root[data-font-size-px] .graph-heading {
+    padding: 4px 128px 4px 12px;
+    gap: 5px;
+  }
+  :root[data-font-size-px] .graph-heading .graph-seg-pill button {
+    padding: 3px 7px !important;
+    font-size: var(--type-xs);
+  }
+  :root[data-font-size-px] .graph-heading .graph-kb-btn {
+    padding: 3px 7px !important;
+    font-size: var(--type-xs);
+  }
+}

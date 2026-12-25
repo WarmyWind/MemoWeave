@@ -19,7 +19,7 @@ pub const DEFAULT_MAX_CORE_HUBS: usize = 14;
 pub const DEFAULT_SMALL_GRAPH_THRESHOLD: usize = 12;
 const MIN_VALID_WORK_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct HubNodeInput {
     pub id: String,
     pub kind: String,
@@ -36,6 +36,12 @@ pub struct HubNodeInput {
     pub is_historical: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional workstream membership ID (from `kbg_workstreams`) for workstream-aware Core Hub diversity.
+    #[serde(default)]
+    pub workstream_id: Option<String>,
+    /// Marks a primary workstream hub or user-pinned workstream anchor.
+    #[serde(default)]
+    pub is_workstream_anchor: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -47,6 +53,34 @@ pub struct HubEdgeInput {
     pub updated_ms: i64,
     #[serde(default = "default_edge_evidence")]
     pub evidence_count: u32,
+    /// Bi-temporal validity start timestamp (epoch ms).
+    #[serde(default)]
+    pub valid_from_ms: Option<i64>,
+    /// Bi-temporal validity end timestamp (epoch ms); edges past `valid_until_ms` decay cleanly.
+    #[serde(default)]
+    pub valid_until_ms: Option<i64>,
+    /// Semantic edge confidence (`0.0..=1.0`, defaults to `1.0` when omitted).
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    /// Non-empty when this edge has been superseded by a newer edge (`KBG/12` bi-temporal lineage).
+    #[serde(default)]
+    pub superseded_by_edge_id: Option<String>,
+}
+
+impl Default for HubEdgeInput {
+    fn default() -> Self {
+        Self {
+            from: String::new(),
+            to: String::new(),
+            relation: String::new(),
+            updated_ms: 0,
+            evidence_count: default_edge_evidence(),
+            valid_from_ms: None,
+            valid_until_ms: None,
+            confidence: None,
+            superseded_by_edge_id: None,
+        }
+    }
 }
 
 fn default_edge_evidence() -> u32 {
@@ -133,23 +167,60 @@ pub struct GraphIntelligenceReport {
 }
 
 /// Semantic salience weight for a KG relation type.
-/// High-signal structural/evolution edges (`supersedes`, `contradicts`, `owner`, `depends_on`,
-/// `decision`, `belongs_to`) strongly outweigh noisy attachment/mention edges (`observed_in`,
+/// High-signal causal, dependency, governance & evolution edges (`blocks`, `causes`, `supersedes`,
+/// `contradicts`, `depends_on`, `governs`, `mitigates`, `escalates_to`, `feeds_into`, `follows_up`)
+/// strongly outweigh flat directory-tree & shallow attachment edges (`part_of`, `observed_in`,
 /// `evidence`, `mentioned_in`).
 pub fn edge_salience_weight(relation: &str) -> f64 {
     match relation.trim().to_ascii_lowercase().as_str() {
-        "supersedes" | "replaces" | "updates" => 1.45,
-        "contradicts" | "conflicts_with" | "conflict" => 1.40,
-        "owner" | "depends_on" | "dependency" | "decision" | "decides" | "project"
-        | "belongs_to" | "part_of" => 1.25,
-        "assigned_to" | "assigned_by" | "participant" | "work_change" | "work_action"
-        | "work_requirement" | "work_product" | "work_feedback" => 1.00,
-        "co_participant" | "related_work" | "related_to" | "subject" | "task"
+        "blocks" | "blocked_by" => 1.60,
+        "causes" | "caused_by" | "mitigates" => 1.52,
+        "supersedes" | "replaces" | "updates" => 1.50,
+        "contradicts" | "conflicts_with" | "conflict" => 1.48,
+        "depends_on" | "dependency" | "governs" | "escalates_to" => 1.45,
+        "feeds_into" | "follows_up" => 1.38,
+        "owned_by" | "owner" | "decision" | "decides" | "part_of_workstream" => 1.30,
+        "project" | "belongs_to" | "assigned_to" | "assigned_by" | "participates_in"
+        | "participant" => 1.05,
+        "work_change" | "work_action" | "work_requirement" | "work_product" | "work_feedback" => {
+            1.00
+        }
+        "co_participant" | "related_work" | "related_to" | "relates_to" | "subject" | "task"
         | "confirmed_fact" | "meeting_of" => 0.78,
+        "part_of" => 0.45,
         "evidence" | "observed_in" | "mentioned_in" | "reference_for" | "archived_under"
         | "candidate_fact" | "historical_fact" | "version_candidate" => 0.42,
         _ => 0.65,
     }
+}
+
+/// Returns `true` when an edge is explicitly superseded or past its bi-temporal `valid_until_ms`.
+pub fn is_edge_expired_or_superseded(edge: &HubEdgeInput, ref_now_ms: i64) -> bool {
+    if edge
+        .superseded_by_edge_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    ref_now_ms >= MIN_VALID_WORK_MS
+        && edge
+            .valid_until_ms
+            .is_some_and(|until| until >= MIN_VALID_WORK_MS && until < ref_now_ms)
+}
+
+/// Bi-temporal salience multiplier (`0.20` for expired/superseded edges, `0.75` for future-dated
+/// edges not yet in effect, `1.0` for currently valid edges).
+pub fn edge_bitemporal_multiplier(edge: &HubEdgeInput, ref_now_ms: i64) -> f64 {
+    if is_edge_expired_or_superseded(edge, ref_now_ms) {
+        return 0.20;
+    }
+    if ref_now_ms >= MIN_VALID_WORK_MS
+        && edge.valid_from_ms.is_some_and(|from| from > ref_now_ms)
+    {
+        return 0.75;
+    }
+    1.0
 }
 
 fn is_supersedes_relation(rel_lc: &str) -> bool {
@@ -162,6 +233,7 @@ fn is_contradiction_relation(rel_lc: &str) -> bool {
 
 fn node_kind_prior(kind: &str) -> f64 {
     match kind.trim().to_ascii_lowercase().as_str() {
+        "workstream" => 1.50,
         "project" => 1.45,
         "decision" => 1.22,
         "person" => 1.15,
@@ -204,7 +276,9 @@ fn edge_effective_salience(edge: &HubEdgeInput, cfg: &HubRankingConfig) -> f64 {
     } else {
         1.0
     };
-    base * ev_mult * rec_mult
+    let bitemp_mult = edge_bitemporal_multiplier(edge, cfg.ref_now_ms);
+    let conf_mult = edge.confidence.map(|c| c.clamp(0.15, 1.0)).unwrap_or(1.0);
+    base * ev_mult * rec_mult * bitemp_mult * conf_mult
 }
 
 /// Computes weighted Personalized PageRank centrality, deterministic weighted Label Propagation
@@ -256,10 +330,11 @@ pub fn rank_core_hubs(
             continue;
         }
         let rel_lc = e.relation.trim().to_ascii_lowercase();
-        if is_supersedes_relation(&rel_lc) {
+        let edge_expired = is_edge_expired_or_superseded(e, cfg.ref_now_ms);
+        if !edge_expired && is_supersedes_relation(&rel_lc) {
             superseded[v] = true;
         }
-        if is_contradiction_relation(&rel_lc) {
+        if !edge_expired && is_contradiction_relation(&rel_lc) {
             has_contradiction[u] = true;
             has_contradiction[v] = true;
             let pair = if active_nodes[u].id < active_nodes[v].id {
@@ -272,7 +347,9 @@ pub fn rank_core_hubs(
             }
         }
         let w = edge_effective_salience(e, cfg);
-        let raw_sal = edge_salience_weight(&e.relation);
+        let bitemp_mult = edge_bitemporal_multiplier(e, cfg.ref_now_ms);
+        let conf_mult = e.confidence.map(|c| c.clamp(0.15, 1.0)).unwrap_or(1.0);
+        let raw_sal = edge_salience_weight(&e.relation) * bitemp_mult * conf_mult;
         let key = if u < v { (u, v) } else { (v, u) };
         pair_weights
             .entry(key)
@@ -638,6 +715,7 @@ pub fn rank_core_hubs(
         // cleanly outrank noisy folders with dozens of 0.42-weight `observed_in` attachments.
         let sal_quality = (0.55 + 0.55 * (sal_mean / 1.25).clamp(0.0, 1.25)).clamp(0.55, 1.25);
         let kind_mult = match node.kind.trim().to_ascii_lowercase().as_str() {
+            "workstream" => 1.34,
             "project" => 1.28,
             "decision" => 1.12,
             "person" => 1.08,
@@ -645,6 +723,7 @@ pub fn rank_core_hubs(
             "task" => 0.88,
             _ => 0.65,
         };
+        let ws_anchor_bonus = if node.is_workstream_anchor { 1.18 } else { 1.0 };
         let bridge_bonus = if is_bridge[i] { 1.12 } else { 1.0 };
         let conflict_bonus = if has_contradiction[i] { 1.15 } else { 1.0 };
         let superseded_pen = if superseded[i] { 0.30 } else { 1.0 };
@@ -663,21 +742,27 @@ pub fn rank_core_hubs(
         let leaf_pen = if is_low_salience_leaf_attachment { 0.32 } else { 1.0 };
         let connected_mult = if raw_deg[i] > 0 {
             1.0
-        } else if kind_lc == "project" && !node.archived && !node.is_historical {
+        } else if matches!(kind_lc.as_str(), "project" | "workstream")
+            && !node.archived
+            && !node.is_historical
+        {
             0.78
         } else {
             0.45
         };
-        let active_project_floor =
-            if kind_lc == "project" && !node.archived && !node.is_historical {
-                0.08
-            } else {
-                0.0
-            };
+        let active_project_floor = if matches!(kind_lc.as_str(), "project" | "workstream")
+            && !node.archived
+            && !node.is_historical
+        {
+            0.08
+        } else {
+            0.0
+        };
         raw_scores[i] = (0.48 * norm_pr + 0.34 * norm_deg + 0.18 * recency[i] + active_project_floor)
             * sal_quality
             * (0.55 + 0.45 * recency[i])
             * kind_mult
+            * ws_anchor_bonus
             * bridge_bonus
             * conflict_bonus
             * superseded_pen
@@ -747,6 +832,7 @@ pub fn rank_core_hubs(
         let mut is_chosen = vec![false; n];
         let mut comm_counts = vec![0usize; k_comms];
         let mut kind_counts: HashMap<&str, usize> = HashMap::new();
+        let mut ws_counts: HashMap<&str, usize> = HashMap::new();
         let mut selected_neighbor_hits = vec![0usize; n];
 
         for _ in 0..target {
@@ -772,19 +858,31 @@ pub fn rank_core_hubs(
                 } else {
                     1.0 / (1.0 + 0.58 * (c_cnt as f64))
                 };
+                // Workstream-aware diversity: ensure every distinct active workstream gets a first anchor.
+                let ws_bal = match active_nodes[i].workstream_id.as_deref() {
+                    Some(ws) if !ws.is_empty() => {
+                        let wcnt = ws_counts.get(ws).copied().unwrap_or(0);
+                        if wcnt == 0 {
+                            1.32
+                        } else {
+                            1.0 / (1.0 + 0.35 * (wcnt as f64))
+                        }
+                    }
+                    _ => 1.0,
+                };
                 let k_cnt = kind_counts
                     .get(active_nodes[i].kind.as_str())
                     .copied()
                     .unwrap_or(0);
-                // Gentle kind diversity so projects lead while key people/decisions aren't crowded out.
-                let kind_bal = if active_nodes[i].kind == "project" {
+                // Gentle kind diversity so projects/workstreams lead while key people/decisions aren't crowded out.
+                let kind_bal = if matches!(active_nodes[i].kind.as_str(), "project" | "workstream") {
                     1.0 / (1.0 + 0.08 * (k_cnt as f64))
                 } else {
                     1.0 / (1.0 + 0.16 * (k_cnt as f64))
                 };
                 // Mild MMR structural redundancy penalty if already directly adjacent to many chosen hubs.
                 let red_pen = 1.0 / (1.0 + 0.14 * (selected_neighbor_hits[i] as f64));
-                let util = raw_scores[i] * comm_sat * kind_bal * red_pen;
+                let util = raw_scores[i] * comm_sat * ws_bal * kind_bal * red_pen;
                 let better = match best_idx {
                     None => true,
                     Some(prev) => {
@@ -805,6 +903,13 @@ pub fn rank_core_hubs(
             chosen.push(pick);
             comm_counts[compact_comm[pick]] += 1;
             *kind_counts.entry(active_nodes[pick].kind.as_str()).or_insert(0) += 1;
+            if let Some(ws) = active_nodes[pick]
+                .workstream_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                *ws_counts.entry(ws).or_insert(0) += 1;
+            }
             for &(nbr, _) in &adj[pick] {
                 selected_neighbor_hits[nbr] += 1;
             }
@@ -946,6 +1051,8 @@ pub fn rank_graph_slice(slice: &GraphSlice, cfg: &HubRankingConfig) -> GraphInte
             updated_ms: 0,
             is_historical: false,
             tags: Vec::new(),
+            workstream_id: None,
+            is_workstream_anchor: false,
         })
         .collect();
     let edges: Vec<HubEdgeInput> = slice
@@ -957,6 +1064,7 @@ pub fn rank_graph_slice(slice: &GraphSlice, cfg: &HubRankingConfig) -> GraphInte
             relation: slice_rel_str(e.relation).into(),
             updated_ms: 0,
             evidence_count: 1,
+            ..Default::default()
         })
         .collect();
     rank_core_hubs(&nodes, &edges, cfg)

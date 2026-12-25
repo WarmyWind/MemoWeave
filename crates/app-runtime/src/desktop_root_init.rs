@@ -993,6 +993,7 @@ impl DesktopRoot {
             self_weak: std::sync::OnceLock::new(),
             remote_backup_scheduler: Mutex::new(None),
             work_briefing_scheduler: Mutex::new(None),
+            kb_weave: Arc::new(crate::kb_weave::KbWeaveManager::new()),
             kb_undo: Mutex::new(crate::kb_undo::KbUndoStack::default()),
             folder_organizer: crate::folder_organizer::FolderOrganizerState::default(),
             chat_sessions_lock: Mutex::new(()),
@@ -1003,6 +1004,7 @@ impl DesktopRoot {
         });
         let _ = watcher_root.set(Arc::downgrade(&root));
         let _ = root.self_weak.set(Arc::downgrade(&root));
+        let _ = root.kb.reconcile_stale_running_weave_runs();
         root.pi.set_app_control_root(Arc::downgrade(&root));
         root.local_mcp.start_if_enabled(&root, Arc::downgrade(&root));
         if let Ok(mut sched) = root.remote_backup_scheduler.lock() {

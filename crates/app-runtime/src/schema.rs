@@ -93,6 +93,8 @@ pub fn registry() -> Result<MigrationRegistry> {
     #[cfg(windows)]
     registry.register(crate::kb_store::hot_path_indexes_migration())?;
     #[cfg(windows)]
+    registry.register(crate::kb_store::knowledge_weaving_migration())?;
+    #[cfg(windows)]
     registry.register(crate::perception_policy::migration())?;
     Ok(registry)
 }

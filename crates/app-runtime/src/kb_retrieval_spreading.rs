@@ -11,7 +11,7 @@ use crate::{
         contains_exact_phrase, cosine_similarity, count_matching_synonym_groups,
         extract_distinctive_terms, extract_terms, fast_lowercase, match_synonym_groups,
     },
-    kb_store::StoredKbEdge,
+    kb_store::{BiTemporalEdgeMeta, StoredKbEdge},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,8 +42,10 @@ pub(crate) struct SpreadingConfig {
     pub exclude_historical: bool,
     /// Reference timestamp for edge recency calibration and historical checks.
     pub ref_now_ms: i64,
-    /// Whether the query explicitly asks for a historical period (disables freshness skew).
+    /// Whether the query explicitly asks for a historical period (disables current-state decay).
     pub explicit_period: bool,
+    /// Optional `[start_ms, end_ms)` point-in-time window for explicit historical year/month queries.
+    pub query_period_ms: Option<(i64, i64)>,
 }
 
 impl Default for SpreadingConfig {
@@ -57,6 +59,7 @@ impl Default for SpreadingConfig {
             exclude_historical: false,
             ref_now_ms: 0,
             explicit_period: false,
+            query_period_ms: None,
         }
     }
 }
@@ -75,38 +78,118 @@ pub(crate) struct SpreadingOutput {
     pub neighbor_query_affinity: BTreeMap<String, f64>,
 }
 
-/// Semantic conductance weight of a KG relation type for spreading activation.
+/// Semantic conductance weight of a KG relation type for spreading activation
+/// across the full Phase 6 bi-temporal 12-relation semantic vocabulary.
 pub(crate) fn relation_conductance(relation: &str) -> f64 {
     match relation.trim().to_ascii_lowercase().as_str() {
-        "supersedes" | "replaces" | "updates" => 1.35,
-        "owner" | "depends_on" | "project" | "decision" | "belongs_to" => 1.22,
-        "participant" | "assigned_to" | "assigned_by" | "subject" => 1.00,
+        "supersedes" | "replaces" | "updates" | "contradicts" => 1.40,
+        "blocks" | "causes" | "mitigates" | "governs" | "escalates_to" => 1.32,
+        "owner" | "owned_by" | "depends_on" | "feeds_into" | "project" | "decision"
+            | "belongs_to" | "part_of_workstream" => 1.22,
+        "follows_up" | "participant" | "participates_in" | "assigned_to" | "assigned_by"
+            | "subject" => 1.00,
         "evidence" | "co_participant" | "work_change" | "work_action" => 0.85,
-        "related_work" | "mentioned_in" | "observed_in" => 0.65,
+        "related_work" | "mentioned_in" | "observed_in" | "part_of" => 0.45,
         _ => 0.75,
     }
 }
 
+/// Bi-temporal & confidence edge multiplier:
+/// - Current-state queries (`!explicit_period` and `query_period_ms.is_none()`): decay expired
+///   (`valid_until_ms < ref_now_ms`) or superseded (`superseded_by_edge_id.is_some()`) edges by
+///   `0.20x` so active causal and ownership edges decisively dominate stale history without
+///   severing provenance.
+/// - Point-in-time historical queries (`query_period_ms = Some((p_start, p_end))`): boost edges
+///   whose `[valid_from_ms, valid_until_ms]` interval overlaps `[p_start, p_end)` by `1.35x`
+///   (even if later superseded!) and decay edges that only started after `p_end` or ended before
+///   `p_start` by `0.20x`.
+/// - Yearless historical period queries (`explicit_period == true, query_period_ms == None`):
+///   preserve `1.0x` weight so historical reconstructions remain faithful.
+/// - Confidence (`0.0..=1.0`) applies a bounded `[0.55, 1.05]` scaling factor.
+pub(crate) fn bitemporal_edge_multiplier(
+    valid_from_ms: Option<i64>,
+    valid_until_ms: Option<i64>,
+    superseded_by_edge_id: Option<&str>,
+    confidence: Option<f64>,
+    ref_now_ms: i64,
+    explicit_period: bool,
+    query_period_ms: Option<(i64, i64)>,
+) -> f64 {
+    let mut mult = 1.0f64;
+    if let Some((p_start, p_end)) = query_period_ms {
+        let has_vf = valid_from_ms.is_some_and(|vf| vf >= MIN_VALID_WORK_MS);
+        let has_vu = valid_until_ms.is_some_and(|vu| vu >= MIN_VALID_WORK_MS);
+        if has_vf || has_vu {
+            let starts_after = valid_from_ms.is_some_and(|vf| vf >= MIN_VALID_WORK_MS && vf >= p_end);
+            let ended_before =
+                valid_until_ms.is_some_and(|vu| vu >= MIN_VALID_WORK_MS && vu < p_start);
+            if starts_after || ended_before {
+                mult *= 0.20;
+            } else {
+                mult *= 1.35;
+            }
+        }
+    } else if !explicit_period {
+        let is_superseded = superseded_by_edge_id
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let is_expired = ref_now_ms >= MIN_VALID_WORK_MS
+            && valid_until_ms.is_some_and(|until| until >= MIN_VALID_WORK_MS && until < ref_now_ms);
+        let not_yet_effective = ref_now_ms >= MIN_VALID_WORK_MS
+            && valid_from_ms.is_some_and(|from| from > ref_now_ms + 86_400_000);
+        if is_superseded || is_expired {
+            mult *= 0.20;
+        } else if not_yet_effective {
+            mult *= 0.65;
+        }
+    }
+    if let Some(conf) = confidence.filter(|c| c.is_finite()) {
+        let c = conf.clamp(0.0, 1.0);
+        mult *= 0.55 + 0.50 * c;
+    }
+    mult
+}
+
 fn edge_effective_weight(
     edge: &StoredKbEdge,
+    edge_meta: Option<&BiTemporalEdgeMeta>,
     cfg: &SpreadingConfig,
     target_relations: &[&'static str],
 ) -> f64 {
     let rel_lc = edge.relation.trim().to_ascii_lowercase();
     let mut base = relation_conductance(&rel_lc);
     if !target_relations.is_empty() {
-        let matches_target = (target_relations.contains(&"depends_on") && rel_lc == "depends_on")
+        let matches_target = (target_relations.contains(&"depends_on")
+            && matches!(rel_lc.as_str(), "depends_on" | "feeds_into"))
             || (target_relations.contains(&"belongs_to")
-                && matches!(rel_lc.as_str(), "belongs_to" | "project" | "part_of"))
+                && matches!(
+                    rel_lc.as_str(),
+                    "belongs_to" | "project" | "part_of" | "part_of_workstream"
+                ))
             || (target_relations.contains(&"owner")
-                && matches!(rel_lc.as_str(), "owner" | "assigned_to" | "lead"));
+                && matches!(rel_lc.as_str(), "owner" | "owned_by" | "assigned_to" | "lead"))
+            || (target_relations.contains(&"blocks")
+                && matches!(rel_lc.as_str(), "blocks" | "causes" | "mitigates"))
+            || (target_relations.contains(&"governs") && rel_lc == "governs");
         if matches_target {
             base *= 2.5;
         } else if matches!(rel_lc.as_str(), "mentioned_in" | "observed_in" | "related_work") {
             base *= 0.35;
         }
     }
+    if let Some(meta) = edge_meta {
+        base *= bitemporal_edge_multiplier(
+            meta.valid_from_ms,
+            meta.valid_until_ms,
+            meta.superseded_by_edge_id.as_deref(),
+            meta.confidence,
+            cfg.ref_now_ms,
+            cfg.explicit_period,
+            cfg.query_period_ms,
+        );
+    }
     if !cfg.explicit_period
+        && cfg.query_period_ms.is_none()
         && cfg.ref_now_ms >= MIN_VALID_WORK_MS
         && edge.updated_ms >= MIN_VALID_WORK_MS
     {
@@ -191,9 +274,11 @@ fn compute_neighbor_query_affinity(
 
 /// Computes 1-3 hop hub-damped Typed Personalized PageRank / Spreading Activation over
 /// the retrieved neighborhood graph starting strictly from grounded query seeds.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_spreading_activation(
     seeds: &[(String, f64)],
     edges: &[StoredKbEdge],
+    edge_temporal_meta: Option<&BTreeMap<String, BiTemporalEdgeMeta>>,
     nodes: &BTreeMap<String, SpreadingNodeView<'_>>,
     cached_vecs: Option<&BTreeMap<String, Vec<f32>>>,
     query: &str,
@@ -227,7 +312,8 @@ pub(crate) fn compute_spreading_activation(
         if !is_allowed(&e.from_id) || !is_allowed(&e.to_id) {
             continue;
         }
-        let w = edge_effective_weight(e, cfg, &rel_intent.target_relations);
+        let meta = edge_temporal_meta.and_then(|m| m.get(&e.id));
+        let w = edge_effective_weight(e, meta, cfg, &rel_intent.target_relations);
         let key = if e.from_id < e.to_id {
             (e.from_id.clone(), e.to_id.clone())
         } else {
@@ -536,17 +622,35 @@ pub(crate) fn apply_graph_rrf_reinforcement(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 }
 
-/// Ranks edges connecting selected nodes so the highest-salience semantic relations (`supersedes`,
-/// `owner`, `depends_on`, `decision`, `project`) and highest-activation endpoints survive `max_edges`.
+/// Ranks edges connecting selected nodes so the highest-salience active semantic relations
+/// (`supersedes`, `blocks`, `governs`, `owner`, `depends_on`, `decision`, `project`) and
+/// highest-activation endpoints survive `max_edges`, while decaying expired/superseded edges
+/// on current-state queries.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prioritize_edges(
     edges: Vec<StoredKbEdge>,
+    edge_temporal_meta: Option<&BTreeMap<String, BiTemporalEdgeMeta>>,
     spreading: &SpreadingOutput,
+    ref_now_ms: i64,
+    explicit_period: bool,
+    query_period_ms: Option<(i64, i64)>,
     max_edges: usize,
 ) -> Vec<StoredKbEdge> {
     let mut scored: Vec<(f64, StoredKbEdge)> = edges
         .into_iter()
         .map(|e| {
-            let cond = relation_conductance(&e.relation);
+            let mut cond = relation_conductance(&e.relation);
+            if let Some(meta) = edge_temporal_meta.and_then(|m| m.get(&e.id)) {
+                cond *= bitemporal_edge_multiplier(
+                    meta.valid_from_ms,
+                    meta.valid_until_ms,
+                    meta.superseded_by_edge_id.as_deref(),
+                    meta.confidence,
+                    ref_now_ms,
+                    explicit_period,
+                    query_period_ms,
+                );
+            }
             let a_from = spreading.activation.get(&e.from_id).copied().unwrap_or(0.0);
             let a_to = spreading.activation.get(&e.to_id).copied().unwrap_or(0.0);
             let bridge_bonus = if spreading.bridge_nodes.contains(&e.from_id)
@@ -582,7 +686,10 @@ pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryInte
         .map(|(_, tail)| tail.trim())
         .unwrap_or_else(|| query.trim());
     let lc = active.to_lowercase();
-    const WH_CUES: &[&str] = &["什么", "哪位", "哪个", "哪些", "谁", "what", "which", "who"];
+    const WH_CUES: &[&str] = &[
+        "什么", "哪位", "哪个", "哪些", "哪版", "哪一版", "哪套", "哪项", "哪条", "哪份", "谁",
+        "what", "which", "who",
+    ];
     if !WH_CUES.iter().any(|w| lc.contains(w)) {
         return RelationalQueryIntent::default();
     }
@@ -647,6 +754,25 @@ pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryInte
         }
     }
 
+    const BLOCKS_CUES: &[&str] = &[
+        "被什么阻塞", "被什么卡住", "被哪个阻塞", "被谁阻塞", "什么卡点", "什么瓶颈",
+        "卡在什么", "卡在哪里", "由什么引起", "什么导致", "blocked by", "what blocks",
+    ];
+    if !intent.bridge_intent && BLOCKS_CUES.iter().any(|c| lc.contains(c)) {
+        intent.target_relations.push("blocks");
+    }
+
+    const GOVERNS_CUES: &[&str] = &[
+        "什么制度", "哪个制度", "什么规范", "哪个规范", "什么规则", "哪个规则", "什么标准",
+        "哪个标准", "受什么约束", "依据什么标准", "适用什么规则", "适用哪版", "采用哪版",
+        "执行哪版", "适用哪套", "哪版规范", "哪版规则", "哪版制度", "哪版标准", "规范约束",
+        "什么sop", "governed by", "what policy", "which policy", "which version", "which rule",
+        "which standard",
+    ];
+    if !intent.bridge_intent && GOVERNS_CUES.iter().any(|c| lc.contains(c)) {
+        intent.target_relations.push("governs");
+    }
+
     if !intent.bridge_intent
         && intent.target_relations.is_empty()
         && crate::kb_context::intel::query_has_commitment_intent(active)
@@ -662,17 +788,38 @@ pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryInte
 /// `"X关联哪位负责人？"`, `"A和B通过哪个核心项目关联？"`, `"张伟答应了哪些还没完成的事"`).
 /// Strictly excludes explicitly named anchor entities already mentioned verbatim in the query
 /// and is a no-op on non-relational queries.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_relational_target_promotions(
     query: &str,
     visited: &BTreeMap<String, usize>,
     edges: &[StoredKbEdge],
+    edge_temporal_meta: Option<&BTreeMap<String, BiTemporalEdgeMeta>>,
     nodes: &BTreeMap<String, SpreadingNodeView<'_>>,
     spreading: &SpreadingOutput,
+    ref_now_ms: i64,
+    explicit_period: bool,
+    query_period_ms: Option<(i64, i64)>,
 ) -> BTreeMap<String, f64> {
     let intent = detect_relational_query_intent(query);
     if !intent.bridge_intent && intent.target_relations.is_empty() && !intent.commitment_intent {
         return BTreeMap::new();
     }
+    let edge_bt_mult = |edge_id: &str| -> f64 {
+        edge_temporal_meta
+            .and_then(|m| m.get(edge_id))
+            .map(|meta| {
+                bitemporal_edge_multiplier(
+                    meta.valid_from_ms,
+                    meta.valid_until_ms,
+                    meta.superseded_by_edge_id.as_deref(),
+                    meta.confidence,
+                    ref_now_ms,
+                    explicit_period,
+                    query_period_ms,
+                )
+            })
+            .unwrap_or(1.0)
+    };
     let q_lc = query.trim().to_lowercase();
     let is_named_anchor = |n: &SpreadingNodeView<'_>| -> bool {
         let t_lc = n.title.trim().to_lowercase();
@@ -742,7 +889,7 @@ pub(crate) fn compute_relational_target_promotions(
                     && visited.contains_key(&e.to_id)
                     && matches!(
                         e.relation.trim().to_ascii_lowercase().as_str(),
-                        "belongs_to" | "project" | "part_of"
+                        "belongs_to" | "project" | "part_of" | "part_of_workstream"
                     )
             })
             .map(|e| e.from_id.as_str())
@@ -752,8 +899,11 @@ pub(crate) fn compute_relational_target_promotions(
                 continue;
             }
             let rel = e.relation.trim().to_ascii_lowercase();
-            if intent.target_relations.contains(&"depends_on") && rel == "depends_on" {
-                let target_id = &e.to_id;
+            let bt = edge_bt_mult(&e.id);
+            if intent.target_relations.contains(&"depends_on")
+                && matches!(rel.as_str(), "depends_on" | "feeds_into")
+            {
+                let target_id = if rel == "feeds_into" { &e.from_id } else { &e.to_id };
                 if let Some(nv) = nodes.get(target_id)
                     && !is_named_anchor(nv)
                     && nv.kind != "person"
@@ -771,7 +921,7 @@ pub(crate) fn compute_relational_target_promotions(
                     } else {
                         0.0
                     };
-                    let sc = 1.6 + terminal_bonus + act + aff * 0.8;
+                    let sc = (1.6 + terminal_bonus) * bt + act + aff * 0.8;
                     scores
                         .entry(target_id.clone())
                         .and_modify(|old| *old = old.max(sc))
@@ -779,7 +929,10 @@ pub(crate) fn compute_relational_target_promotions(
                 }
             }
             if intent.target_relations.contains(&"belongs_to")
-                && matches!(rel.as_str(), "belongs_to" | "project" | "part_of")
+                && matches!(
+                    rel.as_str(),
+                    "belongs_to" | "project" | "part_of" | "part_of_workstream"
+                )
             {
                 let target_id = &e.to_id;
                 if let Some(nv) = nodes.get(target_id)
@@ -799,7 +952,7 @@ pub(crate) fn compute_relational_target_promotions(
                     } else {
                         0.0
                     };
-                    let sc = 1.6 + terminal_bonus + act + aff * 0.8;
+                    let sc = (1.6 + terminal_bonus) * bt + act + aff * 0.8;
                     scores
                         .entry(target_id.clone())
                         .and_modify(|old| *old = old.max(sc))
@@ -807,7 +960,7 @@ pub(crate) fn compute_relational_target_promotions(
                 }
             }
             if intent.target_relations.contains(&"owner")
-                && matches!(rel.as_str(), "owner" | "assigned_to" | "lead")
+                && matches!(rel.as_str(), "owner" | "owned_by" | "assigned_to" | "lead")
             {
                 for cand_id in [&e.from_id, &e.to_id] {
                     if let Some(nv) = nodes.get(cand_id)
@@ -820,12 +973,50 @@ pub(crate) fn compute_relational_target_promotions(
                             .get(cand_id)
                             .copied()
                             .unwrap_or(0.0);
-                        let sc = 1.6 + act + aff * 0.8;
+                        let sc = 1.6 * bt + act + aff * 0.8;
                         scores
                             .entry(cand_id.clone())
                             .and_modify(|old| *old = old.max(sc))
                             .or_insert(sc);
                     }
+                }
+            }
+            if intent.target_relations.contains(&"blocks")
+                && matches!(rel.as_str(), "blocks" | "causes")
+            {
+                let blocker_id = &e.from_id;
+                if let Some(nv) = nodes.get(blocker_id)
+                    && !is_named_anchor(nv)
+                {
+                    let act = spreading.activation.get(blocker_id).copied().unwrap_or(0.0);
+                    let aff = spreading
+                        .neighbor_query_affinity
+                        .get(blocker_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let sc = 1.7 * bt + act + aff * 0.8;
+                    scores
+                        .entry(blocker_id.clone())
+                        .and_modify(|old| *old = old.max(sc))
+                        .or_insert(sc);
+                }
+            }
+            if intent.target_relations.contains(&"governs") && rel == "governs" {
+                let policy_id = &e.from_id;
+                if let Some(nv) = nodes.get(policy_id)
+                    && !is_named_anchor(nv)
+                {
+                    let act = spreading.activation.get(policy_id).copied().unwrap_or(0.0);
+                    let aff = spreading
+                        .neighbor_query_affinity
+                        .get(policy_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let sc = 1.7 * bt + act + aff * 0.8;
+                    scores
+                        .entry(policy_id.clone())
+                        .and_modify(|old| *old = old.max(sc))
+                        .or_insert(sc);
                 }
             }
         }
@@ -853,7 +1044,8 @@ pub(crate) fn compute_relational_target_promotions(
                 let rel = e.relation.trim().to_ascii_lowercase();
                 if !matches!(
                     rel.as_str(),
-                    "assigned_to" | "owner" | "work_action" | "participant" | "lead"
+                    "assigned_to" | "owner" | "owned_by" | "work_action" | "participant"
+                        | "participates_in" | "lead"
                 ) {
                     continue;
                 }
@@ -906,4 +1098,73 @@ pub(crate) fn compute_relational_target_promotions(
     }
 
     scores
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase6_relation_conductance_and_bitemporal_multiplier() {
+        assert!(relation_conductance("supersedes") > relation_conductance("blocks"));
+        assert!(relation_conductance("blocks") > relation_conductance("depends_on"));
+        assert!(relation_conductance("depends_on") > relation_conductance("follows_up"));
+        assert!(relation_conductance("governs") > relation_conductance("mentioned_in"));
+        assert!(relation_conductance("part_of_workstream") > relation_conductance("part_of"));
+
+        let now = MIN_VALID_WORK_MS + 90 * 86_400_000;
+        let past = now - 30 * 86_400_000;
+        let active = bitemporal_edge_multiplier(None, None, None, Some(0.9), now, false, None);
+        let expired =
+            bitemporal_edge_multiplier(None, Some(past), None, Some(0.9), now, false, None);
+        let superseded = bitemporal_edge_multiplier(
+            None,
+            None,
+            Some("edge-new"),
+            Some(0.9),
+            now,
+            false,
+            None,
+        );
+        let hist_expired =
+            bitemporal_edge_multiplier(None, Some(past), None, Some(0.9), now, true, None);
+
+        assert!((expired / active - 0.20).abs() < 1e-6);
+        assert!((superseded / active - 0.20).abs() < 1e-6);
+        assert!((hist_expired - active).abs() < 1e-6);
+        assert!(
+            bitemporal_edge_multiplier(None, None, None, Some(1.0), now, false, None)
+                > bitemporal_edge_multiplier(None, None, None, Some(0.2), now, false, None)
+        );
+
+        // Point-in-time historical window boosts historically valid superseded edge over later active edge
+        let p_start = past - 20 * 86_400_000;
+        let p_end = past - 10 * 86_400_000;
+        let hist_valid = bitemporal_edge_multiplier(
+            Some(p_start - 5 * 86_400_000),
+            Some(past),
+            Some("edge-new"),
+            Some(0.85),
+            now,
+            true,
+            Some((p_start, p_end)),
+        );
+        let later_only = bitemporal_edge_multiplier(
+            Some(now - 5 * 86_400_000),
+            None,
+            None,
+            Some(0.95),
+            now,
+            true,
+            Some((p_start, p_end)),
+        );
+        assert!(
+            hist_valid > later_only * 4.0,
+            "point-in-time historical edge ({hist_valid}) must decisively beat later-starting edge ({later_only})"
+        );
+        assert_eq!(
+            detect_relational_query_intent("华东调账复核规范当前适用哪版规范约束？").target_relations,
+            vec!["governs"]
+        );
+    }
 }

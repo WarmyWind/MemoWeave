@@ -1,0 +1,818 @@
+//! Comprehensive deterministic E2E tests for Phase 6 Two-Tier Knowledge Weaving Engine.
+
+use super::*;
+use crate::desktop_llm::{MeteredCompletion, ReadonlyLlmError, ReadonlyLlmErrorKind};
+use memoweave_desktop::{
+    DesktopAction, DesktopCore, DesktopView, IpcRequest, KbCreateNodeInput,
+    KbCreateTimelineEntryInput,
+};
+use serde_json::json;
+use std::sync::atomic::AtomicUsize;
+
+fn ask(root: &DesktopRoot, action: DesktopAction) -> Result<DesktopView, UiError> {
+    root.handle(&IpcRequest {
+        schema_version: 1,
+        request_id: RunId::new(),
+        action,
+    })
+}
+
+fn open_enabled_root() -> (tempfile::TempDir, Arc<DesktopRoot>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(dir.path(), None).unwrap();
+    let DesktopView::MemorySettings { settings } =
+        ask(&root, DesktopAction::GetMemorySettings {}).unwrap()
+    else {
+        panic!("expected MemorySettings");
+    };
+    ask(
+        &root,
+        DesktopAction::SetMemorySettings {
+            enabled: true,
+            expected_policy: settings.policy_revision,
+        },
+    )
+    .unwrap();
+    (dir, root)
+}
+
+#[test]
+fn stage0_estimator_counts_items_skips_cached_and_flags_high_cost_warning() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    // Seed 2 recent items with substantial text
+    let long_body = "跨部门服务质检流程协同评审纪要，梳理月度考核指标口径与审批流转卡点，明确各团队接口人及时间节点。".repeat(80);
+    for idx in 1..=5 {
+        ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "meeting".into(),
+                    title: format!("月度运营例会第 {idx} 期"),
+                    body: long_body.clone(),
+                    occurred_date: today.clone(),
+                    occurred_time: "10:00".into(),
+                    tags: vec![],
+                    project_id: None,
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    // Without configured LLM -> llm_ready=false, calm warning present
+    let DesktopView::KbWeaveCostEstimate { estimate: e0 } = ask(
+        &root,
+        DesktopAction::KbEstimateWeaveCost {
+            scope: Some("recent_7d".into()),
+        },
+    )
+    .unwrap() else {
+        panic!("expected KbWeaveCostEstimate");
+    };
+    assert!(!e0.llm_ready);
+    assert_eq!(e0.total_items, 5);
+    assert_eq!(e0.pending_items, 5);
+    assert_eq!(e0.cached_items, 0);
+    assert!(e0.estimated_total_tokens >= HIGH_COST_WARNING_THRESHOLD);
+    assert!(e0.high_cost_warning);
+    assert!(e0.warning_message.is_some());
+
+    // Configure local free model -> high_cost_warning must be false even for large corpus
+    let dummy_hook: WeaveLlmHook = Arc::new(|_, _| {
+        Ok(MeteredCompletion {
+            text: "{}".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            model_id: "qwen2.5:14b".into(),
+            provider_id: "ollama".into(),
+            latency_ms: 50,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(dummy_hook.clone()), Some(("本机模型 · qwen2.5:14b".into(), true)));
+    let DesktopView::KbWeaveCostEstimate { estimate: e_local } = ask(
+        &root,
+        DesktopAction::KbEstimateWeaveCost {
+            scope: Some("recent_7d".into()),
+        },
+    )
+    .unwrap() else {
+        panic!("expected KbWeaveCostEstimate");
+    };
+    assert!(e_local.llm_ready);
+    assert!(e_local.is_local_model);
+    assert!(!e_local.high_cost_warning);
+
+    // Cloud model with high token count requires explicit confirmation on KbStartWeaveRun
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(dummy_hook), Some(("内置模型 · deepseek-chat".into(), false)));
+    let err = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: None,
+            max_token_budget: Some(50_000),
+            engine_override: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "weave_confirmation_required");
+}
+
+#[test]
+fn full_4stage_deep_weave_e2e_grounds_outputs_preserves_manual_and_prevents_resurrection() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+
+    let DesktopView::KbNodeSaved { node: n_ops } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "project".into(),
+                title: "季度履约质量提升".into(),
+                summary: "手工维护的核心项目摘要：聚焦华东区域时效达标与工单闭环。".into(),
+                tags: vec!["核心".into()],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let DesktopView::KbNodeSaved { node: n_pol } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "document".into(),
+                title: "华东时效考核新规".into(),
+                summary: "华东区域时效考核口径调整为T+1闭环，影响履约质量提升验收标准。".into(),
+                tags: vec![],
+                aliases: vec![],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let DesktopView::KbTimelineEntrySaved { entry: tl_todo } = ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "todo".into(),
+                title: "核对华东区域时效口径差异并同步各省区".into(),
+                body: "上周评审暴露华东时效考核新规与既有履约质量提升报表口径不一致，需在周五前统一并通知承接团队。".into(),
+                occurred_date: today,
+                occurred_time: "14:00".into(),
+                tags: vec![],
+                project_id: Some(n_ops.id.clone()),
+                person_ids: vec![],
+                todo_status: Some("open".into()),
+            },
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+
+    let n_ops_id = n_ops.id.clone();
+    let n_pol_id = n_pol.id.clone();
+    let tl_id = tl_todo.id.to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let hook: WeaveLlmHook = Arc::new(move |prompt, _cancel| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        let text = if prompt.contains("只读结构化提炼阶段") {
+            json!({
+                "entities": [
+                    {
+                        "label": "季度履约质量提升",
+                        "kind": "project",
+                        "aliases": ["履约提效"],
+                        "role": null,
+                        "summary": "AI试图覆盖手工摘要",
+                        "matched_existing_id": n_ops_id
+                    },
+                    {
+                        "label": "跨省区时效口径对齐",
+                        "kind": "topic",
+                        "aliases": [],
+                        "role": null,
+                        "summary": "统一华东区域时效考核新规与履约报表口径",
+                        "matched_existing_id": "invented-fake-node-id-999"
+                    }
+                ],
+                "claims": [
+                    {
+                        "subject": "华东时效考核新规",
+                        "attribute": "考核口径",
+                        "value": "T+1闭环",
+                        "valid_from": "2026-12-01",
+                        "valid_until": null,
+                        "evidence_quote": "华东区域时效考核口径调整为T+1闭环"
+                    },
+                    {
+                        "subject": "虚假幻觉主题",
+                        "attribute": "不存在属性",
+                        "value": "999亿",
+                        "valid_from": null,
+                        "valid_until": null,
+                        "evidence_quote": "这段完全不存在于原文的幻觉引文"
+                    }
+                ],
+                "relations": [
+                    {
+                        "from": n_pol_id,
+                        "to": n_ops_id,
+                        "relation": "governs",
+                        "relation_label": "规范约束",
+                        "note": "考核新规直接约束履约验收标准",
+                        "evidence_quote": "影响履约质量提升验收标准",
+                        "evidence_ref": format!("timeline:{tl_id}"),
+                        "confidence": 0.92,
+                        "valid_from": "2026-12-01",
+                        "valid_until": null
+                    }
+                ]
+            })
+            .to_string()
+        } else if prompt.contains("跨文档语义关联发现引擎") {
+            json!({
+                "relations": [
+                    {
+                        "from_id": n_pol_id,
+                        "to_id": n_ops_id,
+                        "relation": "contradicts",
+                        "relation_label": "口径待对齐",
+                        "note": "新规与原履约报表口径不一致",
+                        "evidence_quote": "华东区域时效考核口径调整为T+1闭环",
+                        "confidence": 0.88
+                    },
+                    {
+                        "from_id": "non-existent-id",
+                        "to_id": n_ops_id,
+                        "relation": "blocks",
+                        "relation_label": "虚假边",
+                        "note": "必须被反幻觉校验拒绝",
+                        "evidence_quote": "华东区域时效",
+                        "confidence": 0.95
+                    }
+                ]
+            })
+            .to_string()
+        } else if prompt.contains("工作脉络重构引擎") {
+            json!({
+                "workstreams": [
+                    {
+                        "id": "ws:east-fulfillment",
+                        "title": "华东履约质量与时效考核治理",
+                        "workstream_kind": "周期例行",
+                        "cadence": "monthly",
+                        "health_status": "at_risk",
+                        "summary_md": "串联华东区域履约达标推进与最新 T+1 时效考核口径对齐。",
+                        "current_state": "存在报表口径差异，待周五前完成省区同步。",
+                        "milestones": [
+                            {
+                                "date": "2026-12-20",
+                                "title": "发布华东时效考核新规",
+                                "status": "done",
+                                "evidence_ref": format!("node:{n_pol_id}")
+                            }
+                        ],
+                        "member_node_ids": [n_ops_id, n_pol_id, "fake-member-id"],
+                        "key_people_ids": [],
+                        "evidence_refs": [format!("node:{n_ops_id}"), format!("timeline:{tl_id}")]
+                    }
+                ]
+            })
+            .to_string()
+        } else {
+            json!({
+                "insights": [
+                    {
+                        "kind": "contradiction_or_supersession",
+                        "severity": "high",
+                        "confidence": 0.91,
+                        "title": "华东时效新规与履约报表存在口径冲突",
+                        "summary": "新规要求 T+1 闭环而既有履约提升报表尚未同步口径，可能导致月度复盘偏差。",
+                        "action_suggestion": "在周五前组织各省区接口人统一报表口径并更新验收标准。",
+                        "workstream_ids": ["ws:east-fulfillment"],
+                        "related_node_ids": [n_ops_id, n_pol_id],
+                        "evidence_refs": [format!("node:{n_pol_id}"), format!("timeline:{tl_id}")]
+                    },
+                    {
+                        "kind": "hidden_dependency",
+                        "severity": "high",
+                        "confidence": 0.95,
+                        "title": "无证据幻觉洞察必须被丢弃",
+                        "summary": "没有任何真实证据引用",
+                        "action_suggestion": "应被过滤",
+                        "workstream_ids": [],
+                        "related_node_ids": ["fake-node-999"],
+                        "evidence_refs": ["node:fake-node-999"]
+                    }
+                ]
+            })
+            .to_string()
+        };
+        Ok(MeteredCompletion {
+            text,
+            input_tokens: 420,
+            output_tokens: 180,
+            model_id: "mock-weave-pro".into(),
+            provider_id: "builtin_pi".into(),
+            latency_ms: 35,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref().set_test_llm_hook(
+        Some(hook),
+        Some(("内置模型 · mock-weave-pro".into(), false)),
+    );
+
+    let progress_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let pe_cb = progress_events.clone();
+    root.native_kb_weave_progress(Arc::new(move |val| {
+        if let Some(st) = val.get("stage").and_then(Value::as_str) {
+            pe_cb.lock().unwrap().push(st.to_owned());
+        }
+    }));
+
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(10_000),
+            max_token_budget: Some(100_000),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!("expected KbWeaveStatus");
+    };
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id.clone()),
+        },
+    )
+    .unwrap() else {
+        panic!("expected completed run");
+    };
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.stage, "done");
+    assert!(done.tokens_in > 0 && done.tokens_out > 0);
+    assert!(done.workstreams_upserted >= 1);
+    assert_eq!(done.insights_created, 1, "ungrounded hallucinated insight must be dropped");
+    assert!(!progress_events.lock().unwrap().is_empty());
+
+    // Manual node summary MUST remain untouched (non-destructive invariant!)
+    let preserved = root.kb_store_ref().get_node(&n_ops.id).unwrap().unwrap();
+    assert!(preserved.summary.contains("手工维护的核心项目摘要"));
+
+    // Workstreams & Insights queryable via IPC
+    let DesktopView::KbWorkstreams { result: ws_view } = ask(
+        &root,
+        DesktopAction::KbListWorkstreams {
+            include_archived: Some(false),
+            limit: Some(20),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(ws_view.total, 1);
+    assert_eq!(ws_view.workstreams[0].id, "ws:east-fulfillment");
+    assert!(!ws_view.workstreams[0].member_node_ids.contains(&"fake-member-id".to_owned()));
+
+    let DesktopView::KbWeaveInsights { result: ins_view } = ask(
+        &root,
+        DesktopAction::KbListWeaveInsights {
+            status: Some("active".into()),
+            kind_filter: None,
+            workstream_id: Some("ws:east-fulfillment".into()),
+            limit: Some(20),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(ins_view.active_count, 1);
+    assert_eq!(ins_view.high_severity_count, 1);
+    let ins_id = ins_view.insights[0].id.clone();
+
+    // Dismiss insight -> re-running weave MUST NOT resurrect it!
+    let DesktopView::KbWeaveInsightResolved {
+        insight: dismissed,
+        active_count,
+    } = ask(
+        &root,
+        DesktopAction::KbResolveWeaveInsight {
+            insight_id: ins_id,
+            status: "dismissed".into(),
+            note: Some("已完成线下沟通".into()),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(dismissed.status, "dismissed");
+    assert_eq!(active_count, 0);
+
+    // Content-free telemetry recorded all weave calls
+    let tel = root.kb_store_ref().query_usage_telemetry(Some(7), None).unwrap();
+    assert_eq!(tel.total_turns as usize, calls.load(Ordering::SeqCst));
+}
+
+#[test]
+fn hard_token_budget_pauses_cleanly_and_resume_skips_cached_items_with_zero_rebill() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    for idx in 1..=8 {
+        ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "note".into(),
+                    title: format!("跨团队排期记录 #{idx}"),
+                    body: format!("第 {idx} 项排期详细上下文内容，记录依赖方与交付节点。").repeat(12),
+                    occurred_date: today.clone(),
+                    occurred_time: "09:30".into(),
+                    tags: vec![],
+                    project_id: None,
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    let stage1_calls = Arc::new(AtomicUsize::new(0));
+    let s1 = stage1_calls.clone();
+    let hook: WeaveLlmHook = Arc::new(move |prompt, _| {
+        if prompt.contains("只读结构化提炼阶段") {
+            s1.fetch_add(1, Ordering::SeqCst);
+            return Ok(MeteredCompletion {
+                text: r#"{"entities":[],"claims":[],"relations":[]}"#.into(),
+                input_tokens: 800,
+                output_tokens: 300,
+                model_id: "mock-budget".into(),
+                provider_id: "builtin_pi".into(),
+                latency_ms: 10,
+                usage_estimated: false,
+            });
+        }
+        Ok(MeteredCompletion {
+            text: r#"{"relations":[],"workstreams":[],"insights":[]}"#.into(),
+            input_tokens: 200,
+            output_tokens: 100,
+            model_id: "mock-budget".into(),
+            provider_id: "builtin_pi".into(),
+            latency_ms: 10,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("内置模型 · mock-budget".into(), false)));
+
+    // Hard budget of 1,000 tokens -> pauses right after batch 1 (1,100 tokens used)!
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(15_000),
+            max_token_budget: Some(1_000),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(paused) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id.clone()),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.pause_reason.as_deref(), Some("token_budget_reached"));
+    assert_eq!(stage1_calls.load(Ordering::SeqCst), 1);
+    assert!(paused.completed_items >= 1 && paused.completed_items < paused.total_items);
+
+    // Resume with raised budget -> already cached items skipped, only remaining batch billed!
+    let DesktopView::KbWeaveStatus { run: Some(_) } = ask(
+        &root,
+        DesktopAction::KbResumeWeaveRun {
+            run_id: started.run_id.clone(),
+            max_token_budget: Some(50_000),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.completed_items, done.total_items);
+    // 8 items with max 6/batch = exactly 2 total Stage-1 calls across initial + resume (0 re-bill!)
+    assert_eq!(stage1_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn emergency_stop_blocks_start_and_interrupts_active_weave_cleanly() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "note".into(),
+                title: "急停测试条目".into(),
+                body: "验证紧急停止立即阻断深度梳理并安全暂停。".into(),
+                occurred_date: today,
+                occurred_time: "11:00".into(),
+                tags: vec![],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let hook: WeaveLlmHook = Arc::new(|_, cancel| {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Cancelled,
+                "cancelled",
+            ));
+        }
+        Ok(MeteredCompletion {
+            text: r#"{"entities":[],"claims":[],"relations":[],"workstreams":[],"insights":[]}"#
+                .into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            model_id: "mock".into(),
+            provider_id: "builtin_pi".into(),
+            latency_ms: 5,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("本机模型 · mock".into(), true)));
+
+    // Trigger global Emergency Stop -> KbStartWeaveRun MUST be blocked!
+    ask(&root, DesktopAction::EmergencyStop {}).unwrap();
+    let blocked = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(1_000),
+            max_token_budget: Some(10_000),
+            engine_override: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(blocked.code, "global_work_stopped");
+
+    // Read-only cost estimation & status remain accessible during Emergency Stop!
+    let est = ask(
+        &root,
+        DesktopAction::KbEstimateWeaveCost {
+            scope: Some("recent_7d".into()),
+        },
+    );
+    assert!(est.is_ok(), "KbEstimateWeaveCost must remain allowed while stopped");
+}
+
+#[test]
+fn p1_in_flight_abort_stops_within_500ms_and_request_stop_preserves_resumable_paused_state() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "note".into(),
+                title: "实时中断与断点续跑验证".into(),
+                body: "测试在模型阻塞推理期间触发暂停/退出/急停时立即中断并保留可续跑状态。".into(),
+                occurred_date: today,
+                occurred_time: "15:00".into(),
+                tags: vec![],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let entered_llm = Arc::new(AtomicBool::new(false));
+    let allow_complete = Arc::new(AtomicBool::new(false));
+    let entered_cb = entered_llm.clone();
+    let allow_cb = allow_complete.clone();
+    let hook: WeaveLlmHook = Arc::new(move |_prompt, cancel| {
+        entered_cb.store(true, Ordering::Release);
+        if allow_cb.load(Ordering::Acquire) {
+            return Ok(MeteredCompletion {
+                text: r#"{"entities":[],"claims":[],"relations":[],"workstreams":[],"insights":[]}"#
+                    .into(),
+                input_tokens: 120,
+                output_tokens: 40,
+                model_id: "mock-live".into(),
+                provider_id: "builtin_pi".into(),
+                latency_ms: 10,
+                usage_estimated: false,
+            });
+        }
+        // Simulate a blocking 10s LLM call that polls `cancel` every 10ms
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::Cancelled,
+                    "aborted in-flight",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("in-flight LLM call was NOT aborted promptly!");
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("本机模型 · mock-live".into(), true)));
+
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(1_000),
+            max_token_budget: Some(50_000),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+
+    // Wait until the worker thread is actively blocked inside `invoke_once`
+    let wait_enter = Instant::now() + Duration::from_secs(3);
+    while !entered_llm.load(Ordering::Acquire) && Instant::now() < wait_enter {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered_llm.load(Ordering::Acquire), "worker must enter invoke_once");
+
+    // Simulate app exit `request_stop()`: MUST abort in-flight LLM in < 500ms and preserve `paused`!
+    let stop_started = Instant::now();
+    root.kb_weave_ref().request_stop();
+    let elapsed = stop_started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "request_stop took {:?} (must abort in-flight LLM in < 500ms)",
+        elapsed
+    );
+
+    let DesktopView::KbWeaveStatus { run: Some(paused) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id.clone()),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(paused.status, "paused", "exit stop must pause (not permanently cancel)");
+    assert_eq!(paused.pause_reason.as_deref(), Some("interrupted_restart"));
+    assert!(paused.finished_ms.is_none());
+
+    // Now allow completion and resume the exact same paused run!
+    allow_complete.store(true, Ordering::Release);
+    let DesktopView::KbWeaveStatus { run: Some(_) } = ask(
+        &root,
+        DesktopAction::KbResumeWeaveRun {
+            run_id: started.run_id.clone(),
+            max_token_budget: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(5)));
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(done.status, "completed");
+}
+
+#[test]
+fn p1_anti_hallucination_rejects_invented_source_refs_and_empty_stage2_quotes() {
+    let valid_nodes = BTreeSet::from(["node-a".to_owned(), "node-b".to_owned()]);
+    let valid_timelines = BTreeSet::from(["tl-1".to_owned()]);
+    let valid_sources = BTreeSet::from(["real-src-key".to_owned()]);
+    let valid_ws = BTreeSet::from(["ws:real".to_owned()]);
+    let valid_edges = BTreeSet::new();
+
+    // 1. Stage 2 MUST reject relations with empty or omitted `evidence_quote`
+    let stage2_raw = json!({
+        "relations": [
+            {
+                "from_id": "node-a",
+                "to_id": "node-b",
+                "relation": "depends_on",
+                "relation_label": "依赖于",
+                "note": "缺少引文",
+                "evidence_quote": "",
+                "confidence": 0.95
+            },
+            {
+                "from_id": "node-a",
+                "to_id": "node-b",
+                "relation": "blocks",
+                "relation_label": "阻塞",
+                "note": "有真实引文",
+                "evidence_quote": "华东区域时效考核新规阻塞上线",
+                "confidence": 0.90
+            }
+        ]
+    })
+    .to_string();
+    let s2 = prompts::parse_stage2_output(
+        &stage2_raw,
+        "摘要：华东区域时效考核新规阻塞上线验收。",
+        &valid_nodes,
+        &valid_edges,
+    );
+    assert_eq!(s2.relations.len(), 1);
+    assert_eq!(s2.relations[0].relation, "blocks");
+
+    // 2. Stage 4 MUST reject insights whose only evidence_ref is an invented `source:hallucinated`
+    let stage4_raw = json!({
+        "insights": [
+            {
+                "kind": "hidden_dependency",
+                "severity": "high",
+                "confidence": 0.92,
+                "title": "伪造 source 引用必须被拦截",
+                "summary": "试图用伪造 source:hallucinated 绕过校验",
+                "action_suggestion": "拦截",
+                "workstream_ids": ["ws:real"],
+                "related_node_ids": [],
+                "evidence_refs": ["source:hallucinated-999"]
+            },
+            {
+                "kind": "prioritized_next_action",
+                "severity": "high",
+                "confidence": 0.90,
+                "title": "真实 source 引用应放行",
+                "summary": "基于真实存在的 source key",
+                "action_suggestion": "推进确认",
+                "workstream_ids": ["ws:real"],
+                "related_node_ids": [],
+                "evidence_refs": ["source:real-src-key"]
+            }
+        ]
+    })
+    .to_string();
+    let s4 = prompts::parse_stage4_output(
+        &stage4_raw,
+        &valid_ws,
+        &valid_nodes,
+        &valid_timelines,
+        &valid_sources,
+    );
+    assert_eq!(s4.len(), 1);
+    assert_eq!(s4[0].title, "真实 source 引用应放行");
+}

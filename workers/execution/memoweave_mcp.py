@@ -19,7 +19,7 @@ import urllib.request
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _PROTOCOL_VERSION = '2024-11-05'
-_SERVER_VERSION = '2.3.0'
+_SERVER_VERSION = '2.4.0'
 _MAX_LEGACY_BODY_BYTES = 16384
 _MAX_UNIFIED_BODY_BYTES = 65536
 _MAX_RESPONSE_BYTES = 524288
@@ -62,6 +62,12 @@ MCP_RESOURCES = [
         'description': '只读获取近 7 日按项目聚合的时间线进展、活跃知识节点、未完成待办与语音重点标记汇总。',
         'mimeType': 'application/json',
     },
+    {
+        'uri': 'memoweave://kb/workstream-insights',
+        'name': '织记工作脉络与战略行动洞察',
+        'description': '只读获取 AI 深度梳理生成的工作脉络档案及跨文档行动洞察（隐性依赖、决策冲突、反复卡点与优先行动建议）。',
+        'mimeType': 'application/json',
+    },
 ]
 
 MCP_PROMPTS = [
@@ -102,6 +108,14 @@ MCP_PROMPTS = [
         'arguments': [
             {'name': 'subject', 'description': '会议关联的项目、人物或核心议题名称', 'required': True},
             {'name': 'days', 'description': '可选回看天数 1-14（默认 14）', 'required': False},
+        ],
+    },
+    {
+        'name': 'strategic_review',
+        'description': '战略脉络复盘：基于织记深度编织生成的工作脉络档案、跨脉络隐性依赖、口径冲突与反复卡点，生成可执行的高杠杆行动优先级清单。',
+        'arguments': [
+            {'name': 'workstream_id', 'description': '可选指定工作脉络 ID（留空则覆盖全部活跃脉络）', 'required': False},
+            {'name': 'severity', 'description': '可选关注级别 high/medium/low/all（默认 all）', 'required': False},
         ],
     },
 ]
@@ -533,6 +547,32 @@ def _read_resource(uri, *, local_instance=False, discovery_file=None):
             discovery_file=discovery_file,
         )
         return {'contents': [{'uri': target, 'mimeType': 'application/json', 'text': text}]}, None
+    if target == 'memoweave://kb/workstream-insights':
+        ws_raw, _ = _call_tool(
+            'memoweave_kb_query',
+            {'action': 'list_workstreams', 'include_archived': False, 'limit': 24},
+            local_instance=local_instance,
+            discovery_file=discovery_file,
+        )
+        ins_raw, _ = _call_tool(
+            'memoweave_kb_query',
+            {'action': 'list_weave_insights', 'status': 'active', 'limit': 30},
+            local_instance=local_instance,
+            discovery_file=discovery_file,
+        )
+        try:
+            ws_obj = json.loads(ws_raw)
+        except ValueError:
+            ws_obj = {'raw': ws_raw}
+        try:
+            ins_obj = json.loads(ins_raw)
+        except ValueError:
+            ins_obj = {'raw': ins_raw}
+        combined = json.dumps(
+            {'workstreams': ws_obj, 'insights': ins_obj},
+            ensure_ascii=False,
+        )
+        return {'contents': [{'uri': target, 'mimeType': 'application/json', 'text': combined}]}, None
     kb_map = {
         'memoweave://kb/health': {'action': 'health_report'},
         'memoweave://kb/open-commitments': {'action': 'list_open_commitments', 'status': 'open', 'limit': 30},
@@ -814,7 +854,7 @@ def _get_prompt(name, arguments):
             f'2. 调用 memoweave_kb_query（action="list_open_commitments"，query="{project}"，status="open"）；\n'
             '3. 按「项目定位与关键人员」「近期真实进展（区分近期活跃 vs 历史阶段）」「关键决策与风险」「未完成待办与下一步」四段输出，并附上证据引用。'
         )
-    else:  # meeting_prep
+    elif prompt_name == 'meeting_prep':
         subject = _clean_prompt_arg(args.get('subject'), 160)
         if not subject:
             return None, {'code': -32602, 'message': 'Prompt "meeting_prep" requires non-empty argument "subject".'}
@@ -829,6 +869,20 @@ def _get_prompt(name, arguments):
             f'2. memoweave_kb_query（action="query_kg"，query="{subject}"，hops=2）检查跨模态依据（语音/屏幕/文档）及历史决策变更或冲突；\n'
             f'3. memoweave_kb_query（action="list_open_commitments"，query="{subject}"，status="open"）与 memoweave_kb_query（action="get_daily_digest"，days={days_val}，limit=30）汇总近 {days_val} 日项目进展、未完成承诺与语音重点标记。\n'
             '请严格基于真实返回证据，按「关键背景与相关人」「近两周真实进展与语音重点」「历史决议与待拍板分歧」「未完成承诺与建议会议议程」四段输出。'
+        )
+    else:  # strategic_review
+        ws_id = _clean_prompt_arg(args.get('workstream_id'), 128)
+        sev = _clean_prompt_arg(args.get('severity'), 16).lower() or 'all'
+        if sev not in ('all', 'high', 'medium', 'low'):
+            sev = 'all'
+        ws_hint = f'、workstream_id="{ws_id}"' if ws_id else ''
+        sev_hint = f'（重点聚焦 severity="{sev}" 级别）' if sev != 'all' else ''
+        text = (
+            f'请执行全局工作脉络战略复盘{sev_hint}，依次调用：\n'
+            '1. memoweave_kb_query（action="list_workstreams"，include_archived=false，limit=24）查看全部活跃工作脉络的健康状态与最新里程碑；\n'
+            f'2. memoweave_kb_query（action="list_weave_insights"，status="active"{ws_hint}，limit=30）读取跨文档隐性依赖、口径冲突、反复卡点与行动建议；\n'
+            '3. memoweave_kb_query（action="list_open_commitments"，status="open"，limit=30）交叉核对未关闭承诺。\n'
+            '请严格引用真实 evidence_refs，按「高危卡点与跨脉络依赖」「待拍板口径冲突与更替」「本周最高杠杆 Top-3 优先行动」三段输出，不得编造事实。'
         )
 
     return {

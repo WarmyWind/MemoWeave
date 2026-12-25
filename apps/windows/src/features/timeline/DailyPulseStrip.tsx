@@ -359,7 +359,9 @@ export function DailyPulseStrip({
                       >
                         <span className="tl-pulse-commitment-title">{item.title}</span>
                         {item.occurred_date && (
-                          <span className="tl-pulse-commitment-date">{item.occurred_date}</span>
+                          <span className="tl-pulse-commitment-date" title={item.occurred_date}>
+                            {/^\d{4}-\d{2}-\d{2}$/.test(item.occurred_date) ? item.occurred_date.slice(5) : item.occurred_date}
+                          </span>
                         )}
                         {item.overdue && (
                           <span className="tl-pulse-commitment-overdue">已过节点</span>

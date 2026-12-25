@@ -750,13 +750,30 @@ impl CodexTransport {
         self.driver.backend_id()
     }
 
-    /// Strict read-only JSON invocation (allow_tools = false, 0 MCPs, bounded timeout).
-    pub fn invoke_readonly_json(
+    /// Strict metered read-only JSON invocation (allow_tools = false, 0 MCPs, bounded timeout).
+    /// Returns exact token usage (or conservative bilingual estimate when harness omits usage),
+    /// model/provider metadata, latency, and structured retry/pause error classification.
+    pub fn invoke_readonly_json_metered(
         &self,
         prompt: &str,
         timeout: std::time::Duration,
         cancel: &AtomicBool,
-    ) -> Result<String, String> {
+    ) -> Result<crate::desktop_llm::MeteredCompletion, crate::desktop_llm::ReadonlyLlmError> {
+        use crate::desktop_llm::{
+            MeteredCompletion, ReadonlyLlmError, ReadonlyLlmErrorKind, estimate_bilingual_tokens,
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Cancelled,
+                "外部代理只读推理已取消",
+            ));
+        }
+        if prompt.trim().is_empty() {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::InvalidOutput,
+                "外部代理只读推理提示词为空",
+            ));
+        }
         let wrapped = format!(
             "你正运行在严格只读 JSON 模式（禁止调用任何工具、命令或文件操作）。\n\
              请将下方任务要求产出的唯一合法 JSON 对象作为纯文本放入 ReportAST 的 draft.blocks[0].text 中，\
@@ -774,6 +791,45 @@ impl CodexTransport {
             &live,
             &|_| {},
         );
+        let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let raw_in = reply
+            .usage
+            .as_ref()
+            .map(|u| u.input_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or(reply.control.input_tokens);
+        let raw_out = reply
+            .usage
+            .as_ref()
+            .map(|u| u.output_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or(reply.control.output_tokens);
+        let extract_completion = |text: String| -> Result<MeteredCompletion, ReadonlyLlmError> {
+            if text.trim().is_empty() {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::InvalidOutput,
+                    "外部代理未返回有效文本内容",
+                ));
+            }
+            let (input_tokens, output_tokens, usage_estimated) = if raw_in > 0 || raw_out > 0 {
+                (raw_in, raw_out, false)
+            } else {
+                (
+                    estimate_bilingual_tokens(&wrapped),
+                    estimate_bilingual_tokens(&text),
+                    true,
+                )
+            };
+            Ok(MeteredCompletion {
+                text,
+                input_tokens,
+                output_tokens,
+                model_id: self.driver.model_name().to_owned(),
+                provider_id: self.driver.backend_id().to_owned(),
+                latency_ms,
+                usage_estimated,
+            })
+        };
         match reply.output {
             DriverOutput::Draft(draft) => {
                 let mut buf = String::new();
@@ -797,24 +853,62 @@ impl CodexTransport {
                         _ => {}
                     }
                 }
-                if buf.trim().is_empty() {
-                    Err("外部代理未返回有效文本内容".into())
+                extract_completion(buf)
+            }
+            DriverOutput::Clarification(q) => extract_completion(q),
+            DriverOutput::WorkAnswer { markdown, .. } => extract_completion(markdown),
+            DriverOutput::Stopped => {
+                if cancel.load(Ordering::Acquire) {
+                    Err(ReadonlyLlmError::new(
+                        ReadonlyLlmErrorKind::Cancelled,
+                        "外部代理只读推理已取消",
+                    ))
                 } else {
-                    Ok(buf)
+                    Err(ReadonlyLlmError::new(
+                        ReadonlyLlmErrorKind::Timeout,
+                        "外部代理只读推理超时",
+                    ))
                 }
             }
-            DriverOutput::Clarification(q) => Ok(q),
-            DriverOutput::WorkAnswer { markdown, .. } => Ok(markdown),
-            DriverOutput::Stopped => Err("外部代理只读推理已取消或超时".into()),
-            DriverOutput::NotSent => Err(reply
-                .control
-                .code
-                .unwrap_or_else(|| "外部代理未就绪".into())),
-            DriverOutput::Unknown => Err(reply
-                .control
-                .code
-                .unwrap_or_else(|| "外部代理只读推理超时或失败".into())),
+            DriverOutput::NotSent => Err(classify_codex_readonly_error(
+                reply.control.code.as_deref(),
+                reply.control.detail.as_deref(),
+                ReadonlyLlmErrorKind::Unavailable,
+                "外部代理未就绪",
+            )),
+            DriverOutput::Unknown => {
+                if cancel.load(Ordering::Acquire) {
+                    Err(ReadonlyLlmError::new(
+                        ReadonlyLlmErrorKind::Cancelled,
+                        "外部代理只读推理已取消",
+                    ))
+                } else if started.elapsed() >= timeout {
+                    Err(ReadonlyLlmError::new(
+                        ReadonlyLlmErrorKind::Timeout,
+                        "外部代理只读推理超时",
+                    ))
+                } else {
+                    Err(classify_codex_readonly_error(
+                        reply.control.code.as_deref(),
+                        reply.control.detail.as_deref(),
+                        ReadonlyLlmErrorKind::Failed,
+                        "外部代理只读推理超时或失败",
+                    ))
+                }
+            }
         }
+    }
+
+    /// Strict read-only JSON invocation (allow_tools = false, 0 MCPs, bounded timeout).
+    pub fn invoke_readonly_json(
+        &self,
+        prompt: &str,
+        timeout: std::time::Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.invoke_readonly_json_metered(prompt, timeout, cancel)
+            .map(|c| c.text)
+            .map_err(|e| e.message)
     }
     fn bind(&self, run: RunId, input: BoundInput) -> bool {
         let Ok(mut packages) = self.packages.lock() else {
@@ -1222,4 +1316,98 @@ pub fn preparation_dispatcher(
             Err(_) => DispatchOutcome::Unknown("preparation_send_unknown".into()),
         }
     })
+}
+
+fn classify_codex_readonly_error(
+    code: Option<&str>,
+    detail: Option<&str>,
+    default_kind: crate::desktop_llm::ReadonlyLlmErrorKind,
+    default_msg: &str,
+) -> crate::desktop_llm::ReadonlyLlmError {
+    use crate::desktop_llm::{ReadonlyLlmError, ReadonlyLlmErrorKind};
+    let combined = format!(
+        "{} {}",
+        code.unwrap_or_default(),
+        detail.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    let msg = code
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_msg)
+        .to_owned();
+    if combined.contains("429") || combined.contains("rate_limit") || combined.contains("too many requests") {
+        return ReadonlyLlmError::with_status(ReadonlyLlmErrorKind::RateLimited, Some(429), msg);
+    }
+    if combined.contains("401")
+        || combined.contains("403")
+        || combined.contains("unauthorized")
+        || combined.contains("auth")
+        || combined.contains("quota")
+        || combined.contains("insufficient_quota")
+        || combined.contains("billing")
+    {
+        let status = if combined.contains("401") {
+            Some(401)
+        } else if combined.contains("403") {
+            Some(403)
+        } else {
+            None
+        };
+        return ReadonlyLlmError::with_status(ReadonlyLlmErrorKind::AuthOrQuota, status, msg);
+    }
+    if combined.contains("context_length") || combined.contains("context_limit") || combined.contains("too long") {
+        return ReadonlyLlmError::new(ReadonlyLlmErrorKind::ContextLimit, msg);
+    }
+    if combined.contains("500")
+        || combined.contains("502")
+        || combined.contains("503")
+        || combined.contains("504")
+        || combined.contains("overloaded")
+        || combined.contains("network")
+        || combined.contains("connection")
+    {
+        return ReadonlyLlmError::new(ReadonlyLlmErrorKind::TransientUpstream, msg);
+    }
+    if combined.contains("timeout") || combined.contains("timed_out") {
+        return ReadonlyLlmError::new(ReadonlyLlmErrorKind::Timeout, msg);
+    }
+    ReadonlyLlmError::new(default_kind, msg)
+}
+
+#[cfg(test)]
+mod metered_readonly_tests {
+    use super::*;
+    use crate::desktop_llm::ReadonlyLlmErrorKind;
+
+    #[test]
+    fn codex_readonly_error_classification_maps_retryable_and_auth_codes() {
+        let rl = classify_codex_readonly_error(
+            Some("rate_limit_exceeded"),
+            Some("HTTP 429"),
+            ReadonlyLlmErrorKind::Failed,
+            "fallback",
+        );
+        assert_eq!(rl.kind, ReadonlyLlmErrorKind::RateLimited);
+        assert_eq!(rl.http_status, Some(429));
+        assert!(rl.is_retryable());
+
+        let auth = classify_codex_readonly_error(
+            Some("auth_expired"),
+            Some("HTTP 401 unauthorized"),
+            ReadonlyLlmErrorKind::Failed,
+            "fallback",
+        );
+        assert_eq!(auth.kind, ReadonlyLlmErrorKind::AuthOrQuota);
+        assert_eq!(auth.http_status, Some(401));
+        assert!(auth.should_auto_pause());
+
+        let up = classify_codex_readonly_error(
+            Some("upstream_error"),
+            Some("HTTP 503 overloaded"),
+            ReadonlyLlmErrorKind::Failed,
+            "fallback",
+        );
+        assert_eq!(up.kind, ReadonlyLlmErrorKind::TransientUpstream);
+        assert!(up.is_retryable());
+    }
 }

@@ -170,6 +170,11 @@ pub(crate) fn allowed_while_stopped(action: &memoweave_desktop::DesktopAction) -
                 | "get_audio_live_level"
                 | "list_voice_bookmarks"
                 | "open_local_source_file"
+                | "kb_estimate_weave_cost"
+                | "kb_get_weave_status"
+                | "kb_pause_or_cancel_weave_run"
+                | "kb_list_workstreams"
+                | "kb_list_weave_insights"
         )
     )
 }
