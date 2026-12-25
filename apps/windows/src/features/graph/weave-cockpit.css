@@ -426,19 +426,15 @@
 .weave-cockpit-filters {
   display: flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 5px 6px;
   padding: 7px 12px;
   border-bottom: 1px solid var(--line);
-  overflow-x: auto;
-  scrollbar-width: none;
   flex-shrink: 0;
-}
-.weave-cockpit-filters::-webkit-scrollbar {
-  display: none;
 }
 .weave-filter-chip {
   min-height: 24px;
-  padding: 1px 9px;
+  padding: 2px 8.5px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--paper);

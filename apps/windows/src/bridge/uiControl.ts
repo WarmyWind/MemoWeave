@@ -20,6 +20,8 @@ export interface LocalMcpStatus {
   python_path?: string;
   mcp_script_path?: string;
   capabilities?: string[];
+  resource_count?: number;
+  prompt_count?: number;
 }
 
 export type UiControlAction =

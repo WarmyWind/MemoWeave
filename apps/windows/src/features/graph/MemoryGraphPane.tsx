@@ -94,7 +94,7 @@ import { KbExportModal } from './KbExportModal';
 import { KbNodeModal } from './KbNodeModal';
 import { KbWeaveProgressDock } from './KbWeaveProgressDock';
 import { WorkstreamInsightsCockpit } from './WorkstreamInsightsCockpit';
-import { isWeaveIpcUnavailableError } from './weaveHelpers';
+import { isWeaveIpcUnavailableError, shouldMutuallyExcludeGraphDrawers } from './weaveHelpers';
 import {
   formatRedoTooltip,
   formatUndoTooltip,
@@ -367,10 +367,18 @@ export function MemoryGraphPane({
     [weaveInsights],
   );
 
+  const openCockpitPanel = useCallback(() => {
+    if (typeof window !== 'undefined' && shouldMutuallyExcludeGraphDrawers(window.innerWidth)) {
+      setSelected(null);
+      setSelectedIds(new Set());
+    }
+    setCockpitOpen(true);
+  }, []);
+
   const handleToggleCockpit = useCallback(() => {
     setCockpitOpen(prev => {
       const next = !prev;
-      if (next && typeof window !== 'undefined' && window.innerWidth <= 1180) {
+      if (next && typeof window !== 'undefined' && shouldMutuallyExcludeGraphDrawers(window.innerWidth)) {
         setSelected(null);
         setSelectedIds(new Set());
       }
@@ -379,9 +387,18 @@ export function MemoryGraphPane({
   }, []);
 
   useEffect(() => {
-    if (selected && cockpitOpen && typeof window !== 'undefined' && window.innerWidth <= 1180) {
+    if (!selected || !cockpitOpen || typeof window === 'undefined') return;
+    if (shouldMutuallyExcludeGraphDrawers(window.innerWidth)) {
       setCockpitOpen(false);
+      return;
     }
+    const onResize = () => {
+      if (shouldMutuallyExcludeGraphDrawers(window.innerWidth)) {
+        setCockpitOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
   }, [selected, cockpitOpen]);
 
   const handleResolveWeaveInsight = useCallback(
@@ -1689,7 +1706,7 @@ export function MemoryGraphPane({
           onDismissCompleted={runId => setDismissedWeaveRunId(runId)}
           onOpenModal={() => setDeepWeaveOpen(true)}
           onOpenCockpit={() => {
-            setCockpitOpen(true);
+            openCockpitPanel();
             if (weaveRun?.run_id) setDismissedWeaveRunId(weaveRun.run_id);
           }}
         />
@@ -1831,6 +1848,7 @@ export function MemoryGraphPane({
       ) : (
         <div
           className="graph-workspace"
+          data-dual-drawers={cockpitOpen && Boolean(chosenKbNode) ? 'true' : undefined}
           onClickCapture={ev => {
             const target = ev.target as HTMLElement | null;
             if (!target?.closest('.graph-detail-drawer')) return;
@@ -2103,7 +2121,7 @@ export function MemoryGraphPane({
         }}
         onOpenLocalCurate={() => setCurateOpen(true)}
         onOpenModelSettings={onOpenModelSettings}
-        onOpenInsights={() => setCockpitOpen(true)}
+        onOpenInsights={openCockpitPanel}
       />
       <KbExportModal
         open={exportOpen}

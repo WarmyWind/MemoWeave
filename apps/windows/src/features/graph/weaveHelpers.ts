@@ -267,3 +267,15 @@ export function isWeaveIpcUnavailableError(err: unknown): boolean {
   const code = (err as { code?: unknown }).code;
   return code === 'unknown_action' || code === 'unexpected_view';
 }
+
+/**
+ * Minimum viewport width (px) at which both left WorkstreamInsightsCockpit
+ * and right GraphInspectorDrawer can remain simultaneously docked without
+ * squeezing the center canvas strip below a comfortable interactive width.
+ */
+export const GRAPH_DUAL_DRAWER_MIN_WIDTH = 1520;
+
+export function shouldMutuallyExcludeGraphDrawers(viewportWidth: number): boolean {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return true;
+  return viewportWidth < GRAPH_DUAL_DRAWER_MIN_WIDTH;
+}

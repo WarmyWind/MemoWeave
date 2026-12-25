@@ -213,13 +213,29 @@ test('R75-T4: LocalMcpCard uses live python_path/mcp_script_path, emits -B + PYT
     }),
   );
   assert.ok(html.includes('data-testid="local-mcp-capabilities"'));
-  assert.ok(html.includes('记忆资源 (5)'));
-  assert.ok(html.includes('工作流提示词 (5)'));
+  assert.ok(html.includes('记忆资源 (6)'));
+  assert.ok(html.includes('工作流提示词 (6)'));
   assert.ok(html.includes('meeting_prep'));
+  assert.ok(html.includes('strategic_review'));
+  assert.ok(html.includes('memoweave://kb/workstream-insights'));
   assert.ok(html.includes('data-testid="local-mcp-client-tabs"'));
   assert.ok(html.includes('Codex CLI'));
   assert.ok(html.includes('Hermes'));
   assert.ok(html.includes('连接自检'));
+
+  // Dynamic capability count parsing from status.capabilities / explicit counts
+  const dynamicHtml = renderToStaticMarkup(
+    createElement(localMcpMod.LocalMcpCard, {
+      connected: true,
+      refreshRevision: 0,
+      initialStatus: {
+        ...slimStatus,
+        capabilities: ['tools', 'resources:7', 'prompts:8', 'health'],
+      },
+    }),
+  );
+  assert.ok(dynamicHtml.includes('记忆资源 (7)'));
+  assert.ok(dynamicHtml.includes('工作流提示词 (8)'));
 });
 
 // ---------------------------------------------------------------------------

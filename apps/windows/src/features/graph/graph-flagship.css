@@ -19,6 +19,8 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  container-type: inline-size;
+  container-name: graph-stage;
 }
 
 /* Top-level View Tabs + Slim Knowledge Base Action Sub-bar */
@@ -1989,6 +1991,50 @@
 :root[data-appearance-mode="dark"] .graph-node.graph-related-node:not(.chosen):not(.graph-dimmed) {
   border-color: color-mix(in srgb, var(--accent-fill) 62%, rgba(255, 255, 255, 0.16)) !important;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-fill) 24%, transparent), 0 8px 24px rgba(0, 0, 0, 0.44) !important;
+}
+
+/* Canvas-width-aware + Dual-Drawer zero-overlap guards (1600px dual drawers, 1360x920, 1024x720) */
+.graph-workspace[data-dual-drawers="true"] .graph-floating-legend {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: calc(100% - 244px);
+}
+.graph-workspace[data-dual-drawers="true"] .graph-floating-legend .graph-legend-chip,
+.graph-workspace[data-dual-drawers="true"] .graph-floating-legend .graph-legend-sep {
+  display: none;
+}
+.graph-workspace[data-dual-drawers="true"] .graph-single-node-pill,
+.graph-workspace[data-dual-drawers="true"] .graph-single-node-pill + .graph-selection-sep {
+  display: none;
+}
+@container graph-stage (max-width: 820px) {
+  .graph-floating-legend {
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    overflow: hidden;
+    max-width: calc(100% - 244px);
+  }
+  .graph-floating-legend .graph-legend-chip,
+  .graph-floating-legend .graph-legend-sep {
+    display: none;
+  }
+}
+@container graph-stage (max-width: 680px) {
+  .graph-single-node-bar {
+    bottom: 60px;
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .graph-single-node-pill,
+  .graph-single-node-pill + .graph-selection-sep {
+    display: none;
+  }
+}
+@container graph-stage (max-width: 500px) {
+  .graph-floating-legend {
+    display: none;
+  }
 }
 
 /* 1024x720 responsiveness when GraphInspectorDrawer is docked open */

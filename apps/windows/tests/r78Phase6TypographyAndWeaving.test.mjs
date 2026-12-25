@@ -356,9 +356,24 @@ test('R78-T6: weave-cockpit.css & graph-flagship.css enforce :focus-visible, red
   assert.ok(weaveCss.includes(':focus-visible'));
   assert.ok(weaveCss.includes('prefers-reduced-motion: reduce'));
   assert.ok(!/#(?:dc2626|ef4444|b91c1c|991b1b)/i.test(weaveCss), 'weave-cockpit.css must never use crimson red');
+  assert.ok(
+    /\.weave-cockpit-filters\s*\{[^}]*flex-wrap:\s*wrap/s.test(weaveCss),
+    'weave-cockpit-filters must wrap cleanly so the 5th filter pill never clips at 1024x720 @ 18px',
+  );
 
   const graphCss = fs.readFileSync(path.resolve(root, 'src/features/graph/graph-flagship.css'), 'utf8');
   assert.ok(graphCss.includes('.graph-single-node-bar .graph-kind-badge'));
   assert.ok(graphCss.includes('bottom: 62px;'));
   assert.ok(graphCss.includes('--mw-graph-font-scale'));
+  assert.ok(graphCss.includes('container-name: graph-stage;'), 'graph-main-column must declare graph-stage container query');
+  assert.ok(graphCss.includes('@container graph-stage (max-width: 820px)'), 'graph-flagship.css must compact legend on narrow canvas strips');
+  assert.ok(graphCss.includes('.graph-workspace[data-dual-drawers="true"]'), 'graph-flagship.css must guard dual-drawer bottom bar spacing');
+
+  // Dual-drawer mutual exclusion threshold protects 1360x920 and 1024x720 while allowing >= 1520px
+  assert.equal(weaveHelpersMod.GRAPH_DUAL_DRAWER_MIN_WIDTH, 1520);
+  assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1024), true);
+  assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1360), true);
+  assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1519), true);
+  assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1520), false);
+  assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1600), false);
 });

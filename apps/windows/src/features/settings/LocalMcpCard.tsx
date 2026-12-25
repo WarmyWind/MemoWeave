@@ -20,15 +20,48 @@ export const MCP_CLIENT_TABS: readonly { id: McpClientFormat; label: string; cop
   { id: 'doctor', label: '连接自检', copyLabel: 'MCP 自检命令' },
 ];
 
-const CAPABILITY_LABELS: Record<string, { label: string; title: string }> = {
-  tools: { label: '受控工具', title: '受控读写与记忆查询工具（遵守安全审批与急停）' },
-  resources: { label: '记忆资源 (5)', title: '5 项只读记忆、时间线与周报资源 URI（含 memoweave://kb/weekly-briefing）' },
-  prompts: {
-    label: '工作流提示词 (5)',
-    title: '内置 5 项 MCP Prompts：daily_review、commitment_audit、decision_evolution、project_briefing、meeting_prep',
-  },
-  health: { label: '健康探针', title: '本机 127.0.0.1 状态与配额健康检查' },
-};
+export const DEFAULT_MCP_RESOURCE_COUNT = 6;
+export const DEFAULT_MCP_PROMPT_COUNT = 6;
+
+export function resolveMcpCapabilityCounts(
+  status?: Pick<LocalMcpStatus, 'capabilities' | 'resource_count' | 'prompt_count'> | null,
+): { resources: number; prompts: number } {
+  const hasExplicitResources =
+    typeof status?.resource_count === 'number' && Number.isFinite(status.resource_count) && status.resource_count > 0;
+  const hasExplicitPrompts =
+    typeof status?.prompt_count === 'number' && Number.isFinite(status.prompt_count) && status.prompt_count > 0;
+  let resources = hasExplicitResources ? Math.floor(status!.resource_count!) : DEFAULT_MCP_RESOURCE_COUNT;
+  let prompts = hasExplicitPrompts ? Math.floor(status!.prompt_count!) : DEFAULT_MCP_PROMPT_COUNT;
+
+  for (const raw of status?.capabilities ?? []) {
+    const match = /^([a-z_]+)\s*[:=]\s*(\d+)$/i.exec(raw.trim());
+    if (!match) continue;
+    const key = match[1].toLowerCase();
+    const count = Number(match[2]);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    if (key === 'resources' && !hasExplicitResources) {
+      resources = count;
+    } else if (key === 'prompts' && !hasExplicitPrompts) {
+      prompts = count;
+    }
+  }
+  return { resources, prompts };
+}
+
+function buildCapabilityLabels(counts: { resources: number; prompts: number }): Record<string, { label: string; title: string }> {
+  return {
+    tools: { label: '受控工具', title: '受控读写与记忆查询工具（遵守安全审批与急停）' },
+    resources: {
+      label: `记忆资源 (${counts.resources})`,
+      title: `${counts.resources} 项只读记忆、时间线、周报与工作脉络洞察资源 URI（含 memoweave://kb/workstream-insights）`,
+    },
+    prompts: {
+      label: `工作流提示词 (${counts.prompts})`,
+      title: `内置 ${counts.prompts} 项 MCP Prompts：daily_review、commitment_audit、decision_evolution、project_briefing、meeting_prep、strategic_review`,
+    },
+    health: { label: '健康探针', title: '本机 127.0.0.1 状态与配额健康检查' },
+  };
+}
 
 export function formatLocalMcpBindAddress(bindUrl?: string): string {
   if (!bindUrl) return '127.0.0.1';
@@ -235,8 +268,13 @@ export function LocalMcpCard({
   const running = Boolean(status?.enabled && status?.running);
   const bindAddress = formatLocalMcpBindAddress(status?.bind_url);
   const snippet = status?.discovery_path ? buildLocalMcpClientSnippet(clientFormat, status) : '';
-  const liveCapabilities = (status?.capabilities?.length ? status.capabilities : ['tools', 'resources', 'prompts', 'health'])
-    .filter(c => c in CAPABILITY_LABELS);
+  const capabilityLabels = buildCapabilityLabels(resolveMcpCapabilityCounts(status));
+  const rawCaps = status?.capabilities?.length
+    ? status.capabilities
+    : ['tools', 'resources', 'prompts', 'health'];
+  const liveCapabilities = Array.from(
+    new Set(rawCaps.map(c => c.trim().split(/[:=]/)[0].toLowerCase())),
+  ).filter(c => c in capabilityLabels);
 
   return (
     <section
@@ -324,7 +362,7 @@ export function LocalMcpCard({
                   <span className="local-mcp-meta-label">协议能力</span>
                   <div className="local-mcp-cap-pills" data-testid="local-mcp-capabilities">
                     {liveCapabilities.map(cap => {
-                      const info = CAPABILITY_LABELS[cap];
+                      const info = capabilityLabels[cap];
                       return (
                         <span key={cap} className={`local-mcp-cap-pill${cap === 'prompts' ? ' is-accent' : ''}`} title={info.title}>
                           {cap === 'prompts' && <Sparkles size={10.5} strokeWidth={2} aria-hidden="true" />}
