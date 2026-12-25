@@ -12,7 +12,7 @@ export function BuiltinProcessing({session,onUpdated,onError}:{session:BuiltinSe
  return <section className="builtin-processing" aria-label="相关资料处理" data-phase={current.phase}><h3>{waiting?'正在等待相关资料':deciding?'相关资料尚未就绪':current.phase==='ready'?'相关资料已就绪':'按当前资料继续'}</h3>
   {deciding&&<p>{current.relation_uncertain?'尚未确认关联性，请核对这些正在处理的资料。':'这些资料可能影响本次回答。可以等处理完成，也可以先用现有资料继续。'}</p>}
   {waiting&&<p role="status">资料就绪后会继续本次请求。你也可以先继续，或取消本次请求。</p>}
-  {current.phase==='continuing'&&<p>本次回答使用当时可用的资料，尚未完成的内容仍可能有缺口。</p>}
+  {current.phase==='continuing'&&<p>本次回答基于当前可用资料生成，处理中的内容完成后可再补充核对。</p>}
   {!!current.gaps?.length&&<ul className="builtin-processing-gaps">{[...new Set(current.gaps)].map(g=><li key={g}>{g}</li>)}</ul>}
   <ul>{current.items.map(item=><li key={item.id}><strong>{item.label}</strong><span>{item.phase==='memory'?'记忆整理':'资料读取'} · {labels[item.state]||'状态需要核对'}</span></li>)}</ul>
   {current.incomplete&&<p className="muted">本次只核对了部分后台资料，仍可能需要补充。</p>}

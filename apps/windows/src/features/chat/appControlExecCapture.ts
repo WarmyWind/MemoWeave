@@ -124,7 +124,7 @@ export async function executeCaptureAndPhoneControl(
         const card: AppControlCardData = {
           card: 'receipt',
           domain: 'capture',
-          title: `主动感知（VAD 自动收音）已处于${intent.enabled ? '开启' : '关闭'}状态`,
+          title: `主动感知（智能人声收音）已处于${intent.enabled ? '开启' : '关闭'}状态`,
           statusLabel: intent.enabled ? '监听中' : '已关闭',
           tone: 'ok',
           summary: `无需重复调整，主动感知当前为${intent.enabled ? '开启' : '关闭'}状态。`,
@@ -134,9 +134,9 @@ export async function executeCaptureAndPhoneControl(
       const card: AppControlCardData = {
         card: 'confirm_toggle',
         actionKind: intent.enabled ? 'vad_enable' : 'vad_disable',
-        title: intent.enabled ? '开启主动感知（VAD 自动收音）' : '关闭主动感知（VAD 自动收音）',
+        title: intent.enabled ? '开启主动感知（智能人声收音）' : '关闭主动感知（智能人声收音）',
         description: intent.enabled
-          ? '开启后将使用本机离线 Silero VAD 监听人声，仅在检测到说话时自动分段录音并转录，静音不保存空音频。（若尚未开启工作记忆将一并启用。）'
+          ? '开启后将通过本机离线人声检测监听语音，仅在检测到说话时自动分段录音并转录，静音不保存空音频。（若尚未开启工作记忆将一并启用。）'
           : '关闭后立即停止后台麦克风人声监听，不再自动录制新语音。',
         currentState: `当前状态：${curOn ? '已开启' : '未开启'}`,
         confirmLabel: intent.enabled ? '确认开启主动感知' : '确认关闭主动感知',
@@ -193,7 +193,7 @@ export async function executeCaptureAndPhoneControl(
         title: '已停止窗口感知',
         statusLabel: '已停止',
         tone: 'ok',
-        summary: '已立即停止当前工作窗口的屏幕文字采集（OCR）。',
+        summary: '已立即停止当前工作窗口的屏幕文字采集。',
       };
       return { card, summary: cardSummaryText(card) };
     }

@@ -2713,3 +2713,651 @@ fn p1_10_fixed_tool_schemas_grooming_phone_sync_and_settings_targets() {
         );
     }
 }
+
+#[test]
+fn nextgen_second_brain_kb_tools_neighborhood_commitments_digest_and_quick_capture() {
+    let (_dir, root) = open_enabled_root();
+    let today = crate::kb_context::current_shanghai_date();
+    let now = crate::kb_store::now_ms();
+    let kb = root.kb_store_for_test();
+
+    // Seed a 2-hop graph: Project "星桥二期" <- Edge -> Person "林澈" <- Edge -> Topic "异地容灾"
+    let proj_node = StoredKbNode {
+        id: "proj-starbridge".into(),
+        kind: "project".into(),
+        title: "星桥二期".into(),
+        summary: "核心分布式同步与架构演进项目".into(),
+        tags: vec!["重点项目".into()],
+        aliases: vec!["StarBridge V2".into()],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: true,
+        origin: "user".into(),
+        evidence_ids: vec!["ev-starbridge-1".into()],
+        created_ms: now - 3_600_000,
+        updated_ms: now - 1_800_000,
+        deleted: false,
+    };
+    let person_node = StoredKbNode {
+        id: "person-linche".into(),
+        kind: "person".into(),
+        title: "林澈".into(),
+        summary: "架构负责人".into(),
+        tags: vec![],
+        aliases: vec!["Lin".into()],
+        project_id: Some("proj-starbridge".into()),
+        role: Some("主架构师".into()),
+        identity: None,
+        verified: true,
+        origin: "user".into(),
+        evidence_ids: vec!["ev-lin-1".into()],
+        created_ms: now - 3_600_000,
+        updated_ms: now - 900_000,
+        deleted: false,
+    };
+    let topic_node = StoredKbNode {
+        id: "topic-dr".into(),
+        kind: "topic".into(),
+        title: "异地容灾演练".into(),
+        summary: "Q4 双活切换方案".into(),
+        tags: vec!["稳定性".into()],
+        aliases: vec![],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: false,
+        origin: "user".into(),
+        evidence_ids: vec!["ev-dr-1".into()],
+        created_ms: now - 3_600_000,
+        updated_ms: now - 600_000,
+        deleted: false,
+    };
+    for n in [&proj_node, &person_node, &topic_node] {
+        kb.upsert_node(n).unwrap();
+    }
+    kb.upsert_edge(&StoredKbEdge {
+        id: "e-proj-person".into(),
+        from_id: "proj-starbridge".into(),
+        to_id: "person-linche".into(),
+        relation: "owned_by".into(),
+        relation_label: "负责人".into(),
+        note: Some("一期延续".into()),
+        origin: "user".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_edge(&StoredKbEdge {
+        id: "e-person-topic".into(),
+        from_id: "person-linche".into(),
+        to_id: "topic-dr".into(),
+        relation: "related".into(),
+        relation_label: "牵头".into(),
+        note: None,
+        origin: "user".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+
+    // 1. quick_capture_note (todo + decision with KG node creation)
+    let cap_todo = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({
+            "action": "quick_capture_note",
+            "entry_type": "todo",
+            "title": "周五前提交星桥二期容灾压测报告",
+            "body": "需要包含 RTO/RPO 实测数据",
+            "project_id": "proj-starbridge",
+            "occurred_date": "2026-01-05",
+            "tags": ["容灾"]
+        }),
+        false,
+    );
+    assert!(cap_todo.ok, "quick_capture_note todo failed: {:?}", cap_todo.error);
+    let todo_res = cap_todo.result.unwrap();
+    assert_eq!(todo_res["undo_available"], true);
+    assert_eq!(todo_res["entry"]["todo_status"], "open");
+    let todo_entry_id = todo_res["entry"]["id"].as_str().unwrap().to_owned();
+
+    let cap_dec = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({
+            "action": "quick_capture_note",
+            "entry_type": "decision",
+            "title": "星桥二期切换采用蓝绿发布",
+            "body": "评审会全票通过",
+            "project_id": "proj-starbridge",
+            "occurred_date": today
+        }),
+        false,
+    );
+    assert!(cap_dec.ok, "quick_capture_note decision failed: {:?}", cap_dec.error);
+    let dec_res = cap_dec.result.unwrap();
+    assert_eq!(dec_res["node"]["kind"], "decision");
+
+    // 2. get_node_neighborhood (2 hops via alias query)
+    let neigh = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_query",
+        &json!({
+            "action": "get_node_neighborhood",
+            "query": "StarBridge V2",
+            "hops": 2,
+            "include_timeline": true
+        }),
+        false,
+    );
+    assert!(neigh.ok, "get_node_neighborhood failed: {:?}", neigh.error);
+    let neigh_val = neigh.result.unwrap();
+    assert_eq!(neigh_val["status"], "ok");
+    assert_eq!(neigh_val["focal_node"]["id"], "proj-starbridge");
+    let neighbor_ids: BTreeSet<&str> = neigh_val["neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    assert!(neighbor_ids.contains("person-linche"), "1-hop neighbor missing");
+    assert!(neighbor_ids.contains("topic-dr"), "2-hop neighbor missing");
+    assert!(
+        neigh_val["citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["evidence_id"] == "ev-starbridge-1")
+    );
+    assert!(
+        !neigh_val["linked_timeline"].as_array().unwrap().is_empty(),
+        "linked timeline entries must appear in neighborhood"
+    );
+
+    // 3. list_open_commitments detects overdue open todo
+    let comm = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_query",
+        &json!({
+            "action": "list_open_commitments",
+            "project_id": "proj-starbridge",
+            "status": "open"
+        }),
+        false,
+    );
+    assert!(comm.ok, "list_open_commitments failed: {:?}", comm.error);
+    let comm_val = comm.result.unwrap();
+    assert_eq!(comm_val["total_matched"], 1);
+    assert_eq!(comm_val["overdue_count"], 1);
+    assert_eq!(comm_val["commitments"][0]["id"], todo_entry_id);
+    assert_eq!(comm_val["commitments"][0]["overdue"], true);
+
+    // 4. complete_commitment marks todo done & appends audit note
+    let done = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({
+            "action": "complete_commitment",
+            "entry_id": todo_entry_id,
+            "todo_status": "done",
+            "note": "已归档至评审目录"
+        }),
+        false,
+    );
+    assert!(done.ok, "complete_commitment failed: {:?}", done.error);
+    let done_val = done.result.unwrap();
+    assert_eq!(done_val["previous_status"], "open");
+    assert_eq!(done_val["current_status"], "done");
+    assert_eq!(done_val["undo_available"], true);
+    assert!(done_val["entry"]["body"].as_str().unwrap().contains("已归档至评审目录"));
+
+    let comm_after = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_query",
+        &json!({
+            "action": "list_open_commitments",
+            "project_id": "proj-starbridge",
+            "status": "open"
+        }),
+        false,
+    );
+    assert_eq!(comm_after.result.unwrap()["total_matched"], 0);
+
+    // 5. get_daily_digest aggregates today's timeline entries & active nodes
+    let digest = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_query",
+        &json!({
+            "action": "get_daily_digest",
+            "date": today,
+            "days": 1
+        }),
+        false,
+    );
+    assert!(digest.ok, "get_daily_digest failed: {:?}", digest.error);
+    let d_val = digest.result.unwrap();
+    assert!(d_val["stats"]["timeline_count"].as_u64().unwrap() >= 1);
+    assert!(d_val["stats"]["active_node_count"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn p1_scope_and_memory_consent_enforced_across_kb_manage_export_and_scoped_bridge() {
+    // 1. Memory OFF (default fresh profile) blocks memoweave_kb_query, memoweave_kb_manage AND memoweave_export_knowledge
+    let dir_off = tempfile::tempdir().unwrap();
+    let root_off = DesktopRoot::open(dir_off.path(), None).unwrap();
+    for (tool, args) in [
+        ("memoweave_kb_query", json!({ "action": "health_report" })),
+        (
+            "memoweave_kb_manage",
+            json!({ "action": "quick_capture_note", "title": "不应写入" }),
+        ),
+        (
+            "memoweave_export_knowledge",
+            json!({ "scope": "all", "format": "markdown" }),
+        ),
+    ] {
+        let out = AppControlRegistry::execute_from_bridge(&root_off, tool, &args, false);
+        assert!(!out.ok, "{tool} must fail when work memory is disabled");
+        assert_eq!(
+            out.error.as_ref().map(|e| e.code.as_str()),
+            Some("memory_disabled"),
+            "{tool} expected memory_disabled"
+        );
+    }
+
+    // 2. Memory ON, but bridge config has UseScope::RunOnly -> blocks KB query/manage/export while allowing UI preferences!
+    let (_dir_on, root_on) = open_enabled_root();
+    let mut cfg = root_on.build_app_control_retrieval_config();
+    cfg.retrieval_scope = memoweave_policy::UseScope::RunOnly {
+        run_id: RunId::new(),
+    };
+
+    for (tool, args) in [
+        ("memoweave_kb_query", json!({ "action": "list_open_commitments" })),
+        (
+            "memoweave_kb_manage",
+            json!({ "action": "quick_capture_note", "title": "RunOnly 拦截" }),
+        ),
+        (
+            "memoweave_export_knowledge",
+            json!({ "scope": "all", "format": "markdown" }),
+        ),
+    ] {
+        let out = AppControlRegistry::execute_from_bridge_scoped(&root_on, tool, &args, &cfg);
+        assert!(!out.ok, "{tool} must be blocked under RunOnly bridge scope");
+        assert_eq!(
+            out.error.as_ref().map(|e| e.code.as_str()),
+            Some("memory_scope_not_authorized"),
+            "{tool} expected memory_scope_not_authorized"
+        );
+    }
+    let ui_ok = AppControlRegistry::execute_from_bridge_scoped(
+        &root_on,
+        "memoweave_ui_preferences",
+        &json!({ "action": "set", "font_size_px": 17 }),
+        &cfg,
+    );
+    assert!(
+        ui_ok.ok,
+        "non-memory UI tool must still work under RunOnly scope: {:?}",
+        ui_ok.error
+    );
+
+    // 3. Bridge diagnostics payload reports accurate state with zero token leakage
+    let diag = AppControlRegistry::bridge_diagnostics_payload(Some(&root_on), 2, 8, false, false, 1, 4);
+    assert_eq!(diag["ok"], true);
+    assert_eq!(diag["tool_count"], 10);
+    assert_eq!(diag["calls_used"], 2);
+    assert_eq!(diag["calls_remaining"], 6);
+    assert_eq!(diag["memory_scope_authorized"], false);
+    assert_eq!(diag["globally_stopped"], false);
+    assert_eq!(diag["memory_enabled"], true);
+    assert!(!diag.to_string().contains("token"));
+}
+
+#[test]
+fn p1_p2_verifier_guards_source_policy_multiref_bookmarks_merges_and_ascii_boundaries() {
+    use memoweave_domain::{GrantId, OccurrenceTime, RevisionId, RevisionRef, SourceKind, SourceRef, StreamId, TemporalContext, TimeMark};
+    use memoweave_ingestion::{
+        Availability, ImportPurpose, ProcessingState, SourceAvailability, SourceLifecycle,
+        SourceRecord, UnavailableReason,
+    };
+    use memoweave_policy::{Channel, Grant, Permission, Resource, UseScope};
+    use memoweave_storage::rusqlite;
+    use sha2::{Digest, Sha256};
+
+    let (_dir, root) = open_enabled_root();
+    let profile = root.profile().clone();
+    let snap = profile.policy().snapshot().unwrap();
+    let res_ok = Resource { channel: Channel::File, id: "ok-policy-doc".into() };
+    let res_secret = Resource { channel: Channel::File, id: "secret-policy-doc".into() };
+    let mut grants = snap.grants;
+    for res in [&res_ok, &res_secret] {
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [res.clone()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+    }
+    profile
+        .policy()
+        .replace_grants(snap.epochs.policy, grants, "verifier-source-policy-test")
+        .unwrap();
+
+    let producer_sources = Arc::new(memoweave_ingestion::SourceStore::new(
+        profile.storage().module_writer("ING").unwrap(),
+        profile.storage().read_view(),
+        Arc::new(profile.blobs().unwrap()),
+        Arc::new(|_, _| true),
+    ));
+    let epochs = profile.policy().cache_stamp().unwrap().epochs;
+    let now_tm = TimeMark {
+        utc: chrono::Utc::now(),
+        original_timezone: "Asia/Shanghai".into(),
+        uncertainty_ms: 0,
+    };
+    let unavailable = Availability::Unavailable {
+        reason: UnavailableReason::Pending,
+    };
+    let seed_source = |res: Resource, name: &str, text: &str| -> SourceRef {
+        let sr = SourceRef {
+            device_id: profile.identity().device,
+            stream_id: StreamId::new(),
+            sequence: 1,
+        };
+        let rev = RevisionRef {
+            entity_id: EntityId::new(),
+            revision_id: RevisionId::new(),
+            number: 1,
+        };
+        let rec = SourceRecord {
+            schema_version: 1,
+            source: sr.clone(),
+            revision: rev,
+            kind: SourceKind::ImportedDocument,
+            resource: res,
+            display_name: name.into(),
+            mime_type: "text/markdown".into(),
+            content_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            content_bytes: text.len() as u64,
+            time: TemporalContext {
+                occurred: OccurrenceTime::Known { at: now_tm.clone() },
+                captured_at: now_tm.clone(),
+                received_at: now_tm.clone(),
+                recorded_at: now_tm.clone(),
+                valid: None,
+                monotonic: None,
+            },
+            provenance: None,
+            purpose: ImportPurpose::Background,
+            use_scope: UseScope::LongTerm,
+            availability: SourceAvailability {
+                raw: Availability::Available,
+                excerpt: unavailable.clone(),
+                transcript: unavailable.clone(),
+                image: unavailable.clone(),
+            },
+            processing: ProcessingState::Received,
+            lifecycle: SourceLifecycle::Active,
+            epochs: epochs.clone(),
+        };
+        producer_sources.accept(rec, text.as_bytes()).unwrap();
+        sr
+    };
+    let sr_ok = seed_source(res_ok, "public.md", "公开项目资料");
+    let sr_secret = seed_source(res_secret, "secret.md", "受限机密资料");
+
+    let kb = root.kb_store_for_test();
+    let now = crate::kb_store::now_ms();
+    let today = crate::kb_context::current_shanghai_date();
+
+    // Seed short ASCII node "AI" + merged project pair ("proj-old" -> "proj-canon")
+    for (id, kind, title) in [
+        ("node-ai", "topic", "AI"),
+        ("proj-canon", "project", "星河主项目"),
+        ("proj-old", "project", "星河旧称"),
+    ] {
+        kb.upsert_node(&crate::kb_store::StoredKbNode {
+            id: id.into(),
+            kind: kind.into(),
+            title: title.into(),
+            summary: format!("{title} 摘要"),
+            tags: vec![],
+            aliases: vec![],
+            project_id: None,
+            role: None,
+            identity: None,
+            verified: true,
+            origin: "manual".into(),
+            evidence_ids: vec![],
+            created_ms: now,
+            updated_ms: now,
+            deleted: false,
+        })
+        .unwrap();
+    }
+    kb.record_merges("proj-canon", &[("proj-old".into(), "星河旧称".into())])
+        .unwrap();
+    // Simulate a non-deleted stale row for the merged-away node ID to prove resolve_merge_target excludes it.
+    kb.upsert_node(&crate::kb_store::StoredKbNode {
+        id: "proj-old".into(),
+        kind: "project".into(),
+        title: "星河旧称".into(),
+        summary: "已合并旧节点".into(),
+        tags: vec![],
+        aliases: vec![],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: true,
+        origin: "manual".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+
+    // Seed timeline entries:
+    // 1) Permitted single-ref todo (uses legacy merged project_id "proj-old" + real "AI" token)
+    let eid_ok = EntityId::new();
+    // 2) Denied single-ref todo (linked to sr_secret)
+    let eid_secret = EntityId::new();
+    // 3) Multi-ref todo (has sr_ok AND sr_secret -> MUST be blocked by refs.iter().all)
+    let eid_mixed = EntityId::new();
+    // 4) Permitted entry containing "email" (must NOT match ASCII node "AI"!)
+    let eid_email = EntityId::new();
+    for (id, title, body, proj, sref, extras, todo_st) in [
+        (
+            eid_ok,
+            "讨论 AI 架构评审",
+            "跟进星河旧称下的 AI 方案",
+            Some("proj-old"),
+            Some(sr_ok.clone()),
+            vec![],
+            Some("open"),
+        ),
+        (
+            eid_secret,
+            "绝密 AI 薪资待办",
+            "绝密内容不应泄露",
+            Some("proj-canon"),
+            Some(sr_secret.clone()),
+            vec![],
+            Some("open"),
+        ),
+        (
+            eid_mixed,
+            "混合来源 AI 汇总待办",
+            "同时挂接公开与受限来源",
+            Some("proj-canon"),
+            Some(sr_ok.clone()),
+            vec![sr_secret.clone()],
+            Some("open"),
+        ),
+        (
+            eid_email,
+            "Reply to email about weekly sync",
+            "Check email inbox and good morning notes",
+            None,
+            Some(sr_ok.clone()),
+            vec![],
+            None,
+        ),
+    ] {
+        kb.upsert_timeline_entry(&crate::kb_store::StoredTimelineEntry {
+            id,
+            entry_type: if todo_st.is_some() { "todo" } else { "note" }.into(),
+            source_type: "manual".into(),
+            title: title.into(),
+            body: body.into(),
+            occurred_date: today.clone(),
+            occurred_time: "10:00".into(),
+            occurred_ms: now,
+            tags: vec![],
+            project_id: proj.map(str::to_owned),
+            person_ids: vec![],
+            todo_status: todo_st.map(str::to_owned),
+            source_ref: sref,
+            extra_source_refs: extras,
+            source_label: None,
+            dedupe_key: None,
+            created_ms: now,
+            updated_ms: now,
+            deleted: false,
+        })
+        .unwrap();
+    }
+
+    // Seed 3 voice bookmarks dated today: allowed, denied-by-source, pending-unlinked
+    kb.commit_kbg("seed_verifier_bookmarks", "test", |tx| {
+        for (bid, sid, tid, label) in [
+            ("bm-ok", Some(sr_ok.idempotency_key()), Some(eid_ok.to_string()), "公开录音重点"),
+            ("bm-secret", Some(sr_secret.idempotency_key()), Some(eid_secret.to_string()), "受限录音重点"),
+            ("bm-pending", Some(format!("mobile-bm-pending:{now}")), None, "待关联手机标记"),
+        ] {
+            tx.execute(
+                "INSERT INTO kbg_audio_bookmarks(id,source_id,timeline_entry_id,offset_ms,label,category,note,created_at) VALUES(?1,?2,?3,1200,?4,'highlight','',?5)",
+                rusqlite::params![bid, sid, tid, label, now],
+            )?;
+        }
+        Ok(json!({"seeded": 3}))
+    })
+    .unwrap();
+
+    // Config A: allowed_source_ids = None, permit_source denies "secret-policy-doc"
+    let mut cfg_policy = root.build_app_control_retrieval_config();
+    cfg_policy.sources = producer_sources.clone();
+    cfg_policy.allowed_source_ids = None;
+    cfg_policy.permit_source = Arc::new(|rec| rec.resource.id != "secret-policy-doc");
+
+    // 1. P1 permit_source + multi-ref all() + P2 ASCII word-boundary in get_node_neighborhood
+    let neigh = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_node_neighborhood", "node_id": "node-ai", "include_timeline": true }),
+        &cfg_policy,
+    );
+    assert!(neigh.ok, "get_node_neighborhood failed: {:?}", neigh.error);
+    let neigh_tl_ids: BTreeSet<String> = neigh.result.unwrap()["linked_timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(neigh_tl_ids.contains(&eid_ok.to_string()), "permitted 'AI' entry must appear");
+    assert!(!neigh_tl_ids.contains(&eid_secret.to_string()), "permit_source-denied entry must NOT leak");
+    assert!(!neigh_tl_ids.contains(&eid_mixed.to_string()), "multi-ref entry with one denied ref must NOT leak");
+    assert!(!neigh_tl_ids.contains(&eid_email.to_string()), "'email' must NOT false-match ASCII node 'AI'");
+
+    // 2. P1 permit_source + multi-ref + P2 merged project_id resolution in list_open_commitments
+    for query_pid in ["proj-canon", "proj-old"] {
+        let comm = AppControlRegistry::execute_from_bridge_scoped(
+            &root,
+            "memoweave_kb_query",
+            &json!({ "action": "list_open_commitments", "project_id": query_pid, "status": "open" }),
+            &cfg_policy,
+        );
+        assert!(comm.ok, "list_open_commitments({query_pid}) failed: {:?}", comm.error);
+        let comm_ids: BTreeSet<String> = comm.result.unwrap()["commitments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            comm_ids.contains(&eid_ok.to_string()),
+            "merged project_id filter '{query_pid}' must resolve 'proj-old' -> 'proj-canon'"
+        );
+        assert!(!comm_ids.contains(&eid_secret.to_string()), "denied entry must be excluded");
+        assert!(!comm_ids.contains(&eid_mixed.to_string()), "mixed-ref entry must be excluded");
+    }
+
+    // 3. P1 get_daily_digest: filters timeline, filters voice_bookmarks (permit_source & allowlist), excludes merged-away active_nodes
+    let dig = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_daily_digest", "date": today, "days": 1 }),
+        &cfg_policy,
+    );
+    assert!(dig.ok, "get_daily_digest failed: {:?}", dig.error);
+    let dig_val = dig.result.unwrap();
+    let dig_tl_ids: BTreeSet<String> = dig_val["timeline_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(dig_tl_ids.contains(&eid_ok.to_string()));
+    assert!(!dig_tl_ids.contains(&eid_secret.to_string()));
+    assert!(!dig_tl_ids.contains(&eid_mixed.to_string()));
+
+    let dig_node_ids: BTreeSet<String> = dig_val["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(dig_node_ids.contains("proj-canon"), "canonical merged target must appear");
+    assert!(!dig_node_ids.contains("proj-old"), "merged-away duplicate node must NOT appear in active_nodes");
+
+    let dig_bm_ids: BTreeSet<String> = dig_val["voice_bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(dig_bm_ids.contains("bm-ok"), "permitted bookmark must appear");
+    assert!(!dig_bm_ids.contains("bm-secret"), "bookmark backed by denied source must NOT leak");
+
+    // Config B: strict allowed_source_ids allowlist also filters out unlinked pending bookmarks
+    let mut cfg_allowlist = root.build_app_control_retrieval_config();
+    cfg_allowlist.sources = producer_sources;
+    cfg_allowlist.allowed_source_ids = Some(BTreeSet::from([sr_ok.idempotency_key()]));
+    let dig_allow = AppControlRegistry::execute_from_bridge_scoped(
+        &root,
+        "memoweave_kb_query",
+        &json!({ "action": "get_daily_digest", "date": today, "days": 1 }),
+        &cfg_allowlist,
+    );
+    assert!(dig_allow.ok);
+    let allow_bm_ids: BTreeSet<String> = dig_allow.result.unwrap()["voice_bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(allow_bm_ids.contains("bm-ok"));
+    assert!(!allow_bm_ids.contains("bm-secret"));
+    assert!(!allow_bm_ids.contains("bm-pending"), "pending unlinked bookmark must be excluded under restricted allowlist");
+}

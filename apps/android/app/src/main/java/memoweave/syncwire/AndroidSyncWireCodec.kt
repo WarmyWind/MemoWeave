@@ -59,7 +59,7 @@ class SyncWireCodec(schemaText: String) {
             "source-manifest-v1", "control-before-content-v1", "durable-receipts-v1",
             "audio-core-v1", "receipt-state-v1", "primary-clock-v1",
             WORK_VIEW_FEATURE, TIMELINE_VIEW_FEATURE, MOBILE_CHAT_FEATURE, MOBILE_KB_FEATURE,
-            MOBILE_SCHEDULE_FEATURE, MOBILE_HOTWORDS_FEATURE, MOBILE_SPEAKER_CLAIM_FEATURE,
+            MOBILE_KB_DELTA_FEATURE, MOBILE_SCHEDULE_FEATURE, MOBILE_HOTWORDS_FEATURE, MOBILE_SPEAKER_CLAIM_FEATURE,
         )
         require(features.size <= 16 && features.all { feature ->
             feature in supported || (b.str("kind") == "control_applied" &&
@@ -337,11 +337,12 @@ class SyncWireCodec(schemaText: String) {
     private val scheduleJson = Json { ignoreUnknownKeys = false; encodeDefaults = false }
     private val schemaHasHotwords = schemaText.contains("\"mobile_hotwords_snapshot\"")
     private val schemaHasSpeakerClaim = schemaText.contains("\"mobile_speaker_claim_ack\"")
+    private val schemaHasKbDelta = schemaText.contains("\"mobile_kb_delta_snapshot\"")
     private val supportedFeatures = setOf(
         "source-manifest-v1", "control-before-content-v1", "durable-receipts-v1",
         "audio-core-v1", "receipt-state-v1", "primary-clock-v1",
         WORK_VIEW_FEATURE, TIMELINE_VIEW_FEATURE, MOBILE_CHAT_FEATURE, MOBILE_KB_FEATURE,
-        MOBILE_SCHEDULE_FEATURE, MOBILE_HOTWORDS_FEATURE, MOBILE_SPEAKER_CLAIM_FEATURE,
+        MOBILE_KB_DELTA_FEATURE, MOBILE_SCHEDULE_FEATURE, MOBILE_HOTWORDS_FEATURE, MOBILE_SPEAKER_CLAIM_FEATURE,
     )
     fun encodeMobileScheduleQuery(
         deviceId: String,
@@ -540,6 +541,69 @@ class SyncWireCodec(schemaText: String) {
             sessionId = m.str("session_id"),
             messageId = m.str("message_id"),
             ack = ack,
+        )
+    }
+
+    fun encodeMobileKbDeltaQuery(
+        deviceId: String,
+        messageId: String,
+        sessionId: String,
+        query: MobileKbDeltaQueryWire,
+        features: List<String>,
+    ): String {
+        require(MOBILE_KB_DELTA_FEATURE in features) { "missing $MOBILE_KB_DELTA_FEATURE" }
+        require(features.size <= 16 && features.all { it in supportedFeatures }) { "unsupported feature" }
+        validateMobileKbDeltaQuery(query)
+        val envelope = buildJsonObject {
+            put("body", buildJsonObject {
+                query.archive_mode?.let { put("archive_mode", it) }
+                query.date?.let { put("date", it) }
+                put("kind", "mobile_kb_delta_query")
+                query.known_cursor?.let { put("known_cursor", it) }
+                query.known_etag?.let { put("known_etag", it) }
+                query.month?.let { put("month", it) }
+                query.query?.let { put("query", it) }
+                put("request_id", query.request_id)
+            })
+            put("device_id", deviceId)
+            put("message_id", messageId)
+            put("required_features", JsonArray(features.map { JsonPrimitive(it) }))
+            put("schema_version", 1)
+            put("session_id", sessionId)
+        }
+        validateHotwordsEnvelopeFields(envelope)
+        if (schemaHasKbDelta) {
+            val errors = validator.errors(envelope)
+            require(errors.isEmpty()) { "schema validation failed: ${errors.joinToString("; ")}" }
+        }
+        return scheduleJson.encodeToString(JsonObject.serializer(), envelope)
+    }
+
+    fun decodeKbDeltaOrMessage(text: String): DecodedKbDeltaMessage {
+        require(text.toByteArray(Charsets.UTF_8).size <= 1024 * 1024)
+        val m = json.parseToJsonElement(text).jsonObject
+        val b = m.obj("body")
+        if (b.str("kind") != "mobile_kb_delta_snapshot") {
+            return DecodedKbDeltaMessage.Envelope(decode(text))
+        }
+        validateHotwordsEnvelopeFields(m)
+        val features = m.arr("required_features").map { it.jsonPrimitive.content }
+        require(features.size <= 16 && MOBILE_KB_DELTA_FEATURE in features && features.all { it in supportedFeatures }) {
+            "missing or unsupported kb delta feature"
+        }
+        validateMobileKbDeltaSnapshotBody(b)
+        val normalizedBody = normalizeSnapshotAsOf(b)
+        if (schemaHasKbDelta) {
+            val schemaEnvelope = JsonObject(m.toMutableMap().apply { put("body", normalizedBody) })
+            val errors = validator.errors(schemaEnvelope)
+            require(errors.isEmpty()) { "schema validation failed: ${errors.joinToString("; ")}" }
+        }
+        val snap = scheduleJson.decodeFromJsonElement(MobileKbDeltaSnapshotWire.serializer(), normalizedBody)
+        return DecodedKbDeltaMessage.DeltaSnapshot(
+            deviceId = m.str("device_id"),
+            sessionId = m.str("session_id"),
+            messageId = m.str("message_id"),
+            snapshot = snap,
         )
     }
 }

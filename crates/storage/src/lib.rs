@@ -17,7 +17,10 @@ pub use snapshots::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 pub use writer::*;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -190,12 +193,62 @@ impl MigrationRegistry {
     }
 }
 
+/// Default writer SQLite page cache (8 MiB) — cuts SQLCipher AES page decryptions
+/// on hot B-tree and FTS5 paths while keeping Windows working-set lock pressure moderate.
+const WRITER_CACHE_SIZE_KIB: i64 = -8_192;
+/// Default pooled reader SQLite page cache (4 MiB per idle reader connection).
+const READER_CACHE_SIZE_KIB: i64 = -4_096;
+/// Bounded LRU prepared-statement cache capacity per connection.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+/// WAL auto-checkpoint threshold in 4 KiB pages (~4 MiB).
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 1_000;
+/// Cap retained WAL file size after checkpoints (~32 MiB).
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
+/// Trigger an opportunistic non-blocking passive checkpoint every N commits
+/// when WAL exceeds 8 MiB and no interactive writers are waiting.
+const PASSIVE_CHECKPOINT_COMMIT_INTERVAL: u64 = 128;
+const PASSIVE_CHECKPOINT_WAL_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct PriorityState {
+    interactive_waiters: usize,
+    consecutive_interactive: usize,
+}
+
+#[derive(Default)]
+struct TelemetryCounters {
+    interactive_commits: AtomicU64,
+    background_commits: AtomicU64,
+    background_yields: AtomicU64,
+    passive_checkpoints: AtomicU64,
+    commits_since_checkpoint: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteTelemetry {
+    pub interactive_commits: u64,
+    pub background_commits: u64,
+    pub background_yields: u64,
+    pub passive_checkpoints: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalCheckpointStatus {
+    pub busy: bool,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
 struct Shared {
     path: PathBuf,
     key: DatabaseKey,
     connection: Mutex<Connection>,
     owners: BTreeMap<String, String>,
     readers: Mutex<ReadPool>,
+    priority_state: Mutex<PriorityState>,
+    priority_cv: Condvar,
+    interactive_waiters_hint: AtomicUsize,
+    telemetry: TelemetryCounters,
 }
 #[derive(Default)]
 struct ReadPool {
@@ -239,7 +292,8 @@ impl ReadContext<'_> {
         params: impl rusqlite::Params,
         map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        self.connection.query_row(sql, params, map)
+        let mut stmt = self.connection.prepare_cached(sql)?;
+        stmt.query_row(params, map)
     }
     pub fn query_map<T>(
         &self,
@@ -247,10 +301,9 @@ impl ReadContext<'_> {
         params: impl rusqlite::Params,
         map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<Vec<T>> {
-        self.connection
-            .prepare(sql)?
-            .query_map(params, map)?
-            .collect()
+        let mut stmt = self.connection.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, map)?;
+        rows.collect()
     }
 }
 
@@ -273,6 +326,19 @@ fn connect(path: &Path, key: &DatabaseKey, readonly: bool) -> Result<Connection>
     })?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Keep temporary B-trees/sorts in RAM and size page cache for SQLCipher decryption reuse.
+    // Never set `mmap_size`, which is unsupported under SQLCipher.
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(
+        None,
+        "cache_size",
+        if readonly {
+            READER_CACHE_SIZE_KIB
+        } else {
+            WRITER_CACHE_SIZE_KIB
+        },
+    );
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     if readonly {
         conn.pragma_update(None, "query_only", true)?;
     }
@@ -289,6 +355,8 @@ impl Storage {
         let mut connection = connect(path.as_ref(), &key, false)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        let _ = connection.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES);
+        let _ = connection.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES);
         migrations.apply(&mut connection)?;
         Ok(Self {
             shared: Arc::new(Shared {
@@ -301,7 +369,57 @@ impl Storage {
                     .map(|(table, owner)| (table.to_string(), owner.to_string()))
                     .collect(),
                 readers: Mutex::new(ReadPool::default()),
+                priority_state: Mutex::new(PriorityState::default()),
+                priority_cv: Condvar::new(),
+                interactive_waiters_hint: AtomicUsize::new(0),
+                telemetry: TelemetryCounters::default(),
             }),
+        })
+    }
+    pub fn write_telemetry(&self) -> WriteTelemetry {
+        WriteTelemetry {
+            interactive_commits: self
+                .shared
+                .telemetry
+                .interactive_commits
+                .load(Ordering::Relaxed),
+            background_commits: self
+                .shared
+                .telemetry
+                .background_commits
+                .load(Ordering::Relaxed),
+            background_yields: self
+                .shared
+                .telemetry
+                .background_yields
+                .load(Ordering::Relaxed),
+            passive_checkpoints: self
+                .shared
+                .telemetry
+                .passive_checkpoints
+                .load(Ordering::Relaxed),
+        }
+    }
+    /// Non-blocking `PASSIVE` WAL checkpoint that folds committed WAL pages back
+    /// into the main database without waiting on active readers.
+    pub fn passive_checkpoint(&self) -> Result<WalCheckpointStatus> {
+        let conn = self
+            .shared
+            .connection
+            .lock()
+            .map_err(|_| StorageError::WriterUnavailable)?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        self.shared
+            .telemetry
+            .passive_checkpoints
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(WalCheckpointStatus {
+            busy: busy != 0,
+            log_frames,
+            checkpointed_frames,
         })
     }
     pub fn read_view(&self) -> ReadView {

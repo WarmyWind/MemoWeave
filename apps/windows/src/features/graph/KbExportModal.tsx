@@ -22,7 +22,9 @@ interface Props {
 
 export function KbExportModal({ open, projects, visualExportData = null, onClose, onImported }: Props) {
   const [tab, setTab] = useState<'single' | 'vault' | 'visual'>('single');
-  const [visualDark, setVisualDark] = useState(false);
+  const [visualDark, setVisualDark] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.documentElement.dataset.appearanceMode === 'dark',
+  );
   const [visualTitle, setVisualTitle] = useState('织记 MemoWeave · 知识图谱');
   const [visualBusy, setVisualBusy] = useState(false);
   const [scope, setScope] = useState<'all' | 'graph' | 'timeline' | 'project'>('all');
@@ -40,7 +42,11 @@ export function KbExportModal({ open, projects, visualExportData = null, onClose
 
   useEffect(() => {
     if (!open) return;
+    if (typeof document !== 'undefined') {
+      setVisualDark(document.documentElement.dataset.appearanceMode === 'dark');
+    }
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();

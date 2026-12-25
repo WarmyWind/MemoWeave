@@ -30,17 +30,44 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
  return <section className="onboarding-shell" aria-label="首次使用引导">
   <div className="onboarding-scroll" ref={scrollHost}>
    <div className="onboarding">
-    {step===null?<div className="onboarding-welcome">
-     <div className="onboarding-emblem" aria-hidden="true">
-      <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round"><path d="m7 4 20 20M4 9l19 19M4 18l10 10M18 4l10 10M25 4 5 24M28 9 9 28M28 18 18 28M14 4 4 14"/></svg>
+    {step===null?<div className="onboarding-welcome" data-testid="onboarding-welcome-card">
+     <div className="onboarding-welcome-head">
+      <div className="onboarding-emblem" aria-hidden="true">
+       <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round"><path d="m7 4 20 20M4 9l19 19M4 18l10 10M18 4l10 10M25 4 5 24M28 9 9 28M28 18 18 28M14 4 4 14"/></svg>
+      </div>
+      <div>
+       <span className="eyebrow">欢迎使用织记</span>
+       <h2>把每天的语音、窗口与文档，编织成可追溯的工作记忆</h2>
+      </div>
      </div>
-     <span className="eyebrow">欢迎使用织记</span>
-     <h2>从你的工作背景开始</h2>
-     <p>用四个简短步骤了解模型连接、本地工作记忆和日常操作。可随时跳过，或稍后在设置中重新查看。</p>
-     <p className="muted">浏览引导不会自动开启采集、导入资料或发送数据，所有权限均由你明确决定。</p>
+     <p className="onboarding-welcome-lead">用四个简短步骤完成模型连接、本地记忆开启与日常操作熟悉；每项权限都由你按需决定，可随时跳过或在设置中重新查看。</p>
+     <div className="onboarding-pillars" aria-label="核心特性">
+      <div className="onboarding-pillar">
+       <span className="onboarding-pillar-icon"><Lock size={15} strokeWidth={1.85} aria-hidden="true"/></span>
+       <div>
+        <strong>本地隐私优先</strong>
+        <small>全部工作记录加密保存在你的电脑本机，默认不自动上传。</small>
+       </div>
+      </div>
+      <div className="onboarding-pillar">
+       <span className="onboarding-pillar-icon"><Clock size={15} strokeWidth={1.85} aria-hidden="true"/></span>
+       <div>
+        <strong>多源脉络自动沉淀</strong>
+        <small>离线语音转录、工作窗口观察与本地文件夹导入按真实业务日期归档。</small>
+       </div>
+      </div>
+      <div className="onboarding-pillar">
+       <span className="onboarding-pillar-icon"><Share2 size={15} strokeWidth={1.85} aria-hidden="true"/></span>
+       <div>
+        <strong>知识图谱与有据问答</strong>
+        <small>串联项目、人物与关键决策，每条回答均可回溯到原始出处。</small>
+       </div>
+      </div>
+     </div>
+     <p className="onboarding-welcome-note"><ShieldCheck size={14} strokeWidth={1.9} aria-hidden="true"/><span>浏览引导不会自动开启麦克风、窗口观察或上传任何文件。</span></p>
      <div className="onboarding-actions">
-      <button type="button" className="btn-primary" disabled={guide.busy} onClick={()=>void guide.start()}>开始使用引导</button>
-      <button type="button" className="btn-ghost" disabled={guide.busy} onClick={()=>void guide.skipAll()}>先跳过，直接进入</button>
+      <button type="button" className="btn-primary" disabled={guide.busy} onClick={()=>void guide.start()}>开始 4 步引导</button>
+      <button type="button" className="btn-secondary" disabled={guide.busy} onClick={()=>void guide.skipAll()}>先跳过，直接进入工作台</button>
      </div>
     </div>:<>
      <nav className="onboarding-steps" aria-label="引导步骤">{titles.map((title,i)=><button type="button" key={title} aria-current={step===i?'step':undefined} disabled={guide.busy} onClick={()=>void guide.visit(i as 0|1|2|3)}>

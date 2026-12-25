@@ -41,5 +41,32 @@ class ThemeContrastTest {
         assertTrue("Light weave accent CR on surface must be >= 3.5, was $lightWeaveCr", lightWeaveCr >= 3.5)
         val darkWeaveCr = ThemeContrast.contrastRatio(DarkMemoWeavePalette.weave, DarkMemoWeavePalette.surface)
         assertTrue("Dark weave accent CR on obsidian surface must be >= 8.0, was $darkWeaveCr", darkWeaveCr >= 8.0)
+
+        // Semantic calm amber, green, brand, and secondary text pairs in both Light Pearl & Dark Obsidian (>= 4.5:1 AA)
+        for ((name, palette) in listOf("Light" to LightMemoWeavePalette, "Dark" to DarkMemoWeavePalette)) {
+            val primaryTextCr = ThemeContrast.contrastRatio(palette.textPrimary, palette.surface)
+            assertTrue("$name textPrimary on surface >= 7.0, was $primaryTextCr", primaryTextCr >= 7.0)
+
+            val secondaryTextCr = ThemeContrast.contrastRatio(palette.textSecondary, palette.surface)
+            assertTrue("$name textSecondary on surface >= 4.5, was $secondaryTextCr", secondaryTextCr >= 4.5)
+
+            val amberBannerCr = ThemeContrast.contrastRatio(palette.amberText, palette.amberSurface)
+            assertTrue("$name amberText on amberSurface >= 4.5, was $amberBannerCr", amberBannerCr >= 4.5)
+
+            val greenBadgeCr = ThemeContrast.contrastRatio(palette.green, palette.greenSurface)
+            assertTrue("$name green on greenSurface >= 4.5, was $greenBadgeCr", greenBadgeCr >= 4.5)
+
+            val brandChipCr = ThemeContrast.contrastRatio(palette.brandDark, palette.brandSoft)
+            assertTrue("$name brandDark on brandSoft >= 4.5, was $brandChipCr", brandChipCr >= 4.5)
+
+            val indigoChipCr = ThemeContrast.contrastRatio(palette.indigo, palette.indigoSoft)
+            assertTrue("$name indigo on indigoSoft >= 4.5, was $indigoChipCr", indigoChipCr >= 4.5)
+
+            val violetChipCr = ThemeContrast.contrastRatio(palette.violet, palette.violetSoft)
+            assertTrue("$name violet on violetSoft >= 4.5, was $violetChipCr", violetChipCr >= 4.5)
+
+            val cyanChipCr = ThemeContrast.contrastRatio(palette.cyan, palette.cyanSoft)
+            assertTrue("$name cyan on cyanSoft >= 4.5, was $cyanChipCr", cyanChipCr >= 4.5)
+        }
     }
 }

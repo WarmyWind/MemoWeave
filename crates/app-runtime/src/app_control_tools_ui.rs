@@ -7,6 +7,7 @@ use crate::{
 use memoweave_desktop::{
     UI_FONT_SIZE_MAX_PX, UI_FONT_SIZE_MIN_PX, UiError, error, normalize_ui_hex_color,
 };
+use memoweave_policy::Stage;
 use serde_json::{Value, json};
 
 /// Exact canonical `settingsTargets` keys from `apps/windows/src/features/settings/settingsMeta.tsx`.
@@ -189,6 +190,12 @@ fn topics_empty(_args: &Value) -> &'static [&'static str] {
 }
 
 fn exec_export_knowledge(root: &DesktopRoot, args: &Value) -> Result<Value, UiError> {
+    if !root.profile().memory_allowed(Stage::QueryDisplay) {
+        return Err(error(
+            "memory_disabled",
+            "本机工作记忆当前未开启，无法导出知识库或时间线档案。",
+        ));
+    }
     let req: ScopedExportRequest = serde_json::from_value(args.clone())
         .map_err(|_| error("invalid_arguments", "导出参数格式无效。"))?;
     let res = root.export_scoped_knowledge(&req)?;

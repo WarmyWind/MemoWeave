@@ -1,0 +1,65 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://memoweave.local/specs/sync/mobile-kb-delta-v1.schema.json",
+  "title": "MobileKbDeltaV1",
+  "description": "Backward-compatible incremental / ETag-negotiated Knowledge Base sync payloads (mobile-kb-delta-v1). Supports not_modified, delta, and full modes with canonical SHA-256 ETag verification.",
+  "definitions": {
+    "MobileKbDeltaMode": {
+      "type": "string",
+      "enum": ["full", "delta", "not_modified"]
+    },
+    "MobileKbDeltaQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "request_id"],
+      "properties": {
+        "kind": { "const": "mobile_kb_delta_query" },
+        "request_id": { "type": "string", "format": "uuid" },
+        "month": { "type": ["string", "null"], "minLength": 7, "maxLength": 7 },
+        "date": { "type": ["string", "null"], "minLength": 10, "maxLength": 10 },
+        "query": { "type": ["string", "null"], "maxLength": 512 },
+        "archive_mode": { "type": ["string", "null"], "enum": ["active", "archived", "all", null] },
+        "known_etag": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+        "known_cursor": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "MobileKbDeltaSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "request_id",
+        "profile_id",
+        "as_of",
+        "mode",
+        "etag",
+        "cursor",
+        "archived_count",
+        "duplicate_suggestions_count"
+      ],
+      "properties": {
+        "kind": { "const": "mobile_kb_delta_snapshot" },
+        "request_id": { "type": "string", "format": "uuid" },
+        "profile_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "as_of": { "type": "object" },
+        "mode": { "$ref": "#/definitions/MobileKbDeltaMode" },
+        "etag": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "base_etag": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+        "cursor": { "type": "integer", "minimum": 0 },
+        "active_dates": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 10, "maxLength": 10 } },
+        "upserted_nodes": { "type": "array", "maxItems": 250 },
+        "removed_node_ids": { "type": "array", "maxItems": 250, "items": { "type": "string", "minLength": 1, "maxLength": 256 } },
+        "upserted_edges": { "type": "array", "maxItems": 500 },
+        "removed_edge_ids": { "type": "array", "maxItems": 500, "items": { "type": "string", "minLength": 1, "maxLength": 256 } },
+        "upserted_timeline": { "type": "array", "maxItems": 120 },
+        "removed_timeline_ids": { "type": "array", "maxItems": 120, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+        "archived_count": { "type": "integer", "minimum": 0 },
+        "duplicate_suggestions_count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/definitions/MobileKbDeltaQuery" },
+    { "$ref": "#/definitions/MobileKbDeltaSnapshot" }
+  ]
+}

@@ -17,7 +17,13 @@ import threading
 import time
 
 from agy_acp import _extract_json_object, _is_memoweave_acp_name
-from codex_appserver import ProtocolFailure, is_rate_limit_text, sanitize_error_detail
+from codex_appserver import (
+    ProtocolFailure,
+    is_rate_limit_text,
+    sanitize_error_detail,
+    summarize_memoweave_tool_call,
+    summarize_memoweave_tool_output,
+)
 from process_job import JobProcess, child_environment
 
 BACKEND_ID = 'installed-pi-rpc-v1'
@@ -388,6 +394,9 @@ def _compact_arg_val(val, limit=140):
 
 def _summarize_pi_tool(tool_id, name, args, status, cwd_label=None):
     kind = str(name or 'tool')
+    mw_summary = summarize_memoweave_tool_call(kind, args, None)
+    if mw_summary:
+        return {'id': str(tool_id or ''), 'kind': kind, 'summary': mw_summary[:280], 'status': status}
     if isinstance(args, str):
         try:
             args = json.loads(args)
@@ -978,8 +987,8 @@ class PiRpcServer:
                         raise ProtocolFailure('unexpected_native_item')
                 status = 'failed' if msg.get('isError') else 'completed'
                 res_obj = msg.get('result')
-                res_brief = ''
-                if isinstance(res_obj, dict):
+                res_brief = summarize_memoweave_tool_output(res_obj)
+                if not res_brief and isinstance(res_obj, dict):
                     content = res_obj.get('content')
                     if isinstance(content, list):
                         joined = '\n'.join(str(c.get('text') or '') for c in content if isinstance(c, dict)).strip()

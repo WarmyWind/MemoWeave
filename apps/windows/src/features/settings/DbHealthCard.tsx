@@ -45,14 +45,14 @@ export function DbHealthCard({
   const ok = health ? health.integrity_ok : true;
 
   return (
-    <div className="bkp-card" aria-label="SQLite 数据库健康与维护">
+    <div className="bkp-card" aria-label="本机资料库健康与维护">
       <div className="bkp-card-head">
         <div className="bkp-card-title-group">
           <strong className="bkp-card-title">
             <Activity size={14} aria-hidden="true" />
-            SQLite 数据库健康与维护
+            本机资料库健康与维护
           </strong>
-          <small>实时监控主库与 WAL 日志体积，随时执行完整性校验与安全 Checkpoint 整理。</small>
+          <small>实时查看本机资料库与增量缓存体积，随时执行完整性巡检与安全空间整理。</small>
         </div>
         <div className="bkp-head-right">
           {health && (
@@ -76,11 +76,11 @@ export function DbHealthCard({
         <>
           <div className="bkp-metrics-grid">
             <div className="bkp-metric">
-              <span>主库大小 (main.db)</span>
+              <span>主资料库体积</span>
               <strong>{formatByteSize(health.db_bytes)}</strong>
             </div>
             <div className="bkp-metric">
-              <span>WAL 日志大小</span>
+              <span>增量日志体积</span>
               <strong>{formatByteSize(health.wal_bytes)}</strong>
             </div>
             <div className="bkp-metric">

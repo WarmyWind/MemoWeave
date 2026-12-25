@@ -2440,4 +2440,23 @@ mod tests {
             "late responder after close() must never leak into lan_discovery slot"
         );
     }
+
+    #[test]
+    fn desktop_lan_discovery_advertises_delta_feature_and_active_ttl_matches_android() {
+        let info = LanDiscoveryInfo::with_default_features(
+            "desktop-device-test".into(),
+            "MemoWeave-PC".into(),
+            37277,
+        );
+        assert!(
+            info.features
+                .iter()
+                .any(|f| f == memoweave_sync::mobile_kb::MOBILE_KB_DELTA_FEATURE),
+            "Desktop LAN discovery must advertise mobile-kb-delta-v1"
+        );
+        // Must remain comfortably above Android's normal (15s) and conservative low-battery (28s)
+        // active-recording heartbeat intervals so Desktop's active indicator never flickers.
+        assert_eq!(ACTIVE_RECEIPT_TTL_MS, 40_000);
+        assert!(ACTIVE_RECEIPT_TTL_MS > 28_000);
+    }
 }

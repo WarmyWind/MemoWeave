@@ -248,7 +248,7 @@ export function AppUpdaterCard({
           </strong>
           <small>
             当前版本 v{shownVersion} · 官方仓库 {OFFICIAL_GITHUB_REPO}（{updateChannel || 'stable'}）
-            {updaterConfigured ? ' · Ed25519 公钥已配置' : ''} · 上次检查：{formatLastChecked(lastCheckedAtMs)}
+            {updaterConfigured ? ' · 安全签名校验已就绪' : ''} · 上次检查：{formatLastChecked(lastCheckedAtMs)}
           </small>
         </div>
         <div className="bkp-head-right">
@@ -436,7 +436,20 @@ export function AppUpdaterCard({
         </div>
       )}
 
-      {error && <p className="bkp-inline-err" role="alert">{error}</p>}
+      {error && (
+        <div className="rdist-inline-err-row" role="alert">
+          <p className="bkp-inline-err">{error}</p>
+          <button
+            type="button"
+            className="btn-secondary rdist-retry-btn"
+            disabled={!connected || checking || installing}
+            onClick={() => void handleCheck()}
+          >
+            <RefreshCw size={12} aria-hidden="true" />
+            <span>重新检查</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

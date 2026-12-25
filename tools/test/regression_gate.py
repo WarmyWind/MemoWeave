@@ -6,9 +6,10 @@ Usage:
 """
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
-import py_compile
 import re
 import subprocess
 import sys
@@ -38,9 +39,12 @@ def _run_cmd(
     require_rust_tests: bool = False,
 ) -> dict:
     started = time.perf_counter()
+    env = dict(os.environ)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
     proc = subprocess.run(
         cmd,
         cwd=str(cwd),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -87,21 +91,35 @@ def _run_cmd(
 
 def _check_py_compile() -> dict:
     started = time.perf_counter()
-    files = sorted((ROOT / 'workers/execution').glob('*.py'))
+    files = sorted((ROOT / 'workers/execution').glob('*.py')) + [
+        ROOT / 'workers/import/worker.py',
+        ROOT / 'workers/import/broker.py',
+        ROOT / 'tools/release/sign_update_manifest.py',
+        ROOT / 'tools/release/generate_release_feed.py',
+        ROOT / 'tools/release/publish_github_release.py',
+        ROOT / 'tools/release/build_component_manifest.py',
+        ROOT / 'tools/test/regression_gate.py',
+    ]
     errors = []
+    checked = 0
     for f in files:
+        if not f.is_file():
+            errors.append(f'Missing Python module: {f.relative_to(ROOT)}')
+            continue
         try:
-            py_compile.compile(str(f), doraise=True)
+            # Compile in-memory via compile() so ZERO .pyc bytecode files are written.
+            compile(f.read_text(encoding='utf-8'), str(f), 'exec')
+            checked += 1
         except Exception as exc:
-            errors.append(f'{f.name}: {exc}')
+            errors.append(f'{f.relative_to(ROOT)}: {exc}')
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     return {
         'name': 'python_workers_py_compile',
         'passed': not errors,
         'returncode': 0 if not errors else 1,
         'duration_ms': elapsed_ms,
-        'command': f'py_compile workers/execution/*.py ({len(files)} files)',
-        'tail': f'Compiled {len(files)} files cleanly.' if not errors else '\n'.join(errors),
+        'command': f'in-memory syntax check across workers & release scripts ({checked} files, 0 .pyc)',
+        'tail': f'Syntax-checked {checked} files cleanly with zero .pyc output.' if not errors else '\n'.join(errors),
     }
 
 
@@ -137,27 +155,68 @@ def _check_security_and_compliance() -> dict:
                 issues.append('Private signing key leaked in packaging/windows-updater.json')
         except Exception as exc:
             issues.append(f'Invalid packaging/windows-updater.json: {exc}')
-    # 3. Core ingestion schema JSON valid & AI AppControl normative contract present
+    # 3. Core ingestion schema JSON valid, workspace checksum pins synchronized, & AI AppControl contract present
     for rel in ('specs/ingestion/import-runtime.json', 'packaging/windows-workers.json'):
         p = ROOT / rel
         if not p.is_file():
             issues.append(f'Missing required schema/pin file: {rel}')
         else:
             try:
-                json.loads(p.read_text(encoding='utf-8-sig'))
+                parsed = json.loads(p.read_text(encoding='utf-8-sig'))
+                if rel == 'specs/ingestion/import-runtime.json':
+                    for entry in parsed.get('files', []):
+                        if entry.get('root') == 'workspace':
+                            fp = ROOT / entry['path']
+                            if not fp.is_file():
+                                issues.append(f'import-runtime.json missing workspace file: {entry["path"]}')
+                            else:
+                                raw = fp.read_bytes()
+                                actual_sha = hashlib.sha256(raw).hexdigest()
+                                if len(raw) != entry.get('bytes') or actual_sha != entry.get('sha256'):
+                                    issues.append(
+                                        f'import-runtime.json checksum mismatch for {entry["path"]}: '
+                                        f'expected ({entry.get("bytes")}, {entry.get("sha256")}), '
+                                        f'actual ({len(raw)}, {actual_sha})'
+                                    )
             except Exception as exc:
                 issues.append(f'Invalid JSON in {rel}: {exc}')
     contract_doc = ROOT / 'docs/AI_APP_CONTROL_CONTRACT.md'
     if not contract_doc.is_file() or contract_doc.stat().st_size < 512:
         issues.append('Missing or empty docs/AI_APP_CONTROL_CONTRACT.md')
-    # 3b. Release workflow must keep Cargo dependency resolution locked
+    else:
+        ctext = contract_doc.read_text(encoding='utf-8', errors='replace')
+        for tool_name in (
+            'memoweave_ui_preferences',
+            'memoweave_export_knowledge',
+            'memoweave_kb_query',
+            'memoweave_kb_manage',
+            'memoweave_tasks_and_notices',
+            'memoweave_capture_and_perception',
+            'memoweave_app_settings',
+            'memoweave_agent_and_models',
+            'memoweave_phone_sync',
+            'memoweave_workspace_navigate',
+        ):
+            if tool_name not in ctext:
+                issues.append(f'docs/AI_APP_CONTROL_CONTRACT.md missing canonical tool {tool_name}')
+    # 3b. Release & CI workflows must keep Cargo dependency resolution locked & Python bytecode disabled
     release_yml = ROOT / '.github/workflows/release.yml'
     if release_yml.is_file():
         rel_txt = release_yml.read_text(encoding='utf-8', errors='replace')
         for idx, ln in enumerate(rel_txt.splitlines(), 1):
             if 'cargo build --release' in ln and '--locked' not in ln:
                 issues.append(f'.github/workflows/release.yml:{idx} runs cargo build --release without --locked')
-    # 4. Release signing CLI syntax & deterministic component manifest check
+    ci_yml = ROOT / '.github/workflows/ci.yml'
+    if ci_yml.is_file():
+        ci_txt = ci_yml.read_text(encoding='utf-8', errors='replace')
+        if 'PYTHONDONTWRITEBYTECODE' not in ci_txt:
+            issues.append('.github/workflows/ci.yml missing PYTHONDONTWRITEBYTECODE=1 guard')
+        if 'timeout-minutes:' not in ci_txt:
+            issues.append('.github/workflows/ci.yml missing timeout-minutes job guards')
+        for idx, ln in enumerate(ci_txt.splitlines(), 1):
+            if re.search(r'\bcargo\s+(check|test|metadata|build)\b', ln) and '--locked' not in ln:
+                issues.append(f'.github/workflows/ci.yml:{idx} runs cargo without --locked')
+    # 4. Release signing CLI syntax (zero .pyc) & deterministic component manifest check
     for rel_script in (
         'tools/release/sign_update_manifest.py',
         'tools/release/generate_release_feed.py',
@@ -167,7 +226,7 @@ def _check_security_and_compliance() -> dict:
             issues.append(f'Missing {rel_script}')
         else:
             try:
-                py_compile.compile(str(script_path), doraise=True)
+                compile(script_path.read_text(encoding='utf-8'), str(script_path), 'exec')
             except Exception as exc:
                 issues.append(f'{script_path.name} compile failed: {exc}')
     sys.path.insert(0, str(ROOT / 'tools/release'))
@@ -193,14 +252,25 @@ def _check_security_and_compliance() -> dict:
     }
 
 
-def _cargo_cmd(*cargo_args: str) -> list[str]:
-    return [_python_exe(), str(RUN_PY), 'cargo', *cargo_args]
+def _cargo_cmd(*cargo_args: str, target_dir: str | None = None, jobs: int | None = None) -> list[str]:
+    args = list(cargo_args)
+    if args and args[0] in ('check', 'test', 'build'):
+        extra = []
+        if jobs is not None and jobs > 0:
+            extra.extend(['-j', str(jobs)])
+        if target_dir:
+            extra.extend(['--target-dir', target_dir])
+        args = [args[0], *extra, *args[1:]]
+    return [_python_exe(), '-B', str(RUN_PY), 'cargo', *args]
 
 
 def _workspace_packages() -> list[str]:
+    env = dict(os.environ)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
     proc = subprocess.run(
         _cargo_cmd('metadata', '--locked', '--no-deps', '--format-version', '1'),
         cwd=str(ROOT),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -215,25 +285,27 @@ def _workspace_packages() -> list[str]:
     return sorted(pkg['name'] for pkg in data.get('packages', []))
 
 
-def build_plan(full: bool) -> list[tuple[str, object]]:
+def build_plan(full: bool, target_dir: str | None = None, jobs: int | None = None) -> list[tuple[str, object]]:
     py = _python_exe()
     node = _node_exe()
     test_mjs = [str(p) for p in sorted((ROOT / 'apps/windows/tests').glob('*.test.mjs'))]
     tsc_js = str(ROOT / 'apps/windows/node_modules/typescript/bin/tsc')
+    has_private_eval_fixture = (ROOT / 'evals/modules/AGT/evidence/work-validation/originals/settings-search.md').is_file()
+    check_targets = ('--tests',) if has_private_eval_fixture else ('--lib', '--bins')
 
     steps: list[tuple[str, object]] = [
         ('python_workers_py_compile', _check_py_compile),
         ('python_workers_unittest', lambda: _run_cmd(
             'python_workers_unittest',
-            [py, '-m', 'unittest', 'discover', '-s', 'workers/execution/tests', '-v'],
+            [py, '-B', '-m', 'unittest', 'discover', '-s', 'workers/execution/tests', '-v'],
         )),
         ('python_release_feed_unittest', lambda: _run_cmd(
             'python_release_feed_unittest',
-            [py, '-m', 'unittest', 'discover', '-s', 'tools/test', '-p', 'test_release_feed.py', '-v'],
+            [py, '-B', '-m', 'unittest', 'discover', '-s', 'tools/test', '-p', 'test_release_feed.py', '-v'],
         )),
         ('python_import_worker_gaps_unittest', lambda: _run_cmd(
             'python_import_worker_gaps_unittest',
-            [py, '-m', 'unittest', 'discover', '-s', 'tools/test', '-p', 'test_import_worker_gaps.py', '-v'],
+            [py, '-B', '-m', 'unittest', 'discover', '-s', 'tools/test', '-p', 'test_import_worker_gaps.py', '-v'],
         )),
         ('cargo_lock_metadata', lambda: _run_cmd(
             'cargo_lock_metadata',
@@ -241,7 +313,7 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
         )),
         ('cargo_check_workspace', lambda: _run_cmd(
             'cargo_check_workspace',
-            _cargo_cmd('check', '--locked', '--workspace', '--tests'),
+            _cargo_cmd('check', '--locked', '--workspace', *check_targets, target_dir=target_dir, jobs=jobs),
         )),
     ]
 
@@ -251,13 +323,13 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
                 continue
             steps.append((f'rust_{crate}', lambda c=crate: _run_cmd(
                 f'rust_{c}',
-                _cargo_cmd('test', '--locked', '-p', c),
+                _cargo_cmd('test', '--locked', '-p', c, target_dir=target_dir, jobs=jobs),
                 require_rust_tests=True,
             )))
         for integ in ('artifact_handoff', 'phone_sync', 'work_registry', 'global_control'):
             steps.append((f'rust_app_runtime_{integ}', lambda t=integ: _run_cmd(
                 f'rust_app_runtime_{t}',
-                _cargo_cmd('test', '--locked', '-p', 'memoweave-app-runtime', '--test', t),
+                _cargo_cmd('test', '--locked', '-p', 'memoweave-app-runtime', '--test', t, target_dir=target_dir, jobs=jobs),
                 require_rust_tests=True,
             )))
         steps.append(('rust_app_runtime_all_lib_tests', lambda: _run_cmd(
@@ -266,6 +338,9 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
                 'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
                 '--skip', 'r33_realistic_50_query_multiturn_longdoc_neural_eval',
                 '--skip', 'r69_eval_hard_adversarial_retrieval_suite',
+                '--skip', 'r70_eval_hard_20dim_flagship_adversarial_suite',
+                target_dir=target_dir,
+                jobs=jobs,
             ),
             require_rust_tests=True,
         )))
@@ -274,6 +349,8 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
             _cargo_cmd(
                 'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
                 'r33_realistic_50_query_multiturn_longdoc_neural_eval', '--nocapture',
+                target_dir=target_dir,
+                jobs=jobs,
             ),
             require_rust_tests=True,
         )))
@@ -282,13 +359,25 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
             _cargo_cmd(
                 'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
                 'r69_eval_hard_adversarial_retrieval_suite', '--nocapture',
+                target_dir=target_dir,
+                jobs=jobs,
+            ),
+            require_rust_tests=True,
+        )))
+        steps.append(('rust_kb_eval_hard_20dim', lambda: _run_cmd(
+            'rust_kb_eval_hard_20dim',
+            _cargo_cmd(
+                'test', '--locked', '-p', 'memoweave-app-runtime', '--lib', '--',
+                'r70_eval_hard_20dim_flagship_adversarial_suite', '--nocapture',
+                target_dir=target_dir,
+                jobs=jobs,
             ),
             require_rust_tests=True,
         )))
     else:
         steps.append(('rust_storage_new', lambda: _run_cmd(
             'rust_storage_new',
-            _cargo_cmd('test', '--locked', '-p', 'memoweave-storage', '--lib', '--', 'sqlite_health'),
+            _cargo_cmd('test', '--locked', '-p', 'memoweave-storage', '--lib', '--', 'sqlite_health', target_dir=target_dir, jobs=jobs),
             require_rust_tests=True,
         )))
         steps.append(('rust_app_runtime_quick', lambda: _run_cmd(
@@ -298,6 +387,10 @@ def build_plan(full: bool) -> list[tuple[str, object]]:
                 'hotword_corrector', 'r31_02', 'backup_recovery',
                 'runtime_distribution', 'app_updater', 'installed_worker_runtime',
                 'r44_02', 'ui_preferences', 'app_control_coverage_tests',
+                'local_mcp_server',
+                'r70_bridge_enforces_rfc7235_bearer_runonly_tool_scope_health_and_screen_ocr_fusion',
+                target_dir=target_dir,
+                jobs=jobs,
             ),
             require_rust_tests=True,
         )))
@@ -322,12 +415,14 @@ def main() -> int:
     mode.add_argument('--quick', action='store_true', help='Run fast zero-API smoke gate')
     mode.add_argument('--full', action='store_true', help='Run full zero-API regression gate')
     parser.add_argument('--json-out', type=Path, default=None, help='Write structured JSON summary')
+    parser.add_argument('--target-dir', type=str, default=None, help='Optional isolated Cargo target directory')
+    parser.add_argument('--jobs', type=int, default=None, help='Optional Cargo parallel jobs (-j)')
     args = parser.parse_args()
     full = args.full or not args.quick
 
     started = time.perf_counter()
     results = []
-    for name, fn in build_plan(full):
+    for name, fn in build_plan(full, target_dir=args.target_dir, jobs=args.jobs):
         print(f'[gate] running {name} ...', flush=True)
         res = fn()
         status = 'PASS' if res['passed'] else 'FAIL'

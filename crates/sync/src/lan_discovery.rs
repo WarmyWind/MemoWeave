@@ -25,6 +25,7 @@ pub const DEFAULT_LAN_FEATURES: &[&str] = &[
     "mobile-schedule-v1",
     "mobile-hotwords-v1",
     "mobile-speaker-claim-v1",
+    "mobile-kb-delta-v1",
 ];
 
 pub type PairingActiveProvider = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -289,6 +290,7 @@ mod tests {
                 "mobile-schedule-v1".to_owned(),
                 "mobile-hotwords-v1".to_owned(),
                 "mobile-speaker-claim-v1".to_owned(),
+                "mobile-kb-delta-v1".to_owned(),
             ]
         );
 

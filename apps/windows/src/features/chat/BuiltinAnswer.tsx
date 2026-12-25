@@ -18,8 +18,8 @@ const MarkdownBody = memo(function MarkdownBody({
   );
 });
 import type { ChatCitation } from '../../bridge';
-import { splitSourcePath } from '../../lib/formatPath';
 import { CodeBlock, STREAM_CARET_SENTINEL } from './CodeBlock';
+import { InlineCitationBadge } from './InlineCitationPopover';
 import {
   ANSWER_TOKEN_PATTERN,
   ANSWER_UUID_PATTERN,
@@ -27,7 +27,6 @@ import {
   resolveCitationToken,
 } from './markdownUtils';
 import { useSmoothStreamText } from './smoothStreamReveal';
-import { cleanSnippetText } from './SourcesDrawer';
 
 function InlineCode({ children, className }: { children?: ReactNode; className?: string }) {
   const textVal = Children.toArray(children).map(c => (typeof c === 'string' ? c : '')).join('');
@@ -65,37 +64,6 @@ function Identifier({ value }: { value: string }) {
         {open ? '收起标识' : '查看标识'}
       </button>
       {open && <code>{value}</code>}
-    </span>
-  );
-}
-
-function InlineCitationBadge({
-  hit,
-  onOpen,
-}: {
-  hit: ChatCitation;
-  onOpen?: (id: string) => void;
-}) {
-  const isContext = hit.source_kind === 'context' || /^C\d{1,2}$/i.test(hit.id);
-  const shortName = splitSourcePath(hit.label).name || hit.label;
-  const rawText = hit.text?.trim() || (isContext ? '已由本地工作服务核验背景摘要。' : '');
-  const snippet = useMemo(() => cleanSnippetText(rawText).slice(0, 140), [rawText]);
-  return (
-    <span className="inline-citation-wrap">
-      <button
-        type="button"
-        className="inline-citation-chip"
-        data-citation-id={hit.id}
-        data-kind={isContext ? 'context' : undefined}
-        aria-label={`查看引用来源 ${hit.id}：${shortName}`}
-        onClick={() => onOpen?.(hit.id)}
-      >
-        {hit.id}
-      </button>
-      <span className="inline-citation-tooltip" role="tooltip">
-        <strong>{hit.id} · {shortName}</strong>
-        {snippet && <small>{snippet}{hit.text && hit.text.length > 140 ? '…' : ''}</small>}
-      </span>
     </span>
   );
 }

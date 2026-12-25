@@ -6,17 +6,22 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -36,16 +41,24 @@ import memoweave.capture.VoiceBookmarkStore
 import memoweave.capture.buildOfflineDraftSearchDocument
 import memoweave.capture.buildVoiceBookmarkSearchDocument
 import memoweave.sync.*
+import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileTimelineItem
 import memoweave.syncwire.SyncBody
 import memoweave.syncwire.TimelineDay
 import memoweave.ui.CompactRecordingBar
 import memoweave.ui.LocalSearchDocument
 import memoweave.ui.LocalSearchScope
+import memoweave.ui.SyncQueueStatusBanner
 import memoweave.ui.TimelineLocalSearchBar
+import memoweave.ui.chat.MobileChatRepository
+import memoweave.ui.graph.GraphNodeDetailSheet
+import memoweave.ui.graph.GraphNodeEditorSheet
 import memoweave.ui.graph.SmartArchivePreviewSheet
+import memoweave.ui.graph.graphKindBadge
 import memoweave.ui.matchLocalSearchDocument
+import memoweave.ui.rankGraphNodesForSearch
 import memoweave.ui.resolveOfflineSearchEmptyState
+import memoweave.ui.resolveSyncQueueSummary
 import memoweave.ui.tokenizeLocalSearchQuery
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
@@ -80,6 +93,9 @@ fun TimelinePanel(
 
     val kbStore = remember(context) { MobileKbRepository.get(context) }
     val kbState by kbStore.state.collectAsState()
+    val lastKbMutationError by kbStore.lastMutationError.collectAsState()
+    val chatStore = remember(context) { MobileChatRepository.get(context) }
+    val pendingChatDrafts by chatStore.pendingCount.collectAsState()
     val speakerClaimStore = remember(context) { SpeakerClaimRepository.get(context) }
     val speakerClaimState by speakerClaimStore.state.collectAsState()
     val offlineDraftStore = remember(context) { OfflineDraftRepository.get(context) }
@@ -103,7 +119,12 @@ fun TimelinePanel(
     var curating by remember { mutableStateOf(false) }
     var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var searchScope by remember { mutableStateOf(LocalSearchScope.ALL) }
     var activeFilter by remember { mutableStateOf(TimelineFilter.ALL) }
+    var openTodosFocusMode by remember { mutableStateOf(false) }
+    var openTodosIncludeCompleted by remember { mutableStateOf(false) }
+    var activeGraphDetailNode by remember { mutableStateOf<MobileKbNode?>(null) }
+    var editingGraphNode by remember { mutableStateOf<MobileKbNode?>(null) }
     var rows by remember { mutableStateOf(emptyList<LocalTimelineRow>()) }
     var recordedDates by remember { mutableStateOf<Set<LocalDate>>(emptySet()) }
     var desktopEventDates by remember { mutableStateOf<Set<LocalDate>>(emptySet()) }
@@ -121,6 +142,7 @@ fun TimelinePanel(
     var editingItem by remember { mutableStateOf<MobileTimelineItem?>(null) }
     var prefillTitle by remember { mutableStateOf("") }
     var prefillBody by remember { mutableStateOf("") }
+    var prefillEntryType by remember { mutableStateOf<String?>(null) }
     var smartArchiveOpen by remember { mutableStateOf(false) }
     var smartArchiveLoading by remember { mutableStateOf(false) }
     var smartArchiveApplying by remember { mutableStateOf(false) }
@@ -131,8 +153,8 @@ fun TimelinePanel(
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 8 }
     }
 
-    LaunchedEffect(calendarOpen, editorOpen, detailTarget, smartArchiveOpen) {
-        if (calendarOpen || editorOpen || detailTarget != null || smartArchiveOpen) {
+    LaunchedEffect(calendarOpen, editorOpen, detailTarget, smartArchiveOpen, activeGraphDetailNode, editingGraphNode) {
+        if (calendarOpen || editorOpen || detailTarget != null || smartArchiveOpen || activeGraphDetailNode != null || editingGraphNode != null) {
             userPullRefreshing = false
         }
     }
@@ -352,13 +374,16 @@ fun TimelinePanel(
             editing = editingItem,
             prefillTitle = prefillTitle,
             prefillBody = prefillBody,
+            prefillEntryType = prefillEntryType,
             paired = sync.paired,
+            draftStore = QuickCaptureDraftRepository.get(context),
             onSave = { title, body, entryType, dateStr, tags ->
                 val targetEdit = editingItem
                 editorOpen = false
                 editingItem = null
                 prefillTitle = ""
                 prefillBody = ""
+                prefillEntryType = null
                 if (targetEdit == null) {
                     val (_, mutation) = kbStore.createTimelineEntry(title, body, entryType, dateStr, tags = tags)
                     runCatching { LocalDate.parse(dateStr) }.getOrNull()?.let { if (it != selected) onDay(it) }
@@ -372,7 +397,55 @@ fun TimelinePanel(
                     }
                 }
             },
-            onDismiss = { editorOpen = false; editingItem = null; prefillTitle = ""; prefillBody = "" },
+            onDismiss = { editorOpen = false; editingItem = null; prefillTitle = ""; prefillBody = ""; prefillEntryType = null },
+        )
+    }
+
+    activeGraphDetailNode?.let { detailNode ->
+        val freshNode = kbState.nodes.firstOrNull { it.id == detailNode.id } ?: detailNode
+        GraphNodeDetailSheet(
+            node = freshNode,
+            allNodes = kbState.nodes,
+            allEdges = kbState.edges,
+            timelineEntries = kbState.timelineEntries,
+            onJumpToNode = { next -> activeGraphDetailNode = next },
+            onEdit = { n ->
+                activeGraphDetailNode = null
+                editingGraphNode = n
+            },
+            onToggleArchive = { n, arch ->
+                val m = kbStore.setArchived("node", n.id, arch)
+                SyncCoordinator.mutateKb(context, m.id, m.op, m.payloadJson) { _, msg ->
+                    scope.launch { showToast(msg) }
+                }
+            },
+            onDelete = { n ->
+                val backup = kbStore.deleteNode(n.id) ?: return@GraphNodeDetailSheet
+                backup.queuedMutationId?.let { mid ->
+                    SyncCoordinator.mutateKb(context, mid, "delete_node", MobileKbPayloadJson.deleteNode(n.id))
+                }
+                showToast("已删除节点「${n.label}」")
+            },
+            onDismiss = { activeGraphDetailNode = null },
+            onOpenTimelineEntry = { entry ->
+                activeGraphDetailNode = null
+                detailTarget = TimelineDetailTarget.KbEntry(entry)
+            },
+        )
+    }
+
+    editingGraphNode?.let { targetNode ->
+        GraphNodeEditorSheet(
+            editing = targetNode,
+            paired = sync.paired,
+            onSave = { kind, title, summary, tags, aliases, role ->
+                editingGraphNode = null
+                val m = kbStore.updateNode(targetNode.id, kind, title, summary, tags, aliases, role)
+                SyncCoordinator.mutateKb(context, m.id, m.op, m.payloadJson) { _, msg ->
+                    scope.launch { showToast(msg) }
+                }
+            },
+            onDismiss = { editingGraphNode = null },
         )
     }
 
@@ -449,20 +522,48 @@ fun TimelinePanel(
                     scope.launch { showToast(msg) }
                 }
             },
+            allNodes = kbState.nodes,
+            onSelectGraphNode = { node ->
+                detailTarget = null
+                activeGraphDetailNode = node
+            },
         )
     }
 
     val searchTokens = remember(searchQuery) { tokenizeLocalSearchQuery(searchQuery) }
     val searching = searchTokens.isNotEmpty()
+    val effectiveScope = if (searchExpanded || searching) searchScope else LocalSearchScope.ALL
     val dateKey = selected.toString()
-    val dayKbMatched = remember(kbState.timelineEntries, dateKey, activeFilter, searchQuery, speakerClaimState) {
+    val openTodoFocusState = remember(kbState.timelineEntries, today) {
+        resolveOpenTodoFocusView(kbState.timelineEntries, today.toString())
+    }
+    val dayKbMatched = remember(
+        kbState.timelineEntries,
+        dateKey,
+        activeFilter,
+        openTodosFocusMode,
+        openTodosIncludeCompleted,
+        searchQuery,
+        effectiveScope,
+        speakerClaimState,
+    ) {
         val deduped = dedupeMobileMemoTimelineEntries(
             kbState.timelineEntries.filter { entry ->
-                (searching || activeFilter == TimelineFilter.ARCHIVED || entry.occurred_date == dateKey) &&
-                    entry.matchesFilter(activeFilter, "")
+                val matchesScope = when {
+                    openTodosFocusMode && activeFilter == TimelineFilter.TODO && !searching -> {
+                        !entry.archived &&
+                            entry.entry_type == "todo" &&
+                            (openTodosIncludeCompleted || (entry.todo_status != "done" && entry.todo_status != "completed"))
+                    }
+                    else -> {
+                        (searching || activeFilter == TimelineFilter.ARCHIVED || entry.occurred_date == dateKey) &&
+                            entry.matchesFilter(activeFilter, "")
+                    }
+                }
+                matchesScope
             },
         )
-        deduped.mapNotNull { entry ->
+        val matched = deduped.mapNotNull { entry ->
             val isVoice = isVoiceTimelineItem(entry)
             val resolvedSpeaker = resolveSpeakerDisplay(speakerClaimState.claimFor(entry.id), extractSpeakerTrackMeta(entry))?.label
             val doc = LocalSearchDocument(
@@ -476,13 +577,31 @@ fun TimelinePanel(
                 isVoice = isVoice,
                 isDocument = !isVoice,
             )
-            val m = matchLocalSearchDocument(doc, searchQuery, LocalSearchScope.ALL)
+            val m = matchLocalSearchDocument(doc, searchQuery, effectiveScope)
             if (m.matched) entry to m else null
         }
+        if (searching) {
+            matched.sortedWith(
+                compareByDescending<Pair<MobileTimelineItem, memoweave.ui.LocalSearchMatch>> { it.second.score }
+                    .thenByDescending { it.first.occurred_date }
+                    .thenByDescending { it.first.occurred_time },
+            )
+        } else if (openTodosFocusMode && activeFilter == TimelineFilter.TODO) {
+            matched.sortedWith(
+                compareByDescending<Pair<MobileTimelineItem, memoweave.ui.LocalSearchMatch>> { it.first.occurred_date }
+                    .thenByDescending { it.first.occurred_time },
+            )
+        } else {
+            matched
+        }
+    }
+    val matchedGraphNodes = remember(kbState.nodes, searchQuery, searching) {
+        if (!searching) emptyList()
+        else rankGraphNodesForSearch(kbState.nodes, kindFilter = "all", showArchived = false, query = searchQuery).take(8)
     }
     val dayKbEntries = remember(dayKbMatched) { dayKbMatched.map { it.first } }
     val archivedTimelineCount = remember(kbState.timelineEntries) { kbState.timelineEntries.count { it.archived } }
-    val desktopEventsMatched = remember(timeline, cachedDesktopSnapshots, day, activeFilter, searchQuery, dayKbEntries) {
+    val desktopEventsMatched = remember(timeline, cachedDesktopSnapshots, day, activeFilter, searchQuery, effectiveScope, dayKbEntries) {
         if (activeFilter == TimelineFilter.ARCHIVED || activeFilter == TimelineFilter.AUDIO || activeFilter == TimelineFilter.TODO || activeFilter == TimelineFilter.MANUAL) {
             emptyList()
         } else {
@@ -502,16 +621,20 @@ fun TimelinePanel(
                     isVoice = false,
                     isDocument = true,
                 )
-                val m = matchLocalSearchDocument(doc, searchQuery, LocalSearchScope.ALL)
+                val m = matchLocalSearchDocument(doc, searchQuery, effectiveScope)
                 if (m.matched) ev to m else null
             }
         }
     }
-    val desktopTasks = remember(mobileWork, activeFilter, searchQuery) {
+    val desktopTasks = remember(mobileWork, activeFilter, openTodosFocusMode, openTodosIncludeCompleted, desktopTaskOverrides, searchQuery, effectiveScope) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.TODO && activeFilter != TimelineFilter.DESKTOP) {
             emptyList()
         } else {
             mobileWork?.takeIf { it.owner_ready }?.tasks.orEmpty().filter { t ->
+                if (openTodosFocusMode && activeFilter == TimelineFilter.TODO && !openTodosIncludeCompleted && !searching) {
+                    val isDone = desktopTaskOverrides[t.id] ?: (t.state == "completed" || t.state == "done")
+                    if (isDone) return@filter false
+                }
                 val doc = LocalSearchDocument(
                     id = t.id,
                     title = t.title,
@@ -520,11 +643,11 @@ fun TimelinePanel(
                     isVoice = false,
                     isDocument = true,
                 )
-                matchLocalSearchDocument(doc, searchQuery, LocalSearchScope.ALL).matched
+                matchLocalSearchDocument(doc, searchQuery, effectiveScope).matched
             }
         }
     }
-    val visibleAudioMatched = remember(rows, loadedDay, selected, activeFilter, searchQuery, speakerClaimState, offlineDraftState) {
+    val visibleAudioMatched = remember(rows, loadedDay, selected, activeFilter, searchQuery, effectiveScope, speakerClaimState, offlineDraftState) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO) {
             emptyList()
         } else {
@@ -544,7 +667,7 @@ fun TimelinePanel(
                     isVoice = true,
                     isDocument = false,
                 )
-                val m = matchLocalSearchDocument(doc, searchQuery, LocalSearchScope.ALL)
+                val m = matchLocalSearchDocument(doc, searchQuery, effectiveScope)
                 if (m.matched) Triple(row, draft, m) else null
             }
         }
@@ -552,7 +675,7 @@ fun TimelinePanel(
     val attachedDraftClipIds = remember(visibleAudioMatched) {
         visibleAudioMatched.mapNotNull { it.second?.clipId }.toSet()
     }
-    val standaloneDraftsMatched = remember(offlineDraftState, dateKey, searching, activeFilter, searchQuery, attachedDraftClipIds) {
+    val standaloneDraftsMatched = remember(offlineDraftState, dateKey, searching, activeFilter, searchQuery, effectiveScope, attachedDraftClipIds) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO) {
             emptyList()
         } else {
@@ -562,13 +685,13 @@ fun TimelinePanel(
                 .filter { searching || it.occurredDate == dateKey }
                 .sortedByDescending { it.updatedAtMs }
                 .mapNotNull { draft ->
-                    val m = matchLocalSearchDocument(buildOfflineDraftSearchDocument(draft), searchQuery, LocalSearchScope.ALL)
+                    val m = matchLocalSearchDocument(buildOfflineDraftSearchDocument(draft), searchQuery, effectiveScope)
                     if (m.matched) draft to m else null
                 }
                 .toList()
         }
     }
-    val visibleBookmarksMatched = remember(allBookmarks, dateKey, searching, activeFilter, searchQuery) {
+    val visibleBookmarksMatched = remember(allBookmarks, dateKey, searching, activeFilter, searchQuery, effectiveScope) {
         if (activeFilter != TimelineFilter.ALL && activeFilter != TimelineFilter.AUDIO) {
             emptyList()
         } else {
@@ -579,13 +702,54 @@ fun TimelinePanel(
                     matchLocalSearchDocument(
                         buildVoiceBookmarkSearchDocument(bookmark),
                         searchQuery,
-                        LocalSearchScope.ALL,
+                        effectiveScope,
                     ).matched
                 }
                 .toList()
         }
     }
-    val totalMatchedCount = dayKbMatched.size + desktopTasks.size + desktopEventsMatched.size + visibleAudioMatched.size + standaloneDraftsMatched.size + visibleBookmarksMatched.size
+    val totalMatchedCount = dayKbMatched.size + desktopTasks.size + desktopEventsMatched.size + visibleAudioMatched.size + standaloneDraftsMatched.size + visibleBookmarksMatched.size + matchedGraphNodes.size
+    val syncQueueSummary = remember(
+        kbState.pendingMutations,
+        capture.pendingAudioUploads,
+        pendingChatDrafts,
+        sync.paired,
+        sync.busy,
+        sync.lastSyncFailed,
+        sync.lastSyncClock,
+        lastKbMutationError,
+    ) {
+        val powerDecision = runCatching {
+            SyncPowerAndNetworkPolicy.evaluateAutoSync(SyncPowerAndNetworkPolicy.inspect(context))
+        }.getOrNull()
+        resolveSyncQueueSummary(
+            pendingMutations = kbState.pendingMutations,
+            pendingAudioUploads = capture.pendingAudioUploads,
+            pendingChatDrafts = pendingChatDrafts,
+            paired = sync.paired,
+            syncBusy = sync.busy,
+            lastSyncFailed = sync.lastSyncFailed,
+            lastSyncClock = sync.lastSyncClock,
+            lastMutationError = lastKbMutationError,
+            powerDecision = powerDecision,
+        )
+    }
+
+    val dailyPulseSummary = remember(
+        kbState,
+        today,
+        capture.pendingAudioUploads,
+        pendingChatDrafts,
+        sync.paired,
+    ) {
+        computeDailyPulseSummary(
+            kbState = kbState,
+            todayDate = today.toString(),
+            pendingAudioUploads = capture.pendingAudioUploads,
+            pendingChatDrafts = pendingChatDrafts,
+            paired = sync.paired,
+        )
+    }
 
     val onSmartCurateAction: () -> Unit = {
         if (!sync.paired) {
@@ -629,12 +793,13 @@ fun TimelinePanel(
                 TimelineLocalSearchBar(
                     query = searchQuery,
                     onQueryChange = { searchQuery = it },
-                    scope = LocalSearchScope.ALL,
-                    onScopeChange = {},
+                    scope = searchScope,
+                    onScopeChange = { searchScope = it },
                     resultCount = totalMatchedCount,
-                    showScopeChips = false,
+                    showScopeChips = true,
                     onDismissSearch = {
                         searchQuery = ""
+                        searchScope = LocalSearchScope.ALL
                         searchExpanded = false
                     },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -687,7 +852,13 @@ fun TimelinePanel(
                             query = searchQuery,
                             onQueryChange = { searchQuery = it },
                             activeFilter = activeFilter,
-                            onFilterChange = { activeFilter = it },
+                            onFilterChange = { next ->
+                                activeFilter = next
+                                if (next != TimelineFilter.TODO) {
+                                    openTodosFocusMode = false
+                                    openTodosIncludeCompleted = false
+                                }
+                            },
                             archivedCount = archivedTimelineCount,
                             paired = sync.paired,
                             curating = curating,
@@ -695,20 +866,119 @@ fun TimelinePanel(
                         )
                     }
 
-                    if (sync.paired && kbState.asOfIso != null) {
+                    if (!searching && openTodosFocusMode && activeFilter == TimelineFilter.TODO) {
+                        item(key = "open-todos-focus-banner") {
+                            OpenTodosFocusBanner(
+                                openCount = openTodoFocusState.openTodos.size,
+                                includeCompleted = openTodosIncludeCompleted,
+                                onToggleIncludeCompleted = { openTodosIncludeCompleted = !openTodosIncludeCompleted },
+                                onExitFocus = {
+                                    openTodosFocusMode = false
+                                    openTodosIncludeCompleted = false
+                                    activeFilter = TimelineFilter.ALL
+                                },
+                            )
+                        }
+                    }
+
+                    if (!searching && selected == today && activeFilter != TimelineFilter.ARCHIVED && !openTodosFocusMode && dailyPulseSummary.shouldShow) {
+                        item(key = "daily-pulse-card") {
+                            DailyPulseSummaryCard(
+                                summary = dailyPulseSummary,
+                                todoFilterActive = activeFilter == TimelineFilter.TODO && openTodosFocusMode,
+                                onToggleTodoFilter = {
+                                    if (activeFilter == TimelineFilter.TODO && openTodosFocusMode) {
+                                        openTodosFocusMode = false
+                                        openTodosIncludeCompleted = false
+                                        activeFilter = TimelineFilter.ALL
+                                    } else {
+                                        activeFilter = TimelineFilter.TODO
+                                        openTodosFocusMode = true
+                                        openTodosIncludeCompleted = false
+                                    }
+                                },
+                                onToggleTodoItem = { todo, done ->
+                                    val m = kbStore.toggleTodo(todo.id, done)
+                                    SyncCoordinator.mutateKb(context, m.id, m.op, m.payloadJson) { _, msg ->
+                                        scope.launch { showToast(msg) }
+                                    }
+                                },
+                                onOpenTodoDetail = { todo ->
+                                    detailTarget = TimelineDetailTarget.KbEntry(todo)
+                                },
+                                onSelectEntity = { node ->
+                                    activeGraphDetailNode = node
+                                },
+                            )
+                        }
+                    }
+
+                    if (syncQueueSummary != null) {
+                        item(key = "sync-queue-banner") {
+                            SyncQueueStatusBanner(
+                                summary = syncQueueSummary,
+                                onSyncNow = { triggerUnifiedRefresh(silent = false, fromPullGesture = false) },
+                                onDismissError = { kbStore.clearLastMutationError() },
+                            )
+                        }
+                    } else if (sync.paired && kbState.asOfIso != null) {
                         item(key = "sync-stamp") {
                             val clock = runCatching {
                                 Instant.parse(kbState.asOfIso).atZone(zone).format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
                             }.getOrNull()
-                            val pendingNum = kbState.pendingMutations.size
                             Text(
-                                buildString {
-                                    append("下拉同步 · 上次更新 ${clock ?: "刚刚"}")
-                                    if (pendingNum > 0) append(" · $pendingNum 项待同步")
-                                },
+                                "下拉同步 · 上次更新 ${clock ?: "刚刚"}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.textMuted,
                             )
+                        }
+                    }
+
+                    if (searching && matchedGraphNodes.isNotEmpty()) {
+                        item(key = "search-graph-hits") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "知识图谱相关实体 (${matchedGraphNodes.size})",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = colors.textSecondary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(matchedGraphNodes, key = { "g-hit-${it.first.id}" }) { (node, _) ->
+                                        val badge = graphKindBadge(node.kind, colors)
+                                        Surface(
+                                            onClick = { activeGraphDetailNode = node },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = colors.surface,
+                                            border = BorderStroke(1.dp, colors.brandBorder),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Surface(shape = RoundedCornerShape(99.dp), color = badge.bg) {
+                                                    Text(
+                                                        badge.label,
+                                                        style = MaterialTheme.typography.labelSmall.copy(color = badge.fg),
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                                Text(
+                                                    node.label,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        color = colors.textPrimary,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    ),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -815,10 +1085,39 @@ fun TimelinePanel(
                         )
                     }
 
-                    val nothingVisible = totalMatchedCount == 0 && !localBusy
+                    val openTodoFocusAllCleared = !searching &&
+                        openTodosFocusMode &&
+                        activeFilter == TimelineFilter.TODO &&
+                        !openTodosIncludeCompleted &&
+                        openTodoFocusState.allCleared &&
+                        dayKbMatched.isEmpty() &&
+                        desktopTasks.isEmpty()
+
+                    if (openTodoFocusAllCleared) {
+                        item(key = "open-todos-cleared-celebration") {
+                            AllTodosClearedCelebrationCard(
+                                title = openTodoFocusState.celebrationTitle,
+                                subtitle = openTodoFocusState.celebrationSubtitle,
+                                onReturnFullTimeline = {
+                                    openTodosFocusMode = false
+                                    openTodosIncludeCompleted = false
+                                    activeFilter = TimelineFilter.ALL
+                                },
+                                onAddNewTodo = {
+                                    editingItem = null
+                                    prefillTitle = ""
+                                    prefillBody = ""
+                                    prefillEntryType = "todo"
+                                    editorOpen = true
+                                },
+                            )
+                        }
+                    }
+
+                    val nothingVisible = totalMatchedCount == 0 && !localBusy && !openTodoFocusAllCleared
                     if (nothingVisible) {
                         val emptyCopy = if (searching) {
-                            val offlineEmpty = resolveOfflineSearchEmptyState(searchQuery, LocalSearchScope.ALL)
+                            val offlineEmpty = resolveOfflineSearchEmptyState(searchQuery, effectiveScope)
                             TimelineEmptyStateCopy(
                                 title = offlineEmpty.title,
                                 subtitle = offlineEmpty.subtitle,
@@ -842,10 +1141,25 @@ fun TimelinePanel(
                                 border = BorderStroke(1.dp, colors.border),
                             ) {
                                 Column(
-                                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+                                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 20.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
+                                    Box(
+                                        Modifier.size(42.dp).clip(CircleShape).background(colors.brandSoft),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            when {
+                                                searching -> MemoWeaveIcons.Search
+                                                activeFilter == TimelineFilter.ARCHIVED -> MemoWeaveIcons.Archive
+                                                else -> MemoWeaveIcons.Timeline
+                                            },
+                                            contentDescription = null,
+                                            tint = colors.brand,
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                    }
                                     Text(
                                         emptyCopy.title,
                                         style = MaterialTheme.typography.titleMedium.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
@@ -855,6 +1169,40 @@ fun TimelinePanel(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = colors.textMuted,
                                     )
+                                    if (!searching && activeFilter != TimelineFilter.ARCHIVED) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            listOf(
+                                                "note" to "记一笔",
+                                                "todo" to "加待办",
+                                                "decision" to "记决策",
+                                            ).forEach { (typeCode, chipText) ->
+                                                Surface(
+                                                    onClick = {
+                                                        editingItem = null
+                                                        prefillTitle = ""
+                                                        prefillBody = ""
+                                                        prefillEntryType = typeCode
+                                                        editorOpen = true
+                                                    },
+                                                    shape = RoundedCornerShape(99.dp),
+                                                    color = colors.brandSoft,
+                                                    border = BorderStroke(1.dp, colors.brandBorder),
+                                                ) {
+                                                    Text(
+                                                        chipText,
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            color = colors.brandDark,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                     emptyCopy.actionLabel?.let { ctaLabel ->
                                         OutlinedButton(
                                             onClick = {
@@ -864,6 +1212,7 @@ fun TimelinePanel(
                                                     }
                                                     TimelineEmptyAction.CLEAR_SEARCH -> {
                                                         searchQuery = ""
+                                                        searchScope = LocalSearchScope.ALL
                                                         searchExpanded = false
                                                     }
                                                     TimelineEmptyAction.JUMP_TO_DATE -> latestActiveDate?.let(onDay)

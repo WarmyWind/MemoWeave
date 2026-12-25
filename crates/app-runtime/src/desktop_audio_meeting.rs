@@ -10,8 +10,36 @@ pub(super) struct MeetingRemoteStream {
     pub(super) perception: GrantId,
     pub(super) version: u64,
     pub(super) control: CaptureLifecycle,
+    /// Ends WASAPI remote capture while allowing queued blocks & voiced tail to flush cleanly.
     pub(super) stop: Arc<AtomicBool>,
+    /// Immediate abort signal flipped by Emergency Stop / `restrict()` / Drop.
+    pub(super) cancel_processing: Arc<AtomicBool>,
+    /// Ensures `perception` grant revocation runs exactly once across graceful worker exit & hard detach.
+    pub(super) grant_revoked: Arc<AtomicBool>,
     pub(super) sink: Option<JoinHandle<()>>,
+}
+
+pub(super) fn revoke_meeting_perception_grant(
+    profile: &Arc<LocalProfile>,
+    perception: GrantId,
+    grant_revoked: &AtomicBool,
+) {
+    if grant_revoked
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(snapshot) = profile.policy().snapshot() {
+        let mut grants = snapshot.grants;
+        if memoweave_policy::revoke_grant(&mut grants, perception, chrono::Utc::now()) {
+            let _ = profile.policy().replace_grants(
+                snapshot.epochs.policy,
+                grants,
+                "meeting-dual-track-detach",
+            );
+        }
+    }
 }
 
 impl DesktopAudio {
@@ -33,6 +61,7 @@ impl DesktopAudio {
             && let Some(remote) = slot.as_mut()
         {
             remote.stop.store(true, Ordering::Release);
+            remote.cancel_processing.store(true, Ordering::Release);
             remote.version = remote.version.saturating_add(1);
             let _ = remote.control.control(&intent(
                 self.boot,
@@ -53,6 +82,9 @@ impl DesktopAudio {
             return;
         };
         remote.stop.store(true, Ordering::Release);
+        if join_worker {
+            remote.cancel_processing.store(true, Ordering::Release);
+        }
         remote.version = remote.version.saturating_add(1);
         let _ = remote.control.control(&intent(
             self.boot,
@@ -60,20 +92,16 @@ impl DesktopAudio {
             remote.version,
             DesiredState::Stopped,
         ));
-        if join_worker
-            && let Some(worker) = remote.sink.take()
-        {
-            let _ = worker.join();
-        }
-        if let Ok(snapshot) = self.profile.policy().snapshot() {
-            let mut grants = snapshot.grants;
-            if memoweave_policy::revoke_grant(&mut grants, remote.perception, chrono::Utc::now()) {
-                let _ = self.profile.policy().replace_grants(
-                    snapshot.epochs.policy,
-                    grants,
-                    "meeting-dual-track-detach",
-                );
+        if join_worker {
+            if let Some(worker) = remote.sink.take() {
+                let _ = worker.join();
             }
+            revoke_meeting_perception_grant(&self.profile, remote.perception, &remote.grant_revoked);
+        } else if remote.sink.as_ref().is_none_or(|w| w.is_finished()) {
+            // Worker already exited (or synthetic test stream without a worker thread): revoke now.
+            // Otherwise, the still-running worker owns revoking `remote.perception` right AFTER its
+            // graceful tail flush completes so `policy_epoch` does not abort in-flight remote ASR.
+            revoke_meeting_perception_grant(&self.profile, remote.perception, &remote.grant_revoked);
         }
     }
 
@@ -235,7 +263,8 @@ impl DesktopAudio {
             .map_err(|_| failed())?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        self.register_stop_signal(&stop, &stop, None);
+        let cancel_processing = Arc::new(AtomicBool::new(false));
+        self.register_stop_signal(&stop, &cancel_processing, None);
         let denied = stop.clone();
         let exact = route.clone();
         let signals = session.signals.clone();
@@ -254,11 +283,11 @@ impl DesktopAudio {
                 && signals.generation() == generation
         });
         let proc_adm = self.admission.clone();
-        let proc_stop = stop.clone();
+        let proc_cancel = cancel_processing.clone();
         let proc_gen = self.generation.clone();
         let live: WorkGate = Arc::new(move || {
             proc_adm.processing_allowed()
-                && !proc_stop.load(Ordering::Acquire)
+                && !proc_cancel.load(Ordering::Acquire)
                 && proc_gen.load(Ordering::Acquire) == root_gen
         });
         self.spawn_meeting_remote_stream(
@@ -269,6 +298,7 @@ impl DesktopAudio {
             perception,
             epochs,
             stop,
+            cancel_processing,
             gate,
             live,
         )
@@ -286,6 +316,7 @@ impl DesktopAudio {
         perception: GrantId,
         epochs: Epochs,
         stop: Arc<AtomicBool>,
+        cancel_processing: Arc<AtomicBool>,
         gate: CaptureGate,
         live: WorkGate,
     ) -> Result<(), UiError> {
@@ -313,7 +344,11 @@ impl DesktopAudio {
             meeting_app: Some(display_name.to_owned()),
         });
         let label = format!("会议远端 · {display_name}");
+        let grant_revoked = Arc::new(AtomicBool::new(false));
+        let worker_profile = self.profile.clone();
+        let worker_grant_revoked = grant_revoked.clone();
         let worker_stop = stop.clone();
+        let worker_cancel = cancel_processing.clone();
         let worker_sched = self.schedule_allowed.clone();
         let worker = std::thread::Builder::new()
             .name("audio-meeting-remote-sink".into())
@@ -329,11 +364,20 @@ impl DesktopAudio {
                     DEFAULT_MAX_UTTERANCE_MS,
                 );
                 let mut tail: Vec<f32> = Vec::new();
+                let mut carryover_tail: Option<RawAudioBlock> = None;
                 let mut seq: u64 = 0;
                 let mut probe: u64 = 0;
                 let mut resampler: Option<(u32, BlockResampler)> = None;
-                while !worker_stop.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
+                loop {
+                    if worker_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let poll_wait = if worker_stop.load(Ordering::Acquire) {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    match rx.recv_timeout(poll_wait) {
                         Ok(block) if live() && worker_sched.load(Ordering::Acquire) => {
                             probe += 1;
                             let rate = block.format.sample_rate;
@@ -362,24 +406,68 @@ impl DesktopAudio {
                                             identity.stream_id,
                                             probe,
                                             &identity.epochs,
-                                            &worker_stop,
+                                            &worker_cancel,
                                             &|| live(),
                                         )
                                         .min(block_ms)
                                 });
-                            if let VadEvent::Flush { blocks, .. } = framer.push(block, block_ms, voiced_ms) {
+                            if let VadEvent::Flush { mut blocks, ended } =
+                                framer.push(block, block_ms, voiced_ms)
+                            {
+                                if let Some(prev) = carryover_tail.take() {
+                                    blocks.insert(0, prev);
+                                }
                                 seq += 1;
                                 if let Some(merged) = RawAudioBlock::merge_detached(blocks, seq) {
-                                    let _ = sink.process(&identity, &merged, &label, live.clone());
+                                    let emit_block = if !ended {
+                                        let (head, next_tail) =
+                                            merged.split_at_quiet_trough(1_000, 40);
+                                        carryover_tail = next_tail;
+                                        head
+                                    } else {
+                                        merged
+                                    };
+                                    let _ =
+                                        sink.process(&identity, &emit_block, &label, live.clone());
                                 }
                             }
                         }
                         Ok(_) => break,
                         Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            // Flush final voiced remote utterance on graceful meeting end so the
+                            // last words spoken before hangup are never silently dropped.
+                            if !worker_cancel.load(Ordering::Acquire) && live() {
+                                framer.set_min_speech_ms(350);
+                                let mut final_blocks = Vec::new();
+                                if let Some(prev) = carryover_tail.take() {
+                                    final_blocks.push(prev);
+                                }
+                                if let Some(flush) = framer.flush_if_voiced() {
+                                    final_blocks.extend(flush);
+                                }
+                                if !final_blocks.is_empty() {
+                                    seq += 1;
+                                    if let Some(merged) =
+                                        RawAudioBlock::merge_detached(final_blocks, seq)
+                                    {
+                                        let _ =
+                                            sink.process(&identity, &merged, &label, live.clone());
+                                    }
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
+                drop(carryover_tail);
                 worker_stop.store(true, Ordering::Release);
+                worker_cancel.store(true, Ordering::Release);
+                revoke_meeting_perception_grant(
+                    &worker_profile,
+                    perception,
+                    &worker_grant_revoked,
+                );
             })
             .map_err(|_| failed())?;
         if let Ok(mut slot) = self.meeting_remote.lock() {
@@ -390,6 +478,8 @@ impl DesktopAudio {
                 version: 1,
                 control,
                 stop,
+                cancel_processing,
+                grant_revoked,
                 sink: Some(worker),
             });
         }

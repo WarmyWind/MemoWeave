@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
@@ -58,6 +59,8 @@ import memoweave.sync.PhoneControls
 import memoweave.sync.SyncCoordinator
 import memoweave.sync.SyncWireTransport
 import memoweave.ui.AudioInputRoutingCard
+import memoweave.ui.SyncDiagnosticsCard
+import memoweave.ui.formatStorageBytes
 import memoweave.ui.HotwordsCard
 import memoweave.ui.KeepAliveGuidanceCard
 import memoweave.ui.LanAutoSyncSection
@@ -672,6 +675,7 @@ class MainActivity : ComponentActivity() {
                             Modifier
                                 .fillMaxSize()
                                 .padding(innerPadding)
+                                .imePadding()
                                 .navigationBarsPadding()
                                 .verticalScroll(companionSettingsScroll)
                                 .padding(horizontal = 16.dp, vertical = 14.dp)
@@ -910,6 +914,7 @@ class MainActivity : ComponentActivity() {
                             Modifier
                                 .fillMaxSize()
                                 .padding(innerPadding)
+                                .imePadding()
                                 .navigationBarsPadding()
                                 .verticalScroll(captureScrollState)
                                 .padding(horizontal = 16.dp, vertical = 14.dp)
@@ -930,11 +935,17 @@ class MainActivity : ComponentActivity() {
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Row(
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
                                             Icon(MemoWeaveIcons.Link, contentDescription = null, tint = colors.brand, modifier = Modifier.size(18.dp))
-                                            Text("电脑连接与同步", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold, color = colors.textPrimary))
+                                            Text(
+                                                "电脑连接与同步",
+                                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold, color = colors.textPrimary),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
                                         if (sync.paired && totalPendingSyncCount > 0) {
                                             Surface(
@@ -999,7 +1010,7 @@ class MainActivity : ComponentActivity() {
                                         Text(
                                             sync.text,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = if (sync.lastSyncFailed) colors.liveRed else colors.textSecondary,
+                                            color = if (sync.lastSyncFailed) colors.amberText else colors.textSecondary,
                                         )
                                     }
 
@@ -1184,7 +1195,7 @@ class MainActivity : ComponentActivity() {
                                                         shape = RoundedCornerShape(10.dp),
                                                     )
                                                     shortCodeError?.let { err ->
-                                                        Text(err, color = colors.liveRed, style = MaterialTheme.typography.bodySmall)
+                                                        Text(err, color = colors.amberText, style = MaterialTheme.typography.bodySmall)
                                                     }
                                                     val shortCodeReady = NativeSyncClient.isSixDigitPairingCode(shortCodeInput)
                                                     Button(
@@ -1276,7 +1287,7 @@ class MainActivity : ComponentActivity() {
                                                         shape = RoundedCornerShape(10.dp),
                                                     )
                                                     pairError?.let {
-                                                        Text(it, color = colors.liveRed, style = MaterialTheme.typography.bodySmall)
+                                                        Text(it, color = colors.amberText, style = MaterialTheme.typography.bodySmall)
                                                     }
                                                     OutlinedButton(
                                                         onClick = {
@@ -1331,14 +1342,96 @@ class MainActivity : ComponentActivity() {
                             status.cacheError?.let {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = colors.liveRedSurface,
-                                    border = BorderStroke(1.dp, colors.liveRedBorder),
+                                    color = colors.amberSurface,
+                                    border = BorderStroke(1.dp, colors.amberBorder),
                                 ) {
-                                    Text(it, color = colors.liveRed, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                                    Text(it, color = colors.amberText, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
                                 }
                             }
 
-                            // 2. Clean Capture Hero Card
+                            // 3. Calm Sync Diagnostics & Safe Synced-Audio Cleanup Card
+                            var storageStats by remember {
+                                mutableStateOf(
+                                    memoweave.cache.SyncedAudioStorageStats(
+                                        totalClips = status.savedOnPhone,
+                                        totalBytes = status.cacheBytes,
+                                        cleanableSyncedClips = 0,
+                                        cleanableSyncedBytes = 0L,
+                                        preservedUnsyncedClips = status.savedOnPhone,
+                                        quarantinedFiles = 0,
+                                    ),
+                                )
+                            }
+                            var cleaningCache by remember { mutableStateOf(false) }
+                            var cleanupFeedback by remember { mutableStateOf<String?>(null) }
+                            var diagClockTick by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+                            LaunchedEffect(Unit) {
+                                while (true) {
+                                    delay(30_000L)
+                                    diagClockTick = android.os.SystemClock.elapsedRealtime()
+                                }
+                            }
+                            LaunchedEffect(
+                                status.savedOnPhone,
+                                status.storedOnPrimary,
+                                status.processedOnPrimary,
+                                status.receiptRevision,
+                                sync.lastSuccessElapsedMs,
+                            ) {
+                                diagClockTick = android.os.SystemClock.elapsedRealtime()
+                                val inspected = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        memoweave.cache.SyncedAudioCleanup.inspect(
+                                            memoweave.cache.AudioCache(this@MainActivity),
+                                            memoweave.sync.ReceiptLedger(this@MainActivity),
+                                        )
+                                    }.getOrNull()
+                                }
+                                if (inspected != null) {
+                                    storageStats = inspected
+                                }
+                            }
+                            SyncDiagnosticsCard(
+                                sync = sync,
+                                nowElapsedMs = diagClockTick,
+                                storageStats = storageStats,
+                                cleaning = cleaningCache,
+                                cleanupFeedback = cleanupFeedback,
+                                onCleanupSyncedAudio = {
+                                    if (cleaningCache) return@SyncDiagnosticsCard
+                                    cleaningCache = true
+                                    cleanupFeedback = null
+                                    lifecycleScope.launch {
+                                        val result = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                val cache = memoweave.cache.AudioCache(this@MainActivity)
+                                                val ledger = memoweave.sync.ReceiptLedger(this@MainActivity)
+                                                val cleaned = memoweave.cache.SyncedAudioCleanup.cleanupConfirmedSynced(cache, ledger)
+                                                val refreshed = memoweave.cache.SyncedAudioCleanup.inspect(cache, ledger)
+                                                cleaned to refreshed
+                                            }.getOrNull()
+                                        }
+                                        cleaningCache = false
+                                        if (result != null) {
+                                            val (cleaned, refreshed) = result
+                                            storageStats = refreshed
+                                            CaptureState.update {
+                                                it.copy(
+                                                    savedOnPhone = cleaned.remainingClips,
+                                                    cacheBytes = cleaned.remainingBytes,
+                                                )
+                                            }
+                                            cleanupFeedback = if (cleaned.removedClips > 0) {
+                                                "已安全清理 ${cleaned.removedClips} 段已整理录音，释放 ${formatStorageBytes(cleaned.freedBytes)}"
+                                            } else {
+                                                "暂无可清理的已整理缓存"
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+
+                            // 4. Clean Capture Hero Card
                             RecordingCard(
                                 status = status,
                                 startLabel = startLabel,
@@ -1837,6 +1930,9 @@ private fun ShortCodeHostConfirmDialog(
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.textPrimary,
                                     ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                                 )
                                 if (option.pairingActive) {
                                     Surface(

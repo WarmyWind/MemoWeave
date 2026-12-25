@@ -237,7 +237,7 @@ impl KbStore {
         }
         let ts = now_ms();
         let count = missing.len();
-        let _ = self.commit("backfill_node_index", &missing, |tx| {
+        let _ = self.commit_background("backfill_node_index", &missing, |tx| {
             for id in &missing {
                 sync_node_index_tx(tx, id, ts)?;
             }
@@ -458,7 +458,7 @@ impl KbStore {
             return Ok(0);
         }
         let written = rows.len();
-        let _ = self.commit("sync_neural_vectors", &(model_id, written), |tx| {
+        let _ = self.commit_background("sync_neural_vectors", &(model_id, written), |tx| {
             for (nid, chash, dims, blob) in &rows {
                 tx.execute(
                     "INSERT INTO kbg_node_neural_vectors(node_id,model_id,content_hash,dims,vector,updated_ms)

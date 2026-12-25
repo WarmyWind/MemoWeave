@@ -249,12 +249,24 @@ fun VoiceBookmarkLiveActionStrip(
     status: CaptureStatus,
     onAddBookmark: (VoiceBookmarkCategory, Long) -> VoiceBookmark?,
     compact: Boolean = false,
+    sessionBookmarkCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val colors = MemoWeaveTheme.colors
     val haptics = LocalHapticFeedback.current
-    var showCategories by remember { mutableStateOf(false) }
-    var confirmationText by remember { mutableStateOf<String?>(null) }
+    val sessionKey = status.startedElapsedMs
+    var showCategories by remember(sessionKey) { mutableStateOf(false) }
+    var confirmationText by remember(sessionKey) { mutableStateOf<String?>(null) }
+    var markedCount by remember(sessionKey) {
+        mutableStateOf(sessionBookmarkCount.coerceAtLeast(0))
+    }
+
+    LaunchedEffect(sessionKey, sessionBookmarkCount) {
+        val safeCount = sessionBookmarkCount.coerceAtLeast(0)
+        if (safeCount > markedCount) {
+            markedCount = safeCount
+        }
+    }
 
     LaunchedEffect(confirmationText) {
         if (confirmationText != null) {
@@ -268,7 +280,8 @@ fun VoiceBookmarkLiveActionStrip(
         val offsetMs = computeLiveBookmarkOffsetMs(status)
         val saved = onAddBookmark(category, offsetMs)
         val displayOffset = formatBookmarkOffset(saved?.offsetMs ?: offsetMs)
-        confirmationText = "${category.confirmPrefix} $displayOffset"
+        markedCount++
+        confirmationText = "${category.confirmPrefix} $displayOffset · 已加入同步队列"
         showCategories = true
     }
 
@@ -305,6 +318,23 @@ fun VoiceBookmarkLiveActionStrip(
                     ),
                     maxLines = 1,
                 )
+                if (markedCount > 0) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = colors.amber.copy(alpha = 0.18f),
+                    ) {
+                        Text(
+                            "$markedCount",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = colors.amberText,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
             }
             OutlinedButton(
                 onClick = { showCategories = !showCategories },
@@ -317,7 +347,7 @@ fun VoiceBookmarkLiveActionStrip(
                 ),
             ) {
                 Text(
-                    if (showCategories) "收起分类" else "分类",
+                    if (showCategories) "收起分类" else "决策/待办",
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                 )

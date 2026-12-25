@@ -18,6 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -145,8 +147,8 @@ private fun CompactCaptureButtons(
         ) {
             FilledTonalButton(
                 onClick = { currentOnPause() },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                modifier = Modifier.heightIn(min = 40.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 38.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = if (isActive) colors.liveRed else colors.brand,
@@ -157,8 +159,8 @@ private fun CompactCaptureButtons(
             }
             OutlinedButton(
                 onClick = { currentOnStop() },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                modifier = Modifier.heightIn(min = 40.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 38.dp),
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, if (isActive) colors.liveRedBorder else colors.border),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -276,6 +278,7 @@ fun CompactRecordingBar(
                         Row(
                             modifier = Modifier
                                 .weight(1f)
+                                .semantics { contentDescription = "收音状态栏，点击展开详细控制" }
                                 .clickable { expanded = true }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -313,12 +316,13 @@ fun CompactRecordingBar(
                                                 isActive -> colors.liveRed
                                                 isSleeping -> colors.indigo
                                                 isStandby -> colors.brandDark
-                                                isPaused -> colors.amber
+                                                isPaused -> colors.amberText
                                                 else -> colors.textPrimary
                                             },
                                         ),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     if (isActive || (isPaused && elapsedSec > 0L)) {
                                         Text(
@@ -326,7 +330,7 @@ fun CompactRecordingBar(
                                             style = MaterialTheme.typography.labelMedium.copy(
                                                 fontFamily = FontFamily.Monospace,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = if (isActive) colors.liveRed else colors.amber,
+                                                color = if (isActive) colors.liveRed else colors.amberText,
                                             ),
                                             maxLines = 1,
                                         )

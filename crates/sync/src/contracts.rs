@@ -12,9 +12,11 @@ use crate::mobile_chat::{
     valid_mobile_drafts, valid_mobile_sessions, valid_mobile_tasks,
 };
 use crate::mobile_kb::{
-    MOBILE_KB_FEATURE, MobileKbEdge, MobileKbNode, MobileKbSnapshotData, MobileTimelineItem,
-    valid_active_dates, valid_mobile_kb_edges, valid_mobile_kb_nodes, valid_mobile_kb_snapshot,
-    valid_mobile_timeline_items, valid_profile_id,
+    MAX_MOBILE_KB_EDGES, MAX_MOBILE_KB_NODES, MAX_MOBILE_KB_TIMELINE, MOBILE_KB_DELTA_FEATURE,
+    MOBILE_KB_FEATURE, MobileKbDeltaMode, MobileKbEdge, MobileKbNode, MobileKbSnapshotData,
+    MobileTimelineItem, valid_active_dates, valid_etag, valid_mobile_kb_edges,
+    valid_mobile_kb_nodes, valid_mobile_kb_snapshot, valid_mobile_timeline_items, valid_profile_id,
+    valid_removed_ids,
 };
 use crate::mobile_hotwords::{MOBILE_HOTWORDS_FEATURE, valid_mobile_hotwords};
 use crate::mobile_schedule::{
@@ -364,6 +366,47 @@ pub enum SyncBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<Box<MobileKbSnapshotData>>,
     },
+    MobileKbDeltaQuery {
+        request_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        month: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_etag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_cursor: Option<u64>,
+    },
+    MobileKbDeltaSnapshot {
+        request_id: RunId,
+        profile_id: String,
+        as_of: TimeMark,
+        mode: MobileKbDeltaMode,
+        etag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_etag: Option<String>,
+        cursor: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        active_dates: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upserted_nodes: Vec<MobileKbNode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_node_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upserted_edges: Vec<MobileKbEdge>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_edge_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upserted_timeline: Vec<MobileTimelineItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_timeline_ids: Vec<String>,
+        archived_count: u32,
+        duplicate_suggestions_count: u32,
+    },
     MobileScheduleQuery {
         request_id: RunId,
     },
@@ -461,6 +504,7 @@ impl SyncMessage {
                     && x != TIMELINE_VIEW_FEATURE
                     && x != MOBILE_CHAT_FEATURE
                     && x != MOBILE_KB_FEATURE
+                    && x != MOBILE_KB_DELTA_FEATURE
                     && x != MOBILE_SCHEDULE_FEATURE
                     && x != MOBILE_HOTWORDS_FEATURE
                     && x != MOBILE_SPEAKER_CLAIM_FEATURE
@@ -806,6 +850,96 @@ impl SyncMessage {
                     || snapshot.as_ref().is_some_and(|s| !valid_mobile_kb_snapshot(s))
                 {
                     return Err(SyncError::Invalid);
+                }
+            }
+            SyncBody::MobileKbDeltaQuery {
+                month,
+                date,
+                query,
+                archive_mode,
+                known_etag,
+                known_cursor,
+                ..
+            } => {
+                if !self
+                    .required_features
+                    .iter()
+                    .any(|f| f == MOBILE_KB_DELTA_FEATURE)
+                    || month.as_ref().is_some_and(|m| m.len() != 7)
+                    || date.as_ref().is_some_and(|d| d.len() != 10)
+                    || query.as_ref().is_some_and(|q| q.len() > 512)
+                    || archive_mode
+                        .as_ref()
+                        .is_some_and(|a| !matches!(a.as_str(), "active" | "archived" | "all"))
+                    || known_etag.as_ref().is_some_and(|e| !valid_etag(e))
+                    || known_cursor.is_some_and(|c| c > MAX_WIRE_INTEGER)
+                {
+                    return Err(SyncError::Invalid);
+                }
+            }
+            SyncBody::MobileKbDeltaSnapshot {
+                profile_id,
+                as_of,
+                mode,
+                etag,
+                base_etag,
+                cursor,
+                active_dates,
+                upserted_nodes,
+                removed_node_ids,
+                upserted_edges,
+                removed_edge_ids,
+                upserted_timeline,
+                removed_timeline_ids,
+                ..
+            } => {
+                as_of.validate().map_err(|_| SyncError::Invalid)?;
+                if !self
+                    .required_features
+                    .iter()
+                    .any(|f| f == MOBILE_KB_DELTA_FEATURE)
+                    || !valid_profile_id(profile_id)
+                    || !valid_etag(etag)
+                    || *cursor > MAX_WIRE_INTEGER
+                    || base_etag.as_ref().is_some_and(|e| !valid_etag(e))
+                    || !valid_active_dates(active_dates)
+                    || !valid_mobile_kb_nodes(upserted_nodes)
+                    || !valid_removed_ids(removed_node_ids, MAX_MOBILE_KB_NODES, 256)
+                    || !valid_mobile_kb_edges(upserted_edges)
+                    || !valid_removed_ids(removed_edge_ids, MAX_MOBILE_KB_EDGES, 256)
+                    || !valid_mobile_timeline_items(upserted_timeline)
+                    || !valid_removed_ids(removed_timeline_ids, MAX_MOBILE_KB_TIMELINE, 128)
+                {
+                    return Err(SyncError::Invalid);
+                }
+                match mode {
+                    MobileKbDeltaMode::NotModified => {
+                        if base_etag.is_some()
+                            || !active_dates.is_empty()
+                            || !upserted_nodes.is_empty()
+                            || !removed_node_ids.is_empty()
+                            || !upserted_edges.is_empty()
+                            || !removed_edge_ids.is_empty()
+                            || !upserted_timeline.is_empty()
+                            || !removed_timeline_ids.is_empty()
+                        {
+                            return Err(SyncError::Invalid);
+                        }
+                    }
+                    MobileKbDeltaMode::Delta => {
+                        if base_etag.is_none() {
+                            return Err(SyncError::Invalid);
+                        }
+                    }
+                    MobileKbDeltaMode::Full => {
+                        if base_etag.is_some()
+                            || !removed_node_ids.is_empty()
+                            || !removed_edge_ids.is_empty()
+                            || !removed_timeline_ids.is_empty()
+                        {
+                            return Err(SyncError::Invalid);
+                        }
+                    }
                 }
             }
             SyncBody::MobileScheduleQuery { .. } => {

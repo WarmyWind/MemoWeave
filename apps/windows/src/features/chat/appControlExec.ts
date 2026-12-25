@@ -69,7 +69,7 @@ export async function executeAppControl(
         title: '紧急停止全部采集',
         statusLabel: confirmed ? '已急停生效' : '急停已下发',
         tone: 'warn',
-        summary: '已立即停止所有本机麦克风、主动感知 VAD、窗口 OCR、手机采集授权与后台任务。需要恢复时对我说「恢复后台与新工作」即可。',
+        summary: '已立即停止所有本机麦克风、主动人声感知、窗口文字采集、手机采集授权与后台任务。需要恢复时对我说「恢复后台与新工作」即可。',
         rows: [
           { label: '本机采集与后台', value: '已全部停止', tone: 'warn' },
           { label: '数据安全', value: '已保存的历史记录保持不变', tone: 'ok' },
@@ -387,10 +387,10 @@ export async function executeAppControl(
       const memOn = mem?.kind === 'memory_settings' ? mem.settings.enabled : false;
       const rows: StatusRowItem[] = [
         { label: '本机工作记忆', value: memOn ? '已开启（本机加密存储）' : '未开启', tone: memOn ? 'ok' : 'warn', actionLabel: '管理', settingsTarget: 'memory' },
-        { label: '语音识别与 VAD (ASR/VAD)', value: audio?.kind === 'audio_capture_status' && audio.model_state === 'ready' ? '已就绪' : '待准备', tone: audio?.kind === 'audio_capture_status' && audio.model_state === 'ready' ? 'ok' : 'warn' },
-        { label: '声纹说话人模型 (Speaker)', value: imp?.kind === 'import_status' && imp.speech_state === 'ready' ? '已就绪' : '已内置按需加载', tone: 'ok' },
-        { label: '文档与截图文字识别 (OCR)', value: screen?.kind === 'screen_capture_status' && screen.model_state === 'ready' ? '已就绪' : (imp?.kind === 'import_status' ? imp.image_text_state : '待准备'), tone: screen?.kind === 'screen_capture_status' && screen.model_state === 'ready' ? 'ok' : 'warn' },
-        { label: '语义检索模型 (Embedding)', value: sem?.kind === 'semantic_status' ? `${sem.model_state === 'ready' ? '已就绪' : sem.model_state}${sem.indexed ? ' · 已建索引' : ' · 尚未建索引'}` : '待核对', tone: sem?.kind === 'semantic_status' && sem.model_state === 'ready' ? 'ok' : 'warn' },
+        { label: '离线语音识别与人声检测', value: audio?.kind === 'audio_capture_status' && audio.model_state === 'ready' ? '已就绪' : '待准备', tone: audio?.kind === 'audio_capture_status' && audio.model_state === 'ready' ? 'ok' : 'warn' },
+        { label: '声纹说话人识别', value: imp?.kind === 'import_status' && imp.speech_state === 'ready' ? '已就绪' : '已内置按需加载', tone: 'ok' },
+        { label: '文档与截图文字识别', value: screen?.kind === 'screen_capture_status' && screen.model_state === 'ready' ? '已就绪' : (imp?.kind === 'import_status' ? imp.image_text_state : '待准备'), tone: screen?.kind === 'screen_capture_status' && screen.model_state === 'ready' ? 'ok' : 'warn' },
+        { label: '本机语义检索模型', value: sem?.kind === 'semantic_status' ? `${sem.model_state === 'ready' ? '已就绪' : sem.model_state}${sem.indexed ? ' · 已建索引' : ' · 尚未建索引'}` : '待核对', tone: sem?.kind === 'semantic_status' && sem.model_state === 'ready' ? 'ok' : 'warn' },
       ];
       const card: AppControlCardData = {
         card: 'receipt',

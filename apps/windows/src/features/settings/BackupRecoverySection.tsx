@@ -55,7 +55,7 @@ export function DbHealthMaintenanceSection({
   }, [connected, refreshRevision, loadHealth]);
 
   return (
-    <section className="data-settings bkp-section" aria-label="SQLite 数据库健康与维护">
+    <section className="data-settings bkp-section" aria-label="本机资料库健康与维护">
       <DbHealthCard
         connected={connected}
         health={health}
@@ -151,7 +151,7 @@ export function BackupRecoverySection({
             {showDbHealth ? '端到端加密备份、恢复与数据库健康' : '端到端加密备份与恢复'}
           </h2>
           <p>{showDbHealth
-            ? '离线备份所有本机知识与记录，使用恢复密钥实现零信任跨机恢复，并维护 SQLite 数据库完整性。'
+            ? '离线备份所有本机知识与记录，使用恢复密钥实现跨机安全恢复，并维护本机资料库完整性。'
             : '离线加密备份全部本机知识与记录，使用恢复密钥实现跨机安全恢复。'}</p>
         </div>
       </div>

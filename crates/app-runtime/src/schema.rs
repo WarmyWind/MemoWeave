@@ -6,6 +6,7 @@ pub fn registry() -> Result<MigrationRegistry> {
     let business = [
         memoweave_job_runtime::migration(),
         memoweave_storage::compressed_blob_migration(),
+        memoweave_storage::hot_path_indexes_migration(),
         memoweave_ingestion::migration(),
         memoweave_ingestion::binary_retention_migration(),
         memoweave_ingestion::canonical_links::canonical_links_migration(),
@@ -13,6 +14,7 @@ pub fn registry() -> Result<MigrationRegistry> {
         memoweave_ingestion::reassessment_migration(),
         memoweave_ingestion::batch_jobs::batch_jobs_migration(),
         memoweave_ingestion::document_versions::migration(),
+        memoweave_ingestion::hot_path_indexes_migration(),
         memoweave_sync::device_trust::migration(),
         memoweave_sync::transfers::migration(),
         memoweave_sync::control_ledger::migration(),
@@ -88,6 +90,8 @@ pub fn registry() -> Result<MigrationRegistry> {
     registry.register(crate::kb_store::audio_attribution_and_folder_organizer_migration())?;
     #[cfg(windows)]
     registry.register(crate::kb_store::watched_folders_and_audio_bookmarks_migration())?;
+    #[cfg(windows)]
+    registry.register(crate::kb_store::hot_path_indexes_migration())?;
     #[cfg(windows)]
     registry.register(crate::perception_policy::migration())?;
     Ok(registry)

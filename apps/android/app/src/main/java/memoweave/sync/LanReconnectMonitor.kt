@@ -39,14 +39,29 @@ internal class LanReconnectController(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val scheduleTask: (delayMs: Long, action: () -> Unit) -> CancellableHandle,
     private val onReconnectReady: () -> Unit,
+    private val retryBackoffDelaysMs: LongArray = DEFAULT_RETRY_BACKOFF_MS,
 ) {
     private val lock = Any()
     private var currentWifiNetworkKey: String? = null
     private var activeWifiNetworkKey: String? = null
     private var ipv4ReadyNetworkKey: String? = null
     private var pendingHandle: CancellableHandle? = null
+    private var retryHandle: CancellableHandle? = null
     private var pendingSeq: Long = 0L
+    private var retrySeq: Long = 0L
+    private var retryAttemptsForActiveWifi: Int = 0
     private var lastTriggerAtMs: Long = Long.MIN_VALUE
+
+    internal fun activeNetworkKeyForTest(): String? = synchronized(lock) { activeWifiNetworkKey }
+
+    internal fun scheduledRetryAttemptCount(): Int = synchronized(lock) { retryAttemptsForActiveWifi }
+
+    private fun cancelRetryLocked() {
+        retrySeq++
+        retryHandle?.cancel()
+        retryHandle = null
+        retryAttemptsForActiveWifi = 0
+    }
 
     /**
      * Records the current default network state without triggering an immediate sync
@@ -81,6 +96,7 @@ internal class LanReconnectController(
                 pendingSeq++
                 pendingHandle?.cancel()
                 pendingHandle = null
+                cancelRetryLocked()
                 return
             }
             currentWifiNetworkKey = networkKey
@@ -100,6 +116,7 @@ internal class LanReconnectController(
                     pendingSeq++
                     pendingHandle?.cancel()
                     pendingHandle = null
+                    cancelRetryLocked()
                 }
                 return
             }
@@ -116,6 +133,7 @@ internal class LanReconnectController(
                     pendingSeq++
                     pendingHandle?.cancel()
                     pendingHandle = null
+                    cancelRetryLocked()
                 }
                 return
             }
@@ -133,9 +151,61 @@ internal class LanReconnectController(
         val shouldSchedule = previousKey == null || previousKey != networkKey
         if (!shouldSchedule) return
         pendingHandle?.cancel()
+        cancelRetryLocked()
         val scheduledSeq = ++pendingSeq
         pendingHandle = scheduleTask(debounceMs) {
             fireIfStillPending(scheduledSeq)
+        }
+    }
+
+    /**
+     * Records the result of a reconnect sync attempt. If Desktop was temporarily unreachable
+     * (e.g., laptop still waking from sleep when the phone entered Wi-Fi), schedules bounded
+     * exponential wake-up retries while remaining on the same Wi-Fi network with valid IPv4.
+     * Immediately resets retries upon success or network loss.
+     */
+    fun onReconnectAttemptOutcome(
+        networkKey: String?,
+        succeeded: Boolean,
+        hostUnreachable: Boolean,
+    ) {
+        synchronized(lock) {
+            val active = activeWifiNetworkKey
+            if (active == null || (networkKey != null && active != networkKey)) {
+                cancelRetryLocked()
+                return
+            }
+            if (succeeded || !hostUnreachable) {
+                cancelRetryLocked()
+                return
+            }
+            if (retryAttemptsForActiveWifi >= retryBackoffDelaysMs.size) {
+                retryHandle?.cancel()
+                retryHandle = null
+                return
+            }
+            val delayMs = retryBackoffDelaysMs[retryAttemptsForActiveWifi]
+            retryAttemptsForActiveWifi++
+            retryHandle?.cancel()
+            val seq = ++retrySeq
+            retryHandle = scheduleTask(delayMs) {
+                fireRetryIfStillCurrent(seq, active)
+            }
+        }
+    }
+
+    private fun fireRetryIfStillCurrent(seq: Long, expectedNetworkKey: String) {
+        val shouldFire = synchronized(lock) {
+            if (seq != retrySeq || activeWifiNetworkKey != expectedNetworkKey) {
+                false
+            } else {
+                retryHandle = null
+                lastTriggerAtMs = nowMs()
+                true
+            }
+        }
+        if (shouldFire) {
+            onReconnectReady()
         }
     }
 
@@ -152,6 +222,7 @@ internal class LanReconnectController(
                 pendingSeq++
                 pendingHandle?.cancel()
                 pendingHandle = null
+                cancelRetryLocked()
             }
         }
     }
@@ -164,6 +235,7 @@ internal class LanReconnectController(
             pendingSeq++
             pendingHandle?.cancel()
             pendingHandle = null
+            cancelRetryLocked()
         }
     }
 
@@ -190,6 +262,7 @@ internal class LanReconnectController(
     companion object {
         const val DEFAULT_DEBOUNCE_MS = 1_800L
         const val DEFAULT_MIN_TRIGGER_INTERVAL_MS = 5_000L
+        val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(2_500L, 6_000L, 14_000L, 28_000L)
     }
 }
 
@@ -337,14 +410,34 @@ object LanReconnectMonitor {
 
     private fun triggerReconnectSync(app: Context) {
         if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) return
+        val decision = SyncPowerAndNetworkPolicy.evaluateAutoSync(
+            env = SyncPowerAndNetworkPolicy.inspect(app),
+            isUrgentFlush = true,
+        )
+        if (!decision.shouldRunAutoSync) return
+        val activeKey = synchronized(lock) { controller?.activeNetworkKeyForTest() }
         discoveryExecutor.execute {
             runCatching {
                 val client = NativeSyncClient(app)
                 if (client.paired() == null) return@execute
-                // Proactively discover Desktop on LAN in case Desktop IP changed via DHCP while offline.
-                runCatching { client.tryRelocatePairedHostOnLan(timeoutMs = 2_000L, force = true) }
-                // Unified bidirectional sync: flush offline notes & bookmarks, upload audio, pull receipts & Timeline.
-                SyncCoordinator.syncAllWithDesktop(app, silent = true)
+                // Proactively discover Desktop on LAN (unicast last-known IP + broadcast) in case DHCP changed.
+                runCatching { client.tryRelocatePairedHostOnLan(timeoutMs = 1_800L, force = true) }
+                // Unified bidirectional sync: flush offline notes & bookmarks, upload audio, pull delta KB & Timeline.
+                val report = SyncCoordinator.runUnifiedSyncBlocking(
+                    context = app,
+                    day = SyncCoordinator.todayDay(),
+                    silent = true,
+                    scheduleFollowUp = true,
+                )
+                if (report != null) {
+                    synchronized(lock) {
+                        controller?.onReconnectAttemptOutcome(
+                            networkKey = activeKey,
+                            succeeded = report.anyOk && !report.hostUnreachable,
+                            hostUnreachable = report.hostUnreachable,
+                        )
+                    }
+                }
             }
         }
     }

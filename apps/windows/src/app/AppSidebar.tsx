@@ -132,6 +132,7 @@ export function AppSidebar({
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const renameCancelledRef = useRef(false);
   const primaryNavRef = useRef<HTMLElement>(null);
   const primaryNavPillStyle = useSlidingIndicator(
     primaryNavRef,
@@ -151,6 +152,21 @@ export function AppSidebar({
     }
   }, [settings]);
 
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmDeleteId(null);
+      }
+    }
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [confirmDeleteId]);
+
   const trimmedQuery = settingsQuery.trim();
   const filteredSettingsItems = useMemo(
     () => (trimmedQuery ? searchSettingsItems(trimmedQuery) : []),
@@ -163,6 +179,11 @@ export function AppSidebar({
   );
 
   function commitRename(session: SavedChatSession) {
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      setEditingSessionId(null);
+      return;
+    }
     const trimmed = editTitleDraft.trim();
     setEditingSessionId(null);
     if (trimmed && trimmed !== session.title) {
@@ -172,13 +193,14 @@ export function AppSidebar({
 
   return (
     <aside className={`rail${settings ? ' rail-settings' : ''}${onboardingOpen && !settings ? ' rail-onboarding' : ''}`}>
-      <div className="brand" data-tauri-drag-region aria-label="织记">
-        <div className="brand-mark">
+      <div className="brand" aria-label="织记">
+        <div className="brand-mark" data-tauri-drag-region>
           <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" aria-hidden="true">
             <path d="m7 4 20 20M4 9l19 19M4 18l10 10M18 4l10 10M25 4 5 24M28 9 9 28M28 18 18 28M14 4 4 14" />
           </svg>
           <span className="brand-name" aria-hidden="true">织记</span>
         </div>
+        <div className="brand-drag-spacer" data-tauri-drag-region aria-hidden="true" />
         {!settings && onNewChat && (
           <button
             type="button"
@@ -208,7 +230,8 @@ export function AppSidebar({
               value={settingsQuery}
               onChange={e => setSettingsQuery(e.target.value)}
               onKeyDown={e => {
-                if (e.key === 'Escape' && settingsQuery) {
+                if (e.key === 'Escape' && settingsQuery && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
                   e.stopPropagation();
                   setSettingsQuery('');
                 }
@@ -310,7 +333,7 @@ export function AppSidebar({
         </>
       ) : (
         <>
-          <button type="button" className="rail-search" aria-label="搜索本地记忆" title="搜索本地工作记忆 (Ctrl+K)" onClick={onOpenSearch}>
+          <button type="button" className="rail-search" aria-label="搜索本地记忆与快捷命令" title="打开命令面板与记忆搜索 (Ctrl+K)" onClick={onOpenSearch}>
             <Search size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>搜索记忆</span><span className="rail-shortcut">Ctrl+K</span>
           </button>
@@ -366,7 +389,8 @@ export function AppSidebar({
                   placeholder="筛选历史对话…"
                   onChange={e => setHistoryQuery(e.target.value)}
                   onKeyDown={e => {
-                    if (e.key === 'Escape') {
+                    if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                      e.preventDefault();
                       e.stopPropagation();
                       setHistoryQuery('');
                       setHistorySearchOpen(false);
@@ -423,8 +447,10 @@ export function AppSidebar({
                                   onChange={e => setEditTitleDraft(e.target.value)}
                                   onBlur={() => commitRename(session)}
                                   onKeyDown={e => {
-                                    if (e.key === 'Escape') {
+                                    if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                      e.preventDefault();
                                       e.stopPropagation();
+                                      renameCancelledRef.current = true;
                                       setEditingSessionId(null);
                                     }
                                   }}
@@ -488,6 +514,7 @@ export function AppSidebar({
                                       aria-label={`重命名对话 ${session.title}`}
                                       onClick={e => {
                                         e.stopPropagation();
+                                        renameCancelledRef.current = false;
                                         setConfirmDeleteId(null);
                                         setEditTitleDraft(session.title || '');
                                         setEditingSessionId(session.id);

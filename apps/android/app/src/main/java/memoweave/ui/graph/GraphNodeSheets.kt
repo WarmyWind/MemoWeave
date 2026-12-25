@@ -6,20 +6,29 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import memoweave.syncwire.MobileKbEdge
 import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileTimelineItem
+import memoweave.ui.LocalCrossLinkEngine
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
 import memoweave.ui.theme.SyncDialogSystemBars
+import memoweave.ui.timeline.timelineEntryBadgeLabel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -33,6 +42,7 @@ fun GraphNodeDetailSheet(
     onToggleArchive: (MobileKbNode, Boolean) -> Unit,
     onDelete: (MobileKbNode) -> Unit,
     onDismiss: () -> Unit,
+    onOpenTimelineEntry: ((MobileTimelineItem) -> Unit)? = null,
 ) {
     val colors = MemoWeaveTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -50,14 +60,7 @@ fun GraphNodeDetailSheet(
         }.distinctBy { "${it.second.id}:${it.third}" }
     }
     val linkedEvents = remember(node, timelineEntries) {
-        val needle = node.label.lowercase()
-        timelineEntries.filter { !it.archived && (
-            it.title.lowercase().contains(needle) ||
-                it.body.lowercase().contains(needle) ||
-                it.project_label?.lowercase() == needle ||
-                it.tags.any { t -> t.equals(node.label, ignoreCase = true) }
-            )
-        }.take(5)
+        LocalCrossLinkEngine.findTimelineEntriesForGraphNode(node, timelineEntries, maxResults = 8)
     }
 
     ModalBottomSheet(
@@ -162,17 +165,78 @@ fun GraphNodeDetailSheet(
 
             if (linkedEvents.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("关联时间线记录 · ${linkedEvents.size}", style = MaterialTheme.typography.labelLarge.copy(color = colors.textSecondary, fontWeight = FontWeight.SemiBold))
-                    linkedEvents.forEach { ev ->
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            color = colors.surfaceMuted,
-                        ) {
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(ev.title, style = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${ev.occurred_date} ${ev.occurred_time}", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                    Text(
+                        "本地关联记录 · ${linkedEvents.size}",
+                        style = MaterialTheme.typography.labelLarge.copy(color = colors.textSecondary, fontWeight = FontWeight.SemiBold),
+                    )
+                    linkedEvents.forEach { hit ->
+                        val ev = hit.item
+                        val cardContent: @Composable () -> Unit = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Surface(shape = RoundedCornerShape(99.dp), color = colors.brandSoft) {
+                                            Text(
+                                                timelineEntryBadgeLabel(ev),
+                                                style = MaterialTheme.typography.labelSmall.copy(color = colors.brandDark),
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        Text(
+                                            "${ev.occurred_date} ${ev.occurred_time} · ${hit.matchedVia}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        ev.title,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            color = colors.textPrimary,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (onOpenTimelineEntry != null) {
+                                    Icon(
+                                        MemoWeaveIcons.ChevronRight,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
                             }
+                        }
+                        if (onOpenTimelineEntry != null) {
+                            Surface(
+                                onClick = { onOpenTimelineEntry(ev) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { contentDescription = "打开关联记录：${ev.title}" },
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.surfaceMuted,
+                                border = BorderStroke(1.dp, colors.border),
+                                content = cardContent,
+                            )
+                        } else {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.surfaceMuted,
+                                border = BorderStroke(1.dp, colors.border),
+                                content = cardContent,
+                            )
                         }
                     }
                 }
@@ -182,31 +246,34 @@ fun GraphNodeDetailSheet(
                 OutlinedButton(
                     onClick = { onDismiss(); onEdit(node) },
                     modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     shape = RoundedCornerShape(10.dp),
                 ) {
                     Icon(MemoWeaveIcons.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("编辑")
+                    Spacer(Modifier.width(4.dp))
+                    Text("编辑", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = { onToggleArchive(node, !node.archived); onDismiss() },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1.1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     shape = RoundedCornerShape(10.dp),
                 ) {
                     Icon(MemoWeaveIcons.Archive, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text(if (node.archived) "取消归档" else "归档")
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (node.archived) "取消归档" else "归档", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = { onDelete(node); onDismiss() },
                     modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.liveRed),
                     border = BorderStroke(1.dp, colors.liveRedBorder),
                 ) {
                     Icon(MemoWeaveIcons.Trash, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("删除")
+                    Spacer(Modifier.width(4.dp))
+                    Text("删除", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -222,6 +289,7 @@ fun GraphNodeEditorSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = MemoWeaveTheme.colors
+    val focusManager = LocalFocusManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var kind by remember(editing) { mutableStateOf(editing?.kind?.takeIf { k -> GRAPH_EDITABLE_KINDS.any { it.first == k } } ?: "project") }
     var title by remember(editing) { mutableStateOf(editing?.label ?: "") }
@@ -230,6 +298,17 @@ fun GraphNodeEditorSheet(
     var aliasesText by remember(editing) { mutableStateOf(editing?.aliases?.joinToString(", ") ?: "") }
     var tagsText by remember(editing) { mutableStateOf(editing?.tags?.joinToString(", ") ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
+
+    fun submitNode() {
+        val t = title.trim()
+        if (t.isEmpty()) {
+            error = "请输入节点名称"
+            return
+        }
+        val aliases = aliasesText.split(",", "，").map { it.trim() }.filter { it.isNotEmpty() }
+        val tags = tagsText.split(",", "，", " ").map { it.trim().removePrefix("#") }.filter { it.isNotEmpty() }
+        onSave(kind, t, summary.trim(), tags, aliases, role.trim().takeIf { it.isNotEmpty() })
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -280,6 +359,8 @@ fun GraphNodeEditorSheet(
                 label = { Text("节点名称") },
                 placeholder = { Text("例如：阿波罗重构 / 林知微") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
             )
@@ -290,6 +371,8 @@ fun GraphNodeEditorSheet(
                     label = { Text("角色 / 身份") },
                     placeholder = { Text("例如：产品负责人") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                 )
@@ -311,6 +394,8 @@ fun GraphNodeEditorSheet(
                     label = { Text("别名") },
                     placeholder = { Text("知微, Apollo") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Next) }),
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                 )
@@ -320,31 +405,31 @@ fun GraphNodeEditorSheet(
                     label = { Text("标签") },
                     placeholder = { Text("核心, Q4") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submitNode() }),
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                 )
             }
-            error?.let { Text(it, color = colors.liveRed, style = MaterialTheme.typography.bodySmall) }
+            error?.let { Text(it, color = colors.amberText, style = MaterialTheme.typography.bodySmall) }
+            if (!paired) {
+                Text(
+                    "离线节点已安全保存在本机，连上电脑后自动同步",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                )
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f).heightIn(min = 46.dp), shape = RoundedCornerShape(12.dp)) {
-                    Text("取消")
+                    Text("取消", maxLines = 1)
                 }
                 Button(
-                    onClick = {
-                        val t = title.trim()
-                        if (t.isEmpty()) {
-                            error = "请输入节点名称"
-                            return@Button
-                        }
-                        val tags = tagsText.split(",", "，", " ").map { it.trim().removePrefix("#") }.filter { it.isNotEmpty() }
-                        val aliases = aliasesText.split(",", "，").map { it.trim() }.filter { it.isNotEmpty() }
-                        onSave(kind, t, summary.trim(), tags, aliases, role.trim().takeIf { it.isNotEmpty() })
-                    },
+                    onClick = { submitNode() },
                     modifier = Modifier.weight(1.4f).heightIn(min = 46.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.brand, contentColor = colors.onBrand),
                 ) {
-                    Text(if (paired) "保存并同步电脑" else "保存到本机")
+                    Text(if (paired) "保存并同步电脑" else "保存到本机", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

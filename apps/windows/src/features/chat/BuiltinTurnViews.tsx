@@ -1,5 +1,6 @@
 import { Fragment, memo, Suspense } from 'react';
 import type { BuiltinSession, BuiltinTurn, ChatCitation, SavedChatSession, SavedChatTurn } from '../../bridge';
+import { AnswerInsightsStrip } from './AnswerInsightsStrip';
 import { AppControlCard } from './AppControlCard';
 import type { AppControlHost } from './appControlTypes';
 import { BuiltinAnswer } from './BuiltinAnswer';
@@ -157,6 +158,7 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
   model,
   sending,
   drawerTurnId,
+  isLatestTurn = false,
   onSendPrompt,
   onRetryTurn,
   onSessionUpdated,
@@ -170,6 +172,7 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
   model: string | null;
   sending: boolean;
   drawerTurnId: string | null;
+  isLatestTurn?: boolean;
   onSendPrompt: (text: string) => void;
   onRetryTurn?: (turnId: string, text: string) => void;
   onSessionUpdated: (next: BuiltinSession) => void;
@@ -219,15 +222,27 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
               </Suspense>
             )}
             {completed && !!turn.answer && (
-              <MessageActionBar
-                copyText={turn.answer}
-                citations={visibleCitations}
-                activeSources={drawerTurnId === turn.id}
-                onOpenSources={() => onToggleSources(turn.id, visibleCitations)}
-                onRegenerate={() => triggerRetry(turn.question)}
-                regenerateDisabled={sending || Boolean(session.busy)}
-                metaLabel={[model || '内置助手', timeStr].filter(Boolean).join(' · ')}
-              />
+              <>
+                <MessageActionBar
+                  copyText={turn.answer}
+                  citations={visibleCitations}
+                  activeSources={drawerTurnId === turn.id}
+                  onOpenSources={() => onToggleSources(turn.id, visibleCitations)}
+                  onRegenerate={() => triggerRetry(turn.question)}
+                  regenerateDisabled={sending || Boolean(session.busy)}
+                  metaLabel={[model || '内置助手', timeStr].filter(Boolean).join(' · ')}
+                />
+                <AnswerInsightsStrip
+                  question={turn.question}
+                  answer={turn.answer}
+                  citations={visibleCitations}
+                  decisionEvolutions={turn.decision_evolutions}
+                  openCommitments={turn.open_commitments}
+                  showFollowups={isLatestTurn && !sending && !session.busy}
+                  disabled={sending || Boolean(session.busy)}
+                  onSelectFollowup={onSendPrompt}
+                />
+              </>
             )}
           </div>
         </div>

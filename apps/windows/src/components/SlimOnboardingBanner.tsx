@@ -1,4 +1,4 @@
-import { CloudDownload, Package, Square, X } from 'lucide-react';
+import { CloudDownload, Package, RotateCcw, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -14,6 +14,7 @@ import {
   clampProgressPercent,
   formatHydrationBytes,
   formatHydrationStage,
+  formatRuntimeComponentLabel,
   isHydrationCancelledError,
   resolveComponentManifestDefaults,
   shouldShowSlimOnboardingBanner,
@@ -128,16 +129,25 @@ export function SlimOnboardingBanner({
   const stage = formatHydrationStage(progress?.state ?? 'idle');
   const pct = clampProgressPercent(progress?.percent ?? 0);
   const showProgress = Boolean(progress && progress.state !== 'idle');
+  const isActiveTransfer =
+    progress?.state === 'downloading' || progress?.state === 'verifying' || progress?.state === 'extracting';
+  const isCancelled = progress?.state === 'cancelled';
 
   return (
-    <section className="slim-banner" role="region" aria-label="轻量版首次启动组件提示">
+    <section
+      className="slim-banner"
+      data-testid="slim-onboarding-banner"
+      data-tone={error || isCancelled ? 'warning' : 'accent'}
+      role="region"
+      aria-label="轻量版首次启动组件提示"
+    >
       <div className="slim-banner-row">
         <div className="slim-banner-copy">
           <span className="slim-banner-icon" aria-hidden="true"><Package /></span>
           <div className="slim-banner-text">
-            <strong>轻量版首次启动：尚未安装本机语音 / OCR / 向量组件包</strong>
+            <strong>轻量版首次启动：还需安装本机语音、文字识别与语义检索组件</strong>
             <small>
-              缺少 {summary.missingCount} 项本机组件（约 {summary.sizeLabel}），自动适配中国大陆加速节点，支持断点续传与强制 SHA-256 校验。
+              待补齐 {summary.missingCount} 项离线组件（约 {summary.sizeLabel}），自动优选中国大陆加速节点，支持断点续传与安全完整性校验。
             </small>
           </div>
         </div>
@@ -145,7 +155,7 @@ export function SlimOnboardingBanner({
           {progress?.state === 'downloading' ? (
             <button
               type="button"
-              className="slim-banner-btn slim-banner-secondary"
+              className="slim-banner-btn slim-banner-secondary is-warn"
               disabled={cancelling}
               onClick={() => void handleCancel()}
             >
@@ -159,12 +169,20 @@ export function SlimOnboardingBanner({
               disabled={busy}
               onClick={() => void handleOneClickDownload()}
             >
-              <CloudDownload aria-hidden="true" />
-              <span>{busy ? '下载校验中…' : '一键下载本机语音/OCR/向量组件包'}</span>
+              {error ? <RotateCcw aria-hidden="true" /> : <CloudDownload aria-hidden="true" />}
+              <span>
+                {busy
+                  ? '下载校验中…'
+                  : error
+                    ? '重试安装离线组件'
+                    : isCancelled
+                      ? '继续断点下载'
+                      : '一键安装本机离线组件'}
+              </span>
             </button>
           )}
           <button type="button" className="slim-banner-btn slim-banner-secondary" onClick={onOpenRuntimeSettings}>
-            前往组件设置
+            组件与节点设置
           </button>
           <button
             type="button"
@@ -180,15 +198,34 @@ export function SlimOnboardingBanner({
       {showProgress && progress && (
         <div className="slim-banner-progress" role="status" aria-live="polite">
           <div className="slim-banner-progress-head">
-            <span>{progress.component_id ? `${progress.component_id} · ` : ''}{stage.label}</span>
+            <span data-component-id={progress.component_id || undefined}>
+              {formatRuntimeComponentLabel(progress.component_id)} · {stage.label}
+            </span>
             <span>{pct}% · {formatHydrationBytes(progress.downloaded_bytes, progress.total_bytes)}</span>
           </div>
           <div className="slim-banner-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-            <div className="slim-banner-fill" data-tone={stage.tone} style={{ width: `${pct}%` }} />
+            <div
+              className={`slim-banner-fill${isActiveTransfer ? ' is-animated' : ''}`}
+              data-tone={stage.tone}
+              style={{ width: `${pct}%` }}
+            />
           </div>
         </div>
       )}
-      {error && <p className="slim-banner-err" role="alert">{error}</p>}
+      {error && (
+        <div className="slim-banner-err-row" role="alert">
+          <p className="slim-banner-err">{error}</p>
+          <button
+            type="button"
+            className="slim-banner-retry-link"
+            disabled={busy}
+            onClick={() => void handleOneClickDownload()}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>重试</span>
+          </button>
+        </div>
+      )}
     </section>
   );
 }

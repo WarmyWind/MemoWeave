@@ -10,10 +10,7 @@ use self::parse::{
     split_corpus_sections,
 };
 use crate::{
-    desktop_root::{
-        DesktopRoot,
-        kb_curation::{nodes_merge_conflict, parse_person_tokens},
-    },
+    desktop_root::DesktopRoot,
     kb_index::extract_terms,
     kb_store::{KbStore, StoredArchive, StoredNodeOverride, StoredTimelineEntry, now_ms},
 };
@@ -23,129 +20,12 @@ use memoweave_desktop::{
 };
 use memoweave_domain::{OccurrenceTime, RunId};
 use memoweave_policy::{Stage, UseScope};
-use pinyin::ToPinyin;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn fp(seed: &str) -> String {
     format!("{:x}", Sha256::digest(seed.as_bytes()))
-}
-
-fn pinyin_key(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.trim().chars() {
-        if let Some(py) = ch.to_pinyin() {
-            out.push_str(py.plain());
-        } else if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
-    out
-}
-
-fn is_phase_or_direction_zh(c: char) -> bool {
-    matches!(
-        c,
-        '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
-            | '两' | '初' | '终' | '首' | '末'
-            | '东' | '南' | '西' | '北' | '中' | '上' | '下' | '左' | '右' | '前' | '后'
-            | '内' | '外' | '甲' | '乙' | '丙' | '丁'
-    )
-}
-
-/// Returns true when two 1-edit-apart lowercase strings differ ONLY by a digit, version,
-/// phase, direction, quarter, or standalone single-letter variant token (e.g. `项目一期` vs `项目二期`,
-/// `灯塔计划v1` vs `灯塔计划v2`, `方案a` vs `方案b`, `华东集群` vs `华南集群`, `q1` vs `q2`).
-fn differs_only_by_unit_variant(a_lc: &str, b_lc: &str) -> bool {
-    let ca: Vec<char> = a_lc.chars().collect();
-    let cb: Vec<char> = b_lc.chars().collect();
-    let (la, lb) = (ca.len(), cb.len());
-    if la == lb {
-        let mut diff_idx = None;
-        for k in 0..la {
-            if ca[k] != cb[k] {
-                if diff_idx.is_some() {
-                    return false;
-                }
-                diff_idx = Some(k);
-            }
-        }
-        let Some(k) = diff_idx else {
-            return false;
-        };
-        let (x, y) = (ca[k], cb[k]);
-        if x.is_ascii_digit() || y.is_ascii_digit() {
-            return true;
-        }
-        if is_phase_or_direction_zh(x) && is_phase_or_direction_zh(y) {
-            return true;
-        }
-        if x.is_ascii_alphabetic() && y.is_ascii_alphabetic() {
-            let left_alpha = k > 0 && ca[k - 1].is_ascii_alphabetic();
-            let right_alpha = k + 1 < la && ca[k + 1].is_ascii_alphabetic();
-            if !left_alpha && !right_alpha {
-                return true;
-            }
-        }
-        return false;
-    }
-    if la.abs_diff(lb) == 1 {
-        let (longer, shorter) = if la > lb { (&ca, &cb) } else { (&cb, &ca) };
-        let mut k = 0;
-        while k < shorter.len() && longer[k] == shorter[k] {
-            k += 1;
-        }
-        if longer[k + 1..] != shorter[k..] {
-            return false;
-        }
-        let ch = longer[k];
-        if ch.is_ascii_digit() || is_phase_or_direction_zh(ch) {
-            return true;
-        }
-        if ch.is_ascii_alphabetic() {
-            let left_alpha = k > 0 && longer[k - 1].is_ascii_alphabetic();
-            let right_alpha = k + 1 < longer.len() && longer[k + 1].is_ascii_alphabetic();
-            if !left_alpha && !right_alpha {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn han_count(s: &str) -> usize {
-    s.chars().filter(|&c| crate::kb_index::is_han(c)).count()
-}
-
-fn edit_distance_le_1(a: &str, b: &str) -> bool {
-    let ca: Vec<char> = a.chars().collect();
-    let cb: Vec<char> = b.chars().collect();
-    let (la, lb) = (ca.len(), cb.len());
-    if la.abs_diff(lb) > 1 {
-        return false;
-    }
-    let (mut i, mut j, mut edits) = (0, 0, 0);
-    while i < la && j < lb {
-        if ca[i] == cb[j] {
-            i += 1;
-            j += 1;
-        } else {
-            edits += 1;
-            if edits > 1 {
-                return false;
-            }
-            if la > lb {
-                i += 1;
-            } else if lb > la {
-                j += 1;
-            } else {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    edits + (la - i) + (lb - j) <= 1
 }
 
 fn format_ms_date(ms: i64) -> String {
@@ -229,6 +109,7 @@ fn build_value_conflict_proposals(claims: Vec<FieldClaim>) -> Vec<DraftProposal>
             "owner" => "负责人",
             "deadline" => "截止日期",
             "status" => "当前状态",
+            "decision_choice" => "方案选型",
             _ => field,
         };
         let newest = list.last().unwrap();
@@ -271,127 +152,37 @@ fn build_value_conflict_proposals(claims: Vec<FieldClaim>) -> Vec<DraftProposal>
     out
 }
 
-fn keep_priority(n: &KbGraphNode, created_ms_map: &BTreeMap<String, i64>) -> (u8, u32, u8, u8, u8, usize, i64) {
-    let entity_backed = u8::from(n.entity.is_some() || n.id.starts_with("entity:"));
-    let system_or_evidence = n.evidence_count.max(u32::from(n.origin == "system"));
-    let is_system = u8::from(n.origin == "system");
-    let is_verified = u8::from(n.verified);
-    let has_meta = u8::from(n.role.is_some() || n.identity.is_some());
-    let richness = n.summary.chars().count() + n.aliases.len() * 8;
-    let created_neg = -created_ms_map.get(&n.id).copied().unwrap_or(0);
-    (entity_backed, system_or_evidence, is_system, is_verified, has_meta, richness, created_neg)
-}
-
 fn detect_entity_duplicates(
     nodes: &[KbGraphNode],
     edges: &[memoweave_desktop::KbGraphEdge],
     created_ms_map: &BTreeMap<String, i64>,
 ) -> Vec<DraftProposal> {
-    let active: Vec<&KbGraphNode> = nodes
-        .iter()
-        .filter(|n| !n.archived && matches!(n.kind.as_str(), "person" | "project" | "topic" | "decision"))
-        .collect();
-    let mut neighbors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for e in edges {
-        neighbors.entry(e.from.as_str()).or_default().insert(e.to.as_str());
-        neighbors.entry(e.to.as_str()).or_default().insert(e.from.as_str());
-    }
-    let mut out = Vec::new();
-    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for i in 0..active.len() {
-        let a = active[i];
-        let a_core = if a.kind == "person" { parse_person_tokens(&a.label).0 } else { a.label.trim().to_owned() };
-        let a_lc = a_core.to_lowercase();
-        let a_py = pinyin_key(&a_core);
-        if a_lc.chars().count() < 2 {
-            continue;
-        }
-        for &b in active.iter().skip(i + 1) {
-            if a.kind != b.kind || nodes_merge_conflict(a, b) {
-                continue;
-            }
-            let b_core = if b.kind == "person" { parse_person_tokens(&b.label).0 } else { b.label.trim().to_owned() };
-            let b_lc = b_core.to_lowercase();
-            if b_lc.chars().count() < 2 {
-                continue;
-            }
-            let b_py = pinyin_key(&b_core);
-            let alias_overlap = a.aliases.iter().any(|x| x.trim().eq_ignore_ascii_case(&b_core) || x.trim().eq_ignore_ascii_case(b.label.trim()))
-                || b.aliases.iter().any(|x| x.trim().eq_ignore_ascii_case(&a_core) || x.trim().eq_ignore_ascii_case(a.label.trim()))
-                || a.aliases.iter().any(|x| {
-                    let xl = x.trim().to_lowercase();
-                    xl.chars().count() >= 2 && b.aliases.iter().any(|y| y.trim().to_lowercase() == xl)
-                });
-            let shared_cooccurrence = (a.project_id.is_some() && a.project_id == b.project_id)
-                || (a.source.is_some() && a.source == b.source)
-                || neighbors
-                    .get(a.id.as_str())
-                    .zip(neighbors.get(b.id.as_str()))
-                    .is_some_and(|(na, nb)| !na.is_disjoint(nb));
-            let ca: Vec<char> = a_core.chars().collect();
-            let cb: Vec<char> = b_core.chars().collect();
-            let same_first_char = !ca.is_empty() && !cb.is_empty() && ca[0] == cb[0];
-            let shared_han = ca
-                .iter()
-                .filter(|c| crate::kb_index::is_han(**c) && cb.contains(c))
-                .count();
-            let max_len = ca.len().max(cb.len());
-            let phonetic_corroborated = if a.kind == "person" {
-                shared_cooccurrence
-                    || (same_first_char
-                        && (shared_han >= 2 || (ca.len() >= 3 && cb.len() >= 3 && shared_han >= 1)))
-            } else {
-                shared_cooccurrence
-                    || (same_first_char && max_len >= 3 && shared_han * 3 >= max_len * 2)
-            };
-            let unit_variant_diff = a_lc != b_lc && differs_only_by_unit_variant(&a_lc, &b_lc);
-            let phonetic_match = han_count(&a_core) >= 2
-                && han_count(&b_core) >= 2
-                && a_lc != b_lc
-                && !a_py.is_empty()
-                && a_py == b_py
-                && !unit_variant_diff
-                && phonetic_corroborated;
-            let near_dup = a_lc == b_lc
-                || (!unit_variant_diff
-                    && a_lc.chars().count() >= 3
-                    && b_lc.chars().count() >= 3
-                    && edit_distance_le_1(&a_lc, &b_lc)
-                    && a_lc.chars().next() == b_lc.chars().next());
-            let (reason, conf) = if alias_overlap {
-                ("别名或代号重叠，疑似同一实体", 0.95f64)
-            } else if phonetic_match {
-                ("中文拼音完全一致，疑似同音错字重复实体", 0.92f64)
-            } else if near_dup {
-                ("实体名称高度相似，疑似重复节点", 0.85f64)
-            } else {
-                continue;
-            };
-            let pair = if a.id < b.id { (a.id.clone(), b.id.clone()) } else { (b.id.clone(), a.id.clone()) };
-            if !seen_pairs.insert(pair.clone()) {
-                continue;
-            }
-            let (keep, merge) = if keep_priority(a, created_ms_map) >= keep_priority(b, created_ms_map) {
-                (a, b)
-            } else {
-                (b, a)
-            };
-            let seed = format!("entity_duplicate:{}:{}", pair.0, pair.1);
-            out.push(DraftProposal {
-                kind: "entity_duplicate",
-                title: format!("疑似重复实体：「{}」与「{}」", keep.label, merge.label),
-                summary: format!("{reason}；建议保留「{}」并合并「{}」为别名。", keep.label, merge.label),
-                payload: json!({
-                    "keep_id": keep.id,
-                    "keep_label": keep.label,
-                    "merge_ids": [merge.id],
-                    "merge_labels": [merge.label],
-                    "match_reason": reason,
-                    "confidence": conf,
-                }),
-                fingerprint: fp(&seed),
-            });
-        }
+    let clusters =
+        crate::kb_context::dedup_resolver::resolve_entity_clusters(nodes, edges, created_ms_map);
+    let mut out = Vec::with_capacity(clusters.len());
+    for c in clusters {
+        let mut sorted_ids = vec![c.keep_id.clone()];
+        sorted_ids.extend(c.merge_ids.iter().cloned());
+        sorted_ids.sort();
+        let seed = format!("entity_duplicate:{}", sorted_ids.join(":"));
+        let merged_preview = c.merge_labels.join("」、「");
+        out.push(DraftProposal {
+            kind: "entity_duplicate",
+            title: format!("疑似重复实体：「{}」与「{}」", c.keep_label, merged_preview),
+            summary: format!(
+                "{}；建议保留「{}」并合并「{}」为别名。",
+                c.match_reason, c.keep_label, merged_preview
+            ),
+            payload: json!({
+                "keep_id": c.keep_id,
+                "keep_label": c.keep_label,
+                "merge_ids": c.merge_ids,
+                "merge_labels": c.merge_labels,
+                "match_reason": c.match_reason,
+                "confidence": c.confidence,
+            }),
+            fingerprint: fp(&seed),
+        });
     }
     out
 }

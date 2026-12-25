@@ -1,9 +1,17 @@
-import { useEffect, useRef, type FormEvent, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { ArrowUp, Square } from 'lucide-react';
 import { AppControlCard } from './AppControlCard';
 import type { AppControlCardData, AppControlHost } from './appControlTypes';
 import { shouldRecallLastQuestionKey, shouldSubmitComposerKey } from './chatComposerHelpers';
 import type { LocalCardTurn } from './chatStorage';
+import {
+  applyComposerCompletion,
+  detectComposerTrigger,
+  formatMentionInsertion,
+  type ComposerMentionCandidate,
+  type ComposerSlashWorkflow,
+} from './composerAssistHelpers';
+import { ComposerAssistPopover } from './ComposerAssistPopover';
 import { UserBubble } from './UserBubble';
 import { WeaveLogo } from './WeaveLogo';
 import type { WorkspaceResult } from './workspaceContracts';
@@ -113,6 +121,8 @@ export function ChatComposerTextarea({
   disabled,
   placeholder,
   maxLength = 5400,
+  memoryReady = false,
+  enableAssist = true,
   onChange,
   onSubmit,
   getLastQuestion,
@@ -127,6 +137,8 @@ export function ChatComposerTextarea({
   disabled?: boolean;
   placeholder: string;
   maxLength?: number;
+  memoryReady?: boolean;
+  enableAssist?: boolean;
   onChange: (next: string) => void;
   onSubmit: () => void;
   getLastQuestion: () => string | undefined;
@@ -134,6 +146,15 @@ export function ChatComposerTextarea({
 }) {
   const internalComposing = useRef(false);
   const compRef = composingRef ?? internalComposing;
+  const [caretPos, setCaretPos] = useState(0);
+  const [assistIdx, setAssistIdx] = useState(0);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const assistItemsRef = useRef<
+    Array<
+      | { kind: 'slash'; workflow: ComposerSlashWorkflow }
+      | { kind: 'mention'; entity: ComposerMentionCandidate }
+    >
+  >([]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -142,8 +163,99 @@ export function ChatComposerTextarea({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [value, active, textareaRef]);
 
+  const effectiveCaret = Math.min(caretPos, value.length);
+  const rawTrigger = useMemo(
+    () => (enableAssist && active && !disabled ? detectComposerTrigger(value, effectiveCaret) : null),
+    [enableAssist, active, disabled, value, effectiveCaret],
+  );
+  const triggerKey = rawTrigger ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}` : null;
+  const trigger = rawTrigger && triggerKey !== dismissedKey ? rawTrigger : null;
+
+  useEffect(() => {
+    setAssistIdx(0);
+  }, [triggerKey]);
+
+  useEffect(() => {
+    if (!rawTrigger && dismissedKey !== null) {
+      setDismissedKey(null);
+    }
+  }, [rawTrigger, dismissedKey]);
+
+  // Capture-phase Escape closes ONLY the composer assist popover without aborting a live stream,
+  // while yielding to any topmost dialog / modal (e.g. Ctrl+K, Ctrl+/, Feedback).
+  useEffect(() => {
+    if (!trigger || !triggerKey) return;
+    const onWindowKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || compRef.current) return;
+      if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setDismissedKey(triggerKey);
+      }
+    };
+    window.addEventListener('keydown', onWindowKey, true);
+    return () => window.removeEventListener('keydown', onWindowKey, true);
+  }, [trigger, triggerKey, compRef]);
+
+  const applySelection = useCallback(
+    (replacement: string) => {
+      if (!trigger) return;
+      const { nextText, nextCaret } = applyComposerCompletion(value, trigger, replacement);
+      setDismissedKey(null);
+      onChange(nextText);
+      setCaretPos(nextCaret);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [trigger, value, onChange, textareaRef],
+  );
+
+  const handlePickSlash = useCallback(
+    (wf: ComposerSlashWorkflow) => applySelection(wf.template),
+    [applySelection],
+  );
+
+  const handlePickMention = useCallback(
+    (ent: ComposerMentionCandidate) => applySelection(formatMentionInsertion(ent.label)),
+    [applySelection],
+  );
+
+  const handleItemsSync = useCallback(
+    (
+      items: Array<
+        | { kind: 'slash'; workflow: ComposerSlashWorkflow }
+        | { kind: 'mention'; entity: ComposerMentionCandidate }
+      >,
+    ) => {
+      assistItemsRef.current = items;
+      setAssistIdx(prev => (items.length === 0 ? 0 : Math.min(prev, items.length - 1)));
+    },
+    [],
+  );
+
+  const syncCaretFromTarget = (el: HTMLTextAreaElement) => {
+    setCaretPos(el.selectionStart ?? el.value.length);
+  };
+
   return (
-    <>
+    <div className="composer-input-wrap">
+      {trigger && triggerKey && (
+        <ComposerAssistPopover
+          trigger={trigger}
+          memoryReady={memoryReady}
+          activeIndex={assistIdx}
+          onActiveIndexChange={setAssistIdx}
+          onPickSlash={handlePickSlash}
+          onPickMention={handlePickMention}
+          onDismiss={() => setDismissedKey(triggerKey)}
+          onItemsSync={handleItemsSync}
+        />
+      )}
       {id && !ariaLabel && <label htmlFor={id} className="sr-only">你的问题或目标</label>}
       <textarea
         ref={textareaRef}
@@ -151,14 +263,56 @@ export function ChatComposerTextarea({
         rows={1}
         aria-label={ariaLabel}
         aria-describedby={ariaDescribedBy}
+        aria-autocomplete={enableAssist ? 'list' : undefined}
+        aria-expanded={trigger ? true : undefined}
         maxLength={maxLength}
         value={value}
         disabled={disabled}
         placeholder={placeholder}
-        onChange={e => onChange(e.target.value)}
+        onChange={e => {
+          setDismissedKey(null);
+          setCaretPos(e.target.selectionStart ?? e.target.value.length);
+          onChange(e.target.value);
+        }}
+        onClick={e => syncCaretFromTarget(e.currentTarget)}
+        onKeyUp={e => syncCaretFromTarget(e.currentTarget)}
+        onSelect={e => syncCaretFromTarget(e.currentTarget)}
+        onBlur={() => {
+          if (triggerKey) setDismissedKey(triggerKey);
+        }}
         onCompositionStart={() => { compRef.current = true; }}
-        onCompositionEnd={() => { compRef.current = false; }}
+        onCompositionEnd={e => {
+          compRef.current = false;
+          syncCaretFromTarget(e.currentTarget);
+        }}
         onKeyDown={e => {
+          const isIme = Boolean(compRef.current || e.nativeEvent.isComposing || e.keyCode === 229);
+          if (trigger && !isIme) {
+            const items = assistItemsRef.current;
+            if (e.key === 'ArrowDown' && items.length > 0) {
+              e.preventDefault();
+              setAssistIdx(idx => (idx + 1) % items.length);
+              return;
+            }
+            if (e.key === 'ArrowUp' && items.length > 0) {
+              e.preventDefault();
+              setAssistIdx(idx => (idx - 1 + items.length) % items.length);
+              return;
+            }
+            if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && items.length > 0) {
+              e.preventDefault();
+              const chosen = items[Math.min(assistIdx, items.length - 1)];
+              if (chosen.kind === 'slash') handlePickSlash(chosen.workflow);
+              else handlePickMention(chosen.entity);
+              return;
+            }
+            if (e.key === 'Escape' && triggerKey) {
+              e.preventDefault();
+              e.stopPropagation();
+              setDismissedKey(triggerKey);
+              return;
+            }
+          }
           if (shouldRecallLastQuestionKey(e, value)) {
             const lastQ = getLastQuestion();
             if (lastQ) {
@@ -178,7 +332,7 @@ export function ChatComposerTextarea({
           }
         }}
       />
-    </>
+    </div>
   );
 }
 

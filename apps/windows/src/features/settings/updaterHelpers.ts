@@ -8,6 +8,17 @@ import { formatByteSize, isValidSha256Hex } from './backupHelpers';
 
 export const CANCELLED_HYDRATION_NOTICE = '已取消下载（已保留断点续传缓存 .part，再次点击可继续）';
 
+export function formatRuntimeComponentLabel(id: string | null | undefined): string {
+  switch ((id ?? '').trim()) {
+    case 'local-runtime':
+      return '离线语音与文字识别组件';
+    case 'pi-runtime':
+      return '内置助手运行环境';
+    default:
+      return '离线运行组件';
+  }
+}
+
 export function isSafeHttpDownloadUrl(raw: string): boolean {
   const t = raw.trim();
   if (!t) return false;

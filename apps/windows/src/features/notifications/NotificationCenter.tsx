@@ -1,5 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {CheckCheck,X} from 'lucide-react';
+import {createPortal} from 'react-dom';
+import {Bell,CheckCheck,X} from 'lucide-react';
 import {request,type Notice,type NoticeSnapshot} from '../../bridge';
 import {subscribeStateChange} from '../../lib/useEventSync';
 import './notifications.css';
@@ -22,7 +23,7 @@ const states:Record<string,string>={
  waiting_approval:'等待批准',
  cancelling:'正在停止',
  completed:'已完成',
- partial_failure:'部分失败或有缺口',
+ partial_failure:'部分已完成',
  failed:'未能完成',
  cancelled:'已取消',
 };
@@ -76,14 +77,23 @@ export function NotificationCenter({connected,onAction,onOpenChange,systemConnec
  useEffect(()=>{onOpenChange(open);if(open)closeButton.current?.focus()},[open,onOpenChange]);
  useEffect(()=>{
   if(!open)return;
-  function key(e:KeyboardEvent){if(e.key==='Escape'&&!e.defaultPrevented){e.preventDefault();setOpen(false);button.current?.focus()}}
+  function key(e:KeyboardEvent){
+   if(e.defaultPrevented||e.isComposing||e.keyCode===229)return;
+   if(e.key==='Escape'){
+    if(document.querySelector('dialog[open], [aria-modal="true"]'))return;
+    e.preventDefault();
+    e.stopPropagation();
+    setOpen(false);
+    requestAnimationFrame(()=>{button.current?.focus({preventScroll:true})});
+   }
+  }
   function outside(e:MouseEvent){
    if(button.current?.contains(e.target as Node))return;
    if(region.current&&!region.current.contains(e.target as Node))setOpen(false);
   }
-  document.addEventListener('keydown',key);
+  window.addEventListener('keydown',key,true);
   const t=setTimeout(()=>document.addEventListener('mousedown',outside),0);
-  return()=>{clearTimeout(t);document.removeEventListener('keydown',key);document.removeEventListener('mousedown',outside)};
+  return()=>{clearTimeout(t);window.removeEventListener('keydown',key,true);document.removeEventListener('mousedown',outside)};
  },[open]);
 
  const grouped=useMemo<GroupedNotice[]>(()=>{
@@ -144,13 +154,7 @@ export function NotificationCenter({connected,onAction,onOpenChange,systemConnec
  const dedupedUnread=grouped.filter(g=>g.unreadCount>0).length;
  const unread=dedupedUnread+reminderUnread;
 
- return <div className="notification-anchor">
-  <SystemRemindersFeed connected={systemConnected} open={open} memoryReady={memoryReady} refreshRevision={refreshRevision} onUnread={setReminderUnread} container={()=>region.current} onTask={id=>{onTask(id);setOpen(false)}} onSettings={()=>{onAction('open_settings');setOpen(false)}} onShow={()=>setOpen(true)}/>
-  <button ref={button} className="notification-bell" title={latest ? `${titles[latest.title]||'工作通知'} · ${latest.detail||states[latest.state]||latest.state}` : '通知中心'} aria-label={`通知${unread?`，${unread} 条未读`:''}`} aria-expanded={open} aria-controls="notification-center" onClick={()=>setOpen(v=>!v)}>
-   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 16.5h12l-1.5-2.7V9.5a4.5 4.5 0 0 0-9 0v4.3L6 16.5Zm4 2.7a2.2 2.2 0 0 0 4 0"/></svg>
-   {!!unread&&<span className="notification-count" aria-hidden="true">{unread>99?'99+':unread}</span>}
-  </button>
-  {open&&<div ref={region} id="notification-center" className="notification-center" role="region" aria-label="通知中心">
+ const panel=open?<div ref={region} id="notification-center" className="notification-center" role="region" aria-label="通知中心">
    <div className="notification-heading">
     <h2>通知{unread>0&&<span className="notification-heading-count">{unread}</span>}</h2>
     <div className="notification-heading-actions">
@@ -160,7 +164,13 @@ export function NotificationCenter({connected,onAction,onOpenChange,systemConnec
    </div>
    {error&&<p role="alert" className="settings-error">{error}</p>}
    {!connected&&<p className="muted">通知服务尚未连接。</p>}
-   {snapshot&&!grouped.length&&!reminderUnread&&<p className="notification-empty">暂时没有通知</p>}
+   {snapshot&&!grouped.length&&!reminderUnread&&(
+    <div className="notification-empty" role="status">
+     <Bell size={18} strokeWidth={1.65} className="notification-empty-icon" aria-hidden="true"/>
+     <strong>暂时没有通知</strong>
+     <span>所有后台整理进度与提醒都会汇总在这里</span>
+    </div>
+   )}
    {!!snapshot?.omitted&&<p role="status" className="muted">另有 {snapshot.omitted} 次通知因容量限制未显示，请在对应任务中核对。</p>}
    <ul role="list" aria-label="工作通知列表">{grouped.map(group=>{
     const n=group.lead;
@@ -184,6 +194,14 @@ export function NotificationCenter({connected,onAction,onOpenChange,systemConnec
      </div>
     </li>;
    })}</ul>
-  </div>}
+  </div>:null;
+
+ return <div className="notification-anchor">
+  <SystemRemindersFeed connected={systemConnected} open={open} memoryReady={memoryReady} refreshRevision={refreshRevision} onUnread={setReminderUnread} container={()=>region.current} onTask={id=>{onTask(id);setOpen(false)}} onSettings={()=>{onAction('open_settings');setOpen(false)}} onShow={()=>setOpen(true)}/>
+  <button ref={button} type="button" className="notification-bell" title={latest ? `${titles[latest.title]||'工作通知'} · ${latest.detail||states[latest.state]||latest.state}` : '通知中心'} aria-label={`通知${unread?`，${unread} 条未读`:''}`} aria-haspopup="dialog" aria-expanded={open} aria-controls="notification-center" onClick={()=>setOpen(v=>!v)}>
+   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 16.5h12l-1.5-2.7V9.5a4.5 4.5 0 0 0-9 0v4.3L6 16.5Zm4 2.7a2.2 2.2 0 0 0 4 0"/></svg>
+   {!!unread&&<span className="notification-count" aria-hidden="true">{unread>99?'99+':unread}</span>}
+  </button>
+  {panel&&(typeof document!=='undefined'?createPortal(panel,document.body):panel)}
  </div>;
 }

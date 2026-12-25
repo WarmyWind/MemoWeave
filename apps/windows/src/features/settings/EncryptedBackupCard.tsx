@@ -28,6 +28,9 @@ export function EncryptedBackupCard({
   const [error, setError] = useState('');
   const pickLockRef = useRef(false);
   const createLockRef = useRef(false);
+  const copiedTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(copiedTimerRef.current), []);
 
   useEffect(() => {
     if (!outputPath && defaultDir) {
@@ -79,6 +82,8 @@ export function EncryptedBackupCard({
     try {
       await navigator.clipboard.writeText(receipt.recovery_key);
       setCopied(true);
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 2200);
       toast.success('恢复密钥已复制到剪贴板');
     } catch {
       toast.error('无法访问剪贴板，请手动选中复制');

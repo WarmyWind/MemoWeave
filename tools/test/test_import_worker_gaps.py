@@ -471,6 +471,32 @@ class ImportWorkerStructuredGapsTests(unittest.TestCase):
             import_worker.text_units(b"ELF\x00\x01\x02\x00binary")
         self.assertEqual(str(ctx.exception), "binary_not_text")
 
+    def test_corrupted_archive_and_malformed_xml_emit_granular_safe_error_codes(self) -> None:
+        # 1. Corrupted ZIP bytes -> archive_corrupted (never raw traceback or source bytes)
+        with self.assertRaises(zipfile.BadZipFile) as z_ctx:
+            import_worker.docx_units(b"NOT_A_VALID_ZIP_SECRET_CONTENT_12345", DEFAULT_LIMITS)
+        self.assertEqual(import_worker._classify_parse_error(z_ctx.exception), "archive_corrupted")
+
+        # 2. Malformed XML inside valid DOCX container -> xml_malformed
+        bad_xml_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_xml_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+            )
+            zf.writestr("word/document.xml", "<w:document><w:body><unclosed_secret_tag>")
+        try:
+            import_worker.docx_units(bad_xml_buf.getvalue(), DEFAULT_LIMITS)
+            self.fail("Expected XMLSyntaxError for malformed XML")
+        except Exception as exc:
+            self.assertEqual(import_worker._classify_parse_error(exc), "xml_malformed")
+
+        # 3. Unknown exceptions still map safely to parse_failed without leaking message
+        self.assertEqual(
+            import_worker._classify_parse_error(RuntimeError("sensitive user document text")),
+            "parse_failed",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

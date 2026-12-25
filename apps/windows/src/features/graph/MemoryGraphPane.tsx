@@ -46,6 +46,7 @@ import type { AppearanceTokens } from '../appearance/appearance';
 import { GraphBatchDeleteDialog, GraphReorganizeModal } from './GraphBatchModals';
 import { applyCollapsedClusters } from './graphClusterCollapse';
 import { computeClusterHulls } from './graphClusterHulls';
+import { formatUndoRedoToast, resolveGraphFloatingBarMode } from './graphEdgeCaseHelpers';
 import { GraphContextMenu, type GraphContextMenuState } from './GraphContextMenu';
 import {
   buildProjectLabelByNode,
@@ -58,6 +59,7 @@ import {
 import { GraphInspectorDrawer } from './GraphInspectorDrawer';
 import { findShortestGraphPath, type ShortestGraphPath } from './graphPathFinder';
 import { GraphSelectionBar } from './GraphSelectionBar';
+import { GraphSingleNodeBar } from './GraphSingleNodeBar';
 import {
   applyPinnedOffsets,
   clearPinnedOffsets,
@@ -186,6 +188,7 @@ export function MemoryGraphPane({
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(() => new Set());
   const [activePath, setActivePath] = useState<ShortestGraphPath | null>(null);
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
+  const [marqueeActive, setMarqueeActive] = useState(false);
   const [showPending, setShowPending] = useState(true);
   const [showSources, setShowSources] = useState(true);
   const [expandAllSources, setExpandAllSources] = useState(false);
@@ -214,6 +217,7 @@ export function MemoryGraphPane({
   const [batchActionBusy, setBatchActionBusy] = useState(false);
   const [undoState, setUndoState] = useState<KbUndoState | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
+  const [inspectorEditNonce, setInspectorEditNonce] = useState(0);
   const [pinnedOffsets, setPinnedOffsets] = useState<PinnedOffsetsMap>(() => loadPinnedOffsets('focus'));
 
   const generation = useRef(0);
@@ -436,7 +440,9 @@ export function MemoryGraphPane({
     try {
       const res = await undoKbAction();
       setUndoState(res.state);
-      toast.success(`已撤销：${humanizeUndoRedoLabel(res.label, knownNodeLabelsRef.current)}`);
+      toast.success(
+        formatUndoRedoToast('undo', humanizeUndoRedoLabel(res.label, knownNodeLabelsRef.current), res.state.undo_depth),
+      );
       triggerReload();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '撤销图谱编辑失败');
@@ -453,7 +459,9 @@ export function MemoryGraphPane({
     try {
       const res = await redoKbAction();
       setUndoState(res.state);
-      toast.success(`已重做：${humanizeUndoRedoLabel(res.label, knownNodeLabelsRef.current)}`);
+      toast.success(
+        formatUndoRedoToast('redo', humanizeUndoRedoLabel(res.label, knownNodeLabelsRef.current), res.state.redo_depth),
+      );
       triggerReload();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '重做图谱编辑失败');
@@ -756,6 +764,25 @@ export function MemoryGraphPane({
           setToolMode('select');
         } else if (lower === 'h') {
           setToolMode('pan');
+        } else if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          camera.current?.zoomBy(0.15);
+        } else if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          camera.current?.zoomBy(-0.15);
+        } else if (e.key === '0') {
+          e.preventDefault();
+          if (e.shiftKey) camera.current?.reset();
+          else camera.current?.fit();
+        } else if (lower === 'f' && selected) {
+          e.preventDefault();
+          camera.current?.focusNode(selected);
+        } else if (e.key === 'Enter' && selected && selectedIds.size <= 1) {
+          const activeEl = document.activeElement;
+          if (!(activeEl instanceof HTMLButtonElement) && kbNodeMap.has(selected)) {
+            e.preventDefault();
+            handleExpandFromNode(selected);
+          }
         }
       }
     };
@@ -782,6 +809,8 @@ export function MemoryGraphPane({
     handleRedo,
     handleSelectAll,
     handleExitEgoExpansion,
+    handleExpandFromNode,
+    kbNodeMap,
   ]);
 
   // Close quick-connect popover whenever selection is no longer exactly 2 nodes
@@ -856,6 +885,8 @@ export function MemoryGraphPane({
           excludeContaminatedHulls: layoutMode === 'hierarchy',
         }))
       : [];
+    const isDarkTheme =
+      typeof document !== 'undefined' && document.documentElement.dataset.appearanceMode === 'dark';
     return {
       nodes,
       edges: aggregatedEdges,
@@ -864,6 +895,7 @@ export function MemoryGraphPane({
       hulls: exportHulls,
       activePath,
       title: '织记 MemoWeave · 知识图谱',
+      dark: isDarkTheme,
     };
   }, [nodes, aggregatedEdges, layout.positions, layout.sizes, pinnedOffsets, effectiveClusterHulls, isList, computedClusterHulls, kbNodeMap, projectLabelByNode, layoutMode, activePath]);
 
@@ -1045,6 +1077,9 @@ export function MemoryGraphPane({
   function handleSelectNode(node: GraphNode) {
     setSelected(node.id);
     setSelectedIds(new Set([node.id]));
+    requestAnimationFrame(() => {
+      camera.current?.focusNode(node.id, { onlyIfOffscreen: true });
+    });
   }
 
   function handleFocusNode(node: GraphNode | KbGraphNode) {
@@ -1071,7 +1106,7 @@ export function MemoryGraphPane({
 
   return (
     <section className="memory-graph" aria-labelledby="graph-title">
-      <div className="graph-heading" data-tauri-drag-region>
+      <div className="graph-heading">
         <div className="graph-heading-left">
           <h1 id="graph-title" className="sr-only">记忆知识图谱</h1>
           <div ref={graphTabsRef} className="graph-seg-pill mw-sliding-host" role="tablist" aria-label="图谱主视图">
@@ -1081,6 +1116,7 @@ export function MemoryGraphPane({
             <button type="button" role="tab" aria-selected={topTab === 'people'} aria-pressed={topTab === 'people'} disabled={!connected} onClick={() => openPeopleFor(null)}>人物档案</button>
           </div>
         </div>
+        <div className="graph-heading-drag" data-tauri-drag-region aria-hidden="true" />
 
         {connected && !isPeople && (
           <div className="graph-heading-center">
@@ -1228,6 +1264,7 @@ export function MemoryGraphPane({
           </div>
         )}
 
+        <div className="graph-heading-drag" data-tauri-drag-region aria-hidden="true" />
         <div className="graph-tools">
           {connected && !isPeople && (
             <>
@@ -1383,42 +1420,68 @@ export function MemoryGraphPane({
 
       {!connected ? (
         <div className="graph-empty">
-          <div className="graph-empty-icon" aria-hidden="true"><Share2 size={24} strokeWidth={1.6} /></div>
-          <h2>开启工作记忆后，构建个人与项目知识图谱</h2>
-          <p className="muted">自动串联项目、人物、关键决策与文档依据，并支持手动整理、智能梳理与归档导出。</p>
-          {onOpenMemorySettings && <button type="button" className="empty-cta" onClick={onOpenMemorySettings}>前往开启工作记忆</button>}
+          <div className="graph-empty-card">
+            <div className="graph-empty-icon" aria-hidden="true"><Share2 size={24} strokeWidth={1.6} /></div>
+            <h2>开启工作记忆后，构建个人与项目知识图谱</h2>
+            <p className="muted">自动串联项目、人物、关键决策与文档依据，并支持手动整理、智能梳理与归档导出。</p>
+            {onOpenMemorySettings && (
+              <div className="reading-empty-actions">
+                <button type="button" className="btn-primary empty-cta" onClick={onOpenMemorySettings}>前往开启工作记忆</button>
+              </div>
+            )}
+          </div>
         </div>
       ) : isPeople ? (
         <PersonDirectory eventId={eventId} initialPerson={personNode ? null : personId} initialNode={personNode} initialName={personName} initialAfter={null} revision={refreshRevision + localRev} onNode={handlePeopleLocateNode} />
       ) : error ? (
         <p className="graph-error" role="alert">{error}</p>
       ) : !snapshot ? (
-        <p className="graph-empty" role="status">正在读取知识图谱……</p>
+        <div className="graph-empty" data-testid="graph-loading-skeleton" role="status" aria-busy="true" aria-label="正在整理知识图谱">
+          <div className="graph-skeleton-stage" aria-hidden="true">
+            <span className="graph-sk-edge is-e1" />
+            <span className="graph-sk-edge is-e2" />
+            <span className="graph-sk-edge is-e3" />
+            <span className="graph-sk-node is-hub" />
+            <span className="graph-sk-node is-sat-1" />
+            <span className="graph-sk-node is-sat-2" />
+            <span className="graph-sk-node is-sat-3" />
+          </div>
+          <p className="graph-loading-label">正在整理你的知识网络…</p>
+        </div>
       ) : totalVisibleOrAvailable === 0 ? (
         <div className="graph-empty">
-          <div className="graph-empty-icon" aria-hidden="true"><Share2 size={24} strokeWidth={1.6} /></div>
-          <h2>暂无知识图谱记录</h2>
-          <p className="muted">你可以直接手动新建项目、人物或决策节点，或导入本地工作文档自动编织知识网络。</p>
-          <div className="reading-empty-actions">
-            <button type="button" className="empty-cta" style={{ marginTop: 0 }} onClick={() => setCreateOpen(true)}>
-              <Plus size={14} strokeWidth={2} style={{ marginRight: 5 }} aria-hidden="true" />新建第一个节点
-            </button>
-            {(onStartFolderImport || onOpenMemorySettings) && (
-              <button type="button" className="btn-secondary" onClick={onStartFolderImport ?? onOpenMemorySettings}>
-                <FolderPlus size={14} strokeWidth={1.8} aria-hidden="true" /><span>导入本地资料</span>
+          <div className="graph-empty-card" data-testid="graph-empty-hero">
+            <div className="graph-empty-icon" aria-hidden="true"><Share2 size={24} strokeWidth={1.6} /></div>
+            <h2>暂无知识图谱记录</h2>
+            <p className="muted">直接导入项目文件夹、开启日常语音/窗口沉淀，或先手动建立第一个项目与人物节点。</p>
+            <div className="graph-empty-steps" aria-label="快速上手方式">
+              <span>1. 只读导入本地资料夹</span>
+              <span>2. 语音与窗口自动串联脉络</span>
+              <span>3. 手动补充核心项目与人物</span>
+            </div>
+            <div className="reading-empty-actions">
+              <button type="button" className="btn-primary empty-cta" onClick={() => setCreateOpen(true)}>
+                <Plus size={14} strokeWidth={2} aria-hidden="true" /><span>新建第一个节点</span>
               </button>
-            )}
+              {(onStartFolderImport || onOpenMemorySettings) && (
+                <button type="button" className="btn-secondary" onClick={onStartFolderImport ?? onOpenMemorySettings}>
+                  <FolderPlus size={14} strokeWidth={1.8} aria-hidden="true" /><span>导入本地资料</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       ) : !nodes.length ? (
         <div className="graph-empty">
-          <div className="graph-empty-icon" aria-hidden="true"><Search size={22} strokeWidth={1.6} /></div>
-          <h2>{archiveMode === 'archived' ? '暂无已归档节点' : '当前筛选下暂无匹配节点'}</h2>
-          <p className="muted">{archiveMode === 'archived' ? '已归档的历史项目与节点将集中保存在这里，可随时恢复。' : '可切换为「活跃 / 全部」或清空关键词与类型筛选。'}</p>
-          <div className="reading-empty-actions">
-            <button type="button" className="btn-secondary" onClick={() => { setFilterKind('all'); setRadarFilter('none'); setShowPending(true); setShowSources(true); setNodeQuery(''); setArchiveMode('active'); setFocusNodeIds(null); setFocusTrail([]); setFocusHops(1); setCollapsedProjectIds(new Set()); setActivePath(null); }}>
-              重置筛选
-            </button>
+          <div className="graph-empty-card">
+            <div className="graph-empty-icon" aria-hidden="true"><Search size={22} strokeWidth={1.6} /></div>
+            <h2>{archiveMode === 'archived' ? '暂无已归档节点' : '当前筛选下暂无匹配节点'}</h2>
+            <p className="muted">{archiveMode === 'archived' ? '已归档的历史项目与节点将集中保存在这里，可随时恢复。' : '可切换为「活跃 / 全部」或清空关键词与类型筛选。'}</p>
+            <div className="reading-empty-actions">
+              <button type="button" className="btn-secondary" onClick={() => { setFilterKind('all'); setRadarFilter('none'); setShowPending(true); setShowSources(true); setNodeQuery(''); setArchiveMode('active'); setFocusNodeIds(null); setFocusTrail([]); setFocusHops(1); setCollapsedProjectIds(new Set()); setActivePath(null); }}>
+                重置筛选
+              </button>
+            </div>
           </div>
         </div>
       ) : (
@@ -1507,45 +1570,76 @@ export function MemoryGraphPane({
               drawerOpen={Boolean(chosenKbNode)}
               onAspectChange={setCanvasAspect}
               onExpandSources={() => { setExpandAllSources(true); setShowSources(true); }}
+              onMarqueeActiveChange={setMarqueeActive}
             />
 
-            {!isList && (
-              <GraphSelectionBar
-                count={selectedIds.size}
-                busy={batchActionBusy}
-                quickConnectOpen={quickConnectOpen}
-                pairLabels={selectedPairLabels}
-                onStartChat={() => void handleStartChatFromNodes(selectedIdList)}
-                onFindPath={() => {
-                  if (selectedIdList.length === 2) handleFindShortestPath([selectedIdList[0], selectedIdList[1]]);
-                }}
-                onToggleQuickConnect={() => setQuickConnectOpen(v => !v)}
-                onQuickConnect={(rel, label) => void handleQuickConnect(rel, label)}
-                onReorganize={() => openReorganizeModal(selectedIdList, 'auto_organize')}
-                onGroupProject={() => openReorganizeModal(selectedIdList, 'group_project')}
-                onFocusSubgraph={() => handleFocusSubgraph(selectedIdList)}
-                onDelete={() => setDeleteDialogIds(selectedIdList)}
-                onClear={() => { setSelectedIds(new Set()); setSelected(null); setQuickConnectOpen(false); }}
-              />
-            )}
+            {(() => {
+              const barMode = resolveGraphFloatingBarMode({
+                isList,
+                selectedCount: selectedIds.size,
+                hasChosenNode: Boolean(chosenKbNode),
+                marqueeActive,
+              });
+              const hasFloatingBar = barMode !== 'none';
+              return (
+                <>
+                  {barMode === 'single' && chosenKbNode && (
+                    <GraphSingleNodeBar
+                      node={chosenKbNode}
+                      busy={batchActionBusy}
+                      isActiveEgoRoot={Boolean(primaryFocusId && primaryFocusId === chosenKbNode.id)}
+                      onFlyTo={() => camera.current?.focusNode(chosenKbNode.id)}
+                      onExpandEgo={() => handleFocusNode(chosenKbNode)}
+                      onStartChat={() => void handleStartChatFromNodes([chosenKbNode.id])}
+                      onQuickEdit={() => setInspectorEditNonce(n => n + 1)}
+                      onClear={() => { setSelectedIds(new Set()); setSelected(null); }}
+                    />
+                  )}
 
-            {(collapsedProjectIds.size > 0 || simplified.hiddenSourceCount > 0 || (expandAllSources && !showSources && !activeFocusSeeds)) && (
-              <div className={`graph-focus-controls${isList ? ' is-inline' : ''}`} role="group" aria-label="邻域与资料展开">
-                {collapsedProjectIds.size > 0 && (
-                  <button type="button" onClick={() => setCollapsedProjectIds(new Set())}>
-                    展开已折叠项目 ({collapsedProjectIds.size})
-                  </button>
-                )}
-                {simplified.hiddenSourceCount > 0 && (
-                  <button type="button" onClick={() => { setExpandAllSources(true); setShowSources(true); }}>
-                    展开更多资料 (+{simplified.hiddenSourceCount})
-                  </button>
-                )}
-                {expandAllSources && !showSources && !activeFocusSeeds && (
-                  <button type="button" onClick={() => setExpandAllSources(false)}>收起底层资料</button>
-                )}
-              </div>
-            )}
+                  {barMode === 'multi' && (
+                    <GraphSelectionBar
+                      count={selectedIds.size}
+                      busy={batchActionBusy}
+                      quickConnectOpen={quickConnectOpen}
+                      pairLabels={selectedPairLabels}
+                      onStartChat={() => void handleStartChatFromNodes(selectedIdList)}
+                      onFindPath={() => {
+                        if (selectedIdList.length === 2) handleFindShortestPath([selectedIdList[0], selectedIdList[1]]);
+                      }}
+                      onToggleQuickConnect={() => setQuickConnectOpen(v => !v)}
+                      onQuickConnect={(rel, label) => void handleQuickConnect(rel, label)}
+                      onReorganize={() => openReorganizeModal(selectedIdList, 'auto_organize')}
+                      onGroupProject={() => openReorganizeModal(selectedIdList, 'group_project')}
+                      onFocusSubgraph={() => handleFocusSubgraph(selectedIdList)}
+                      onDelete={() => setDeleteDialogIds(selectedIdList)}
+                      onClear={() => { setSelectedIds(new Set()); setSelected(null); setQuickConnectOpen(false); }}
+                    />
+                  )}
+
+                  {(collapsedProjectIds.size > 0 || simplified.hiddenSourceCount > 0 || (expandAllSources && !showSources && !activeFocusSeeds)) && (
+                    <div
+                      className={`graph-focus-controls${isList ? ' is-inline' : ''}${hasFloatingBar ? ' has-selection-bar' : ''}`}
+                      role="group"
+                      aria-label="邻域与资料展开"
+                    >
+                      {collapsedProjectIds.size > 0 && (
+                        <button type="button" onClick={() => setCollapsedProjectIds(new Set())}>
+                          展开已折叠项目 ({collapsedProjectIds.size})
+                        </button>
+                      )}
+                      {simplified.hiddenSourceCount > 0 && (
+                        <button type="button" onClick={() => { setExpandAllSources(true); setShowSources(true); }}>
+                          展开更多资料 (+{simplified.hiddenSourceCount})
+                        </button>
+                      )}
+                      {expandAllSources && !showSources && !activeFocusSeeds && (
+                        <button type="button" onClick={() => setExpandAllSources(false)}>收起底层资料</button>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {chosenKbNode && (
@@ -1555,9 +1649,14 @@ export function MemoryGraphPane({
               allEdges={kbEdges}
               epochKey={`${refreshRevision}:${localRev}`}
               isActiveEgoRoot={Boolean(primaryFocusId && primaryFocusId === chosenKbNode.id)}
+              externalEditNonce={inspectorEditNonce}
               onClose={() => { setSelected(null); setSelectedIds(new Set()); }}
               onFocusNode={handleFocusNode}
-              onSelectPeer={peerId => { setSelected(peerId); setSelectedIds(new Set([peerId])); }}
+              onSelectPeer={peerId => {
+                setSelected(peerId);
+                setSelectedIds(new Set([peerId]));
+                requestAnimationFrame(() => camera.current?.focusNode(peerId));
+              }}
               onOpenPeople={openPeopleFor}
               onEvent={onEvent}
               onObservation={onObservation}

@@ -188,11 +188,14 @@ impl LocalMcpManager {
         let bind_url = spec.url.clone();
         let token_hint = mask_token(&spec.token);
         let discovery_payload = json!({
+            "schema_version": 1,
             "url": bind_url,
             "token": spec.token.as_str(),
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
             "profile_dir": self.profile_dir.to_string_lossy().as_ref(),
+            "started_at_ms": chrono::Utc::now().timestamp_millis(),
+            "capabilities": ["tools", "resources", "health"],
         });
         atomic_write_json(&self.discovery_path, &discovery_payload)?;
         *slot = Some(ActiveLocalMcp {

@@ -148,11 +148,49 @@ object LanDesktopDiscovery {
         )
     }
 
-    fun collectBroadcastTargets(): List<InetAddress> {
+    /**
+     * Parses a strict numeric IPv4 literal (`a.b.c.d` or `a.b.c.d:port`) into an [InetAddress]
+     * using [InetAddress.getByAddress] with zero synchronous DNS resolution, accepting ONLY
+     * private/link-local/loopback LAN-reachable addresses. Rejects hostnames, IPv6, and public IPs.
+     */
+    internal fun parseNumericLanIpv4Endpoint(endpoint: String?): InetAddress? {
+        val trimmed = endpoint?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (trimmed.startsWith("[") || trimmed.contains(']')) return null
+        val firstColon = trimmed.indexOf(':')
+        val hostPart = if (firstColon >= 0) {
+            // Multiple colons indicate bare IPv6 or malformed input; reject without DNS lookup.
+            if (trimmed.indexOf(':', firstColon + 1) >= 0) return null
+            val portStr = trimmed.substring(firstColon + 1)
+            val port = portStr.toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            trimmed.substring(0, firstColon)
+        } else {
+            trimmed
+        }
+        val parts = hostPart.split('.')
+        if (parts.size != 4) return null
+        val octets = ByteArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[i] = value.toByte()
+        }
+        val addr = runCatching { InetAddress.getByAddress(octets) }.getOrNull() ?: return null
+        return if (isLanReachableAddress(addr)) addr else null
+    }
+
+    fun collectBroadcastTargets(lastKnownEndpoint: String? = null): List<InetAddress> {
         val out = linkedMapOf<String, InetAddress>()
+        // Probe the last-known private LAN unicast IPv4 first (zero DNS lookup) so mesh/enterprise
+        // Wi-Fi routers that block 255.255.255.255 broadcast still resolve the paired Desktop in < 5ms.
+        parseNumericLanIpv4Endpoint(lastKnownEndpoint)?.let { addr ->
+            addr.hostAddress?.let { out[it] = addr }
+        }
         runCatching {
-            val global = InetAddress.getByName("255.255.255.255")
-            out[global.hostAddress ?: "255.255.255.255"] = global
+            val global = InetAddress.getByAddress(byteArrayOf(-1, -1, -1, -1))
+            out.putIfAbsent(global.hostAddress ?: "255.255.255.255", global)
         }
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
@@ -180,12 +218,13 @@ object LanDesktopDiscovery {
         targets: List<InetAddress>? = null,
         stopOnPairingActive: Boolean = false,
         pairingCollectionWindowMs: Long = DEFAULT_PAIRING_COLLECTION_WINDOW_MS,
+        lastKnownEndpoint: String? = null,
     ): List<DiscoveredDesktop> {
         val boundedTimeout = timeoutMs.coerceIn(200L, 10_000L)
         val boundedPairingWindow = pairingCollectionWindowMs.coerceIn(250L, boundedTimeout)
         val nonce = generateNonce()
         val probeBytes = encodeDiscoverProbe(nonce)
-        val sendTargets = targets?.takeIf { it.isNotEmpty() } ?: collectBroadcastTargets()
+        val sendTargets = targets?.takeIf { it.isNotEmpty() } ?: collectBroadcastTargets(lastKnownEndpoint)
         if (sendTargets.isEmpty()) return emptyList()
         val found = linkedMapOf<String, DiscoveredDesktop>()
         val socket = runCatching {
@@ -347,10 +386,15 @@ object LanDesktopDiscovery {
         expectedDeviceId: String?,
         timeoutMs: Long = 1800L,
         context: Context? = null,
+        lastKnownEndpoint: String? = null,
     ): DiscoveredDesktop? {
         val lock = acquireMulticastLock(context)
         try {
-            val udpResults = discoverDesktopsUdp(expectedDeviceId = expectedDeviceId, timeoutMs = timeoutMs)
+            val udpResults = discoverDesktopsUdp(
+                expectedDeviceId = expectedDeviceId,
+                timeoutMs = timeoutMs,
+                lastKnownEndpoint = lastKnownEndpoint,
+            )
             val udpPick = selectCandidate(udpResults, expectedDeviceId)
             if (udpPick != null) return udpPick
             if (context != null) {

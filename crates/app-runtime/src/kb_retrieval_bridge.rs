@@ -42,6 +42,7 @@ const READ_POLL_SLICE: Duration = Duration::from_millis(150);
 pub type PermitSourceFn = Arc<dyn Fn(&SourceRecord) -> bool + Send + Sync>;
 pub type BridgeSemanticSearchFn = Arc<dyn Fn(&str, usize) -> Vec<SemanticHit> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct RetrievalBridgeConfig {
     pub sources: Arc<SourceStore>,
     pub memory: Option<Arc<MemoryRepository>>,
@@ -171,6 +172,74 @@ fn source_permitted(cfg: &RetrievalBridgeConfig, record: &SourceRecord) -> bool 
         if !allow.contains(&key) {
             return false;
         }
+    }
+    true
+}
+
+/// Strict source-policy & allowlist gate for `StoredTimelineEntry` across both
+/// `POST /v1/search_memory` and `POST /v1/query_kg`: requires ALL attached `SourceRef`s
+/// (`source_ref` + `extra_source_refs`) to satisfy both `allowed_source_ids` and `permit_source`.
+fn timeline_entry_permitted(
+    cfg: &RetrievalBridgeConfig,
+    entry: &crate::kb_store::StoredTimelineEntry,
+) -> bool {
+    let refs: Vec<&SourceRef> = entry
+        .source_ref
+        .iter()
+        .chain(entry.extra_source_refs.iter())
+        .collect();
+    if !refs.is_empty() {
+        return refs.iter().all(|r| {
+            if let Some(allow) = &cfg.allowed_source_ids
+                && !allow.contains(&r.idempotency_key())
+            {
+                return false;
+            }
+            match cfg.sources.current(r, &UseScope::LongTerm) {
+                Ok(rec) => source_permitted(cfg, &rec),
+                Err(_) => false,
+            }
+        });
+    }
+    if let Some(allow) = &cfg.allowed_source_ids {
+        return allow.contains(&format!("timeline:{}", entry.id));
+    }
+    true
+}
+
+/// Strict source-policy & allowlist gate for `kbg_audio_bookmarks` in `POST /v1/query_kg`.
+fn bookmark_permitted(
+    cfg: &RetrievalBridgeConfig,
+    source_id: Option<&str>,
+    timeline_entry_id: Option<&str>,
+    allowed_timeline_ids: &BTreeSet<String>,
+) -> bool {
+    if let Some(sid) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(allow) = &cfg.allowed_source_ids
+            && !allow.contains(sid)
+        {
+            return false;
+        }
+        if let Some(sref) = parse_source_ref_key(sid) {
+            match cfg.sources.current(&sref, &UseScope::LongTerm) {
+                Ok(rec) => {
+                    if !source_permitted(cfg, &rec) {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        if cfg.allowed_source_ids.is_some()
+            && let Some(tid) = timeline_entry_id
+            && !allowed_timeline_ids.contains(tid)
+        {
+            return false;
+        }
+        return true;
+    }
+    if cfg.allowed_source_ids.is_some() {
+        return timeline_entry_id.is_some_and(|tid| allowed_timeline_ids.contains(tid));
     }
     true
 }
@@ -501,11 +570,8 @@ fn handle_conn(stream: &mut TcpStream, state: &BridgeState) {
                 got_token = Some(v.trim().to_owned());
             } else if k.eq_ignore_ascii_case("authorization") {
                 let raw = v.trim();
-                if let Some(rest) = raw
-                    .strip_prefix("Bearer ")
-                    .or_else(|| raw.strip_prefix("bearer "))
-                {
-                    got_token = Some(rest.trim().to_owned());
+                if raw.len() > 7 && raw.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+                    got_token = Some(raw[7..].trim().to_owned());
                 }
             }
         }
@@ -519,7 +585,8 @@ fn handle_conn(stream: &mut TcpStream, state: &BridgeState) {
         return;
     }
     let is_tools_list = method == "GET" && path == "/v1/tools/list";
-    if !is_tools_list && method != "POST" {
+    let is_health = method == "GET" && path == "/v1/health";
+    if !is_tools_list && !is_health && method != "POST" {
         write_response(stream, 405, "Method Not Allowed", &json!({"error": "method_not_allowed"}));
         return;
     }
@@ -529,6 +596,20 @@ fn handle_conn(stream: &mut TcpStream, state: &BridgeState) {
     };
     if !constant_time_eq(tok.as_bytes(), expected_token.as_bytes()) {
         write_response(stream, 401, "Unauthorized", &json!({"error": "unauthorized"}));
+        return;
+    }
+    if is_health {
+        let root_opt = cfg.app_control_root.as_ref().and_then(|w| w.upgrade());
+        let payload = crate::app_control_registry::AppControlRegistry::bridge_diagnostics_payload(
+            root_opt.as_deref(),
+            calls_used.load(Ordering::Acquire),
+            max_calls,
+            cfg.retrieval_scope == UseScope::LongTerm,
+            cfg.allow_high_risk,
+            state.active_conns.load(Ordering::Acquire),
+            MAX_CONCURRENT_CONNS,
+        );
+        write_response_with_cap(stream, 200, "OK", &payload, None);
         return;
     }
     if is_tools_list {
@@ -692,6 +773,20 @@ fn handle_tools_call(
             }),
         );
     }
+    if crate::app_control_registry::AppControlRegistry::is_memory_scoped_tool(name)
+        && cfg.retrieval_scope != UseScope::LongTerm
+    {
+        return (
+            403,
+            "Forbidden",
+            json!({
+                "ok": false,
+                "result": null,
+                "error": { "code": "memory_scope_not_authorized", "message": "当前对话未授权读取或修改长期工作记忆。" },
+                "approval_required": false,
+            }),
+        );
+    }
     let Some(root) = cfg.app_control_root.as_ref().and_then(|w| w.upgrade()) else {
         return (
             503,
@@ -704,11 +799,11 @@ fn handle_tools_call(
             }),
         );
     };
-    let outcome = crate::app_control_registry::AppControlRegistry::execute_from_bridge(
+    let outcome = crate::app_control_registry::AppControlRegistry::execute_from_bridge_scoped(
         &root,
         name,
         &args,
-        cfg.allow_high_risk,
+        cfg,
     );
     (
         200,
@@ -800,23 +895,9 @@ fn score_text_match(query_lc: &str, label: &str, text: &str) -> f64 {
 }
 
 fn best_excerpt(text: &str, query_lc: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
-        return text.trim().to_owned();
-    }
-    let (bigrams, ascii) = extract_terms(query_lc);
-    let low = text.to_lowercase();
-    let mut best_byte = 0usize;
-    for term in ascii.iter().chain(bigrams.iter()) {
-        if let Some(pos) = low.find(term.as_str()) {
-            best_byte = pos;
-            break;
-        }
-    }
-    let char_pos = text[..best_byte.min(text.len())].chars().count();
-    let start = char_pos.saturating_sub(max_chars / 3);
-    let end = (start + max_chars).min(chars.len());
-    chars[start..end].iter().collect::<String>().trim().to_owned()
+    crate::kb_context::query_centered_summary(text, query_lc, max_chars)
+        .trim()
+        .to_owned()
 }
 
 struct MemoryCandidate {
@@ -830,6 +911,7 @@ struct MemoryCandidate {
     fts_rank: Option<usize>,
     sem_rank: Option<usize>,
     tl_rank: Option<usize>,
+    screen_rank: Option<usize>,
 }
 
 fn collect_fts_candidates(
@@ -897,6 +979,7 @@ fn collect_fts_candidates(
                 fts_rank: Some(rank),
                 sem_rank: None,
                 tl_rank: None,
+                screen_rank: None,
             },
         );
     }
@@ -958,6 +1041,7 @@ fn collect_semantic_candidates(
                 fts_rank: None,
                 sem_rank: Some(rank),
                 tl_rank: None,
+                screen_rank: None,
             });
     }
 }
@@ -1007,6 +1091,7 @@ fn collect_catalog_fallback_candidates(
                     fts_rank: None,
                     sem_rank: None,
                     tl_rank: None,
+                    screen_rank: None,
                 },
             ));
         }
@@ -1051,16 +1136,14 @@ fn collect_timeline_candidates(
         if kind_filter.is_some_and(|f| e.source_type.to_lowercase() != f) {
             continue;
         }
+        if !timeline_entry_permitted(cfg, &e) {
+            continue;
+        }
         let sid = e
             .source_ref
             .as_ref()
             .map(|s| s.idempotency_key())
             .unwrap_or_else(|| format!("timeline:{}", e.id));
-        if let Some(allow) = &cfg.allowed_source_ids
-            && !allow.contains(&sid)
-        {
-            continue;
-        }
         let is_recent_active = e.occurred_ms >= crate::kb_context::MIN_VALID_WORK_MS
             && now_ms.saturating_sub(e.occurred_ms) <= crate::kb_context::RECENT_WINDOW_MS
             && !crate::kb_context::node_is_historical(&e.tags, e.occurred_ms, now_ms);
@@ -1086,6 +1169,7 @@ fn collect_timeline_candidates(
                     fts_rank: None,
                     sem_rank: None,
                     tl_rank: None,
+                    screen_rank: None,
                 },
             ));
         }
@@ -1107,6 +1191,81 @@ fn collect_timeline_candidates(
                 }
             })
             .or_insert(cand);
+    }
+}
+
+fn collect_screen_visual_candidates(
+    cfg: &RetrievalBridgeConfig,
+    q_lc: &str,
+    kind_filter: Option<&str>,
+    out: &mut BTreeMap<String, MemoryCandidate>,
+) {
+    if cfg.allowed_source_ids.is_some() {
+        return;
+    }
+    if kind_filter.is_some_and(|f| f != "screen" && f != "visual") {
+        return;
+    }
+    let Some(pcp) = &cfg.perception else {
+        return;
+    };
+    let Ok(visuals) = pcp.list_event_visuals() else {
+        return;
+    };
+    let mut hits: Vec<(f64, MemoryCandidate)> = Vec::new();
+    for (_, v) in visuals {
+        let summary = v.visual_summary.unwrap_or_default();
+        let label = v.window_label.unwrap_or_else(|| "屏幕画面".into());
+        if summary.trim().is_empty() && label.trim().is_empty() {
+            continue;
+        }
+        let sc = score_text_match(q_lc, &label, &summary);
+        if sc >= 2.2 {
+            let rec_at = chrono::DateTime::from_timestamp_millis(v.updated_ms).map(|t| {
+                t.with_timezone(&chrono_tz::Asia::Shanghai)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            });
+            hits.push((
+                sc,
+                MemoryCandidate {
+                    source_id: format!("screen:{}", v.event_id),
+                    label,
+                    source_kind: "screen".into(),
+                    recorded_at: rec_at,
+                    timestamp_ms: Some(v.updated_ms),
+                    tags: vec!["屏幕OCR".into()],
+                    excerpt: best_excerpt(&summary, q_lc, 260),
+                    fts_rank: None,
+                    sem_rank: None,
+                    tl_rank: None,
+                    screen_rank: None,
+                },
+            ));
+        }
+    }
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut rank = 0usize;
+    let mut prev: Option<f64> = None;
+    for (sc, mut cand) in hits {
+        if prev.is_none_or(|p| (p - sc).abs() > 1e-6) {
+            rank += 1;
+            prev = Some(sc);
+        }
+        cand.screen_rank = Some(rank);
+        out.entry(cand.source_id.clone())
+            .and_modify(|existing| {
+                existing.screen_rank = Some(existing.screen_rank.map_or(rank, |old| old.min(rank)));
+            })
+            .or_insert(cand);
+    }
+}
+
+fn candidate_modality(source_kind: &str) -> &'static str {
+    match source_kind.to_ascii_lowercase().as_str() {
+        "audio" | "voice" | "mobile" | "meeting" => "voice",
+        "screen" | "visual" | "ocr" => "screen",
+        _ => "document",
     }
 }
 
@@ -1139,6 +1298,42 @@ fn handle_search_memory(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usi
         now_ms,
         &mut candidates,
     );
+    collect_screen_visual_candidates(cfg, &q_lc, kind_filter.as_deref(), &mut candidates);
+
+    let cand_snap: Vec<(String, &'static str, Option<i64>)> = candidates
+        .values()
+        .map(|c| (c.source_id.clone(), candidate_modality(&c.source_kind), c.timestamp_ms))
+        .collect();
+    let mut corroborated_ids: BTreeSet<String> = BTreeSet::new();
+    let mut cross_modal_links: Vec<Value> = Vec::new();
+    for i in 0..cand_snap.len() {
+        let (ref id_a, mod_a, ts_a) = cand_snap[i];
+        let Some(ta) = ts_a.filter(|&t| t >= crate::kb_context::MIN_VALID_WORK_MS) else {
+            continue;
+        };
+        for (id_b, mod_b, ts_b) in cand_snap.iter().skip(i + 1) {
+            if mod_a == *mod_b {
+                continue;
+            }
+            let Some(tb) = ts_b.filter(|&t| t >= crate::kb_context::MIN_VALID_WORK_MS) else {
+                continue;
+            };
+            let delta = (ta - tb).abs();
+            if delta <= crate::kb_context::cross_modal::CROSS_MODAL_WINDOW_MS {
+                corroborated_ids.insert(id_a.clone());
+                corroborated_ids.insert(id_b.clone());
+                if cross_modal_links.len() < 6 {
+                    cross_modal_links.push(json!({
+                        "modality_a": mod_a,
+                        "source_a": id_a,
+                        "modality_b": mod_b,
+                        "source_b": id_b,
+                        "time_delta_minutes": delta / 60_000,
+                    }));
+                }
+            }
+        }
+    }
 
     let newest_ms = candidates.values().filter_map(|c| c.timestamp_ms).max().unwrap_or(now_ms);
     let ref_ms = now_ms.max(newest_ms);
@@ -1158,6 +1353,10 @@ fn handle_search_memory(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usi
             if let Some(r) = c.fts_rank { rrf += 1.0 / (60.0 + r as f64); }
             if let Some(r) = c.sem_rank { rrf += 1.0 / (60.0 + r as f64); }
             if let Some(r) = c.tl_rank { rrf += 1.0 / (60.0 + r as f64); }
+            if let Some(r) = c.screen_rank { rrf += 0.95 / (60.0 + r as f64); }
+            if corroborated_ids.contains(&c.source_id) {
+                rrf *= 1.12;
+            }
             let mut final_score = rrf * recency_multiplier(c.timestamp_ms, ref_ms);
             if recency_intent && is_hist {
                 final_score *= 0.08;
@@ -1169,6 +1368,7 @@ fn handle_search_memory(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usi
                 "source_id": c.source_id,
                 "label": c.label,
                 "source_kind": c.source_kind,
+                "modality": candidate_modality(&c.source_kind),
                 "recorded_at": c.recorded_at,
                 "excerpt": c.excerpt,
             });
@@ -1194,6 +1394,9 @@ fn handle_search_memory(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usi
         "total_matched": total_matched,
         "calls_remaining": remaining,
     });
+    if !cross_modal_links.is_empty() {
+        payload["cross_modal_links"] = json!(cross_modal_links);
+    }
     if recency_intent {
         let current_date = crate::kb_context::current_shanghai_date();
         let guidance = crate::kb_context::temporal_guidance_for_recency(
@@ -1217,10 +1420,37 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
     let hops = req.hops.unwrap_or(2).clamp(1, 2);
     let limit = req.limit.unwrap_or(10).clamp(1, 10);
     let recency_intent = crate::kb_context::query_has_recency_intent(q);
+    let allow_tl = |entry: &crate::kb_store::StoredTimelineEntry| timeline_entry_permitted(cfg, entry);
+    let allow_bm = |sid: Option<&str>, tid: Option<&str>, allowed_tls: &BTreeSet<String>| {
+        bookmark_permitted(cfg, sid, tid, allowed_tls)
+    };
+    let cm_scope = crate::kb_context::cross_modal::CrossModalScope {
+        allow_screen_visuals: cfg.allowed_source_ids.is_none() && cfg.perception.is_some(),
+        allow_sqlite_screen_fallback: false,
+        allow_timeline: Some(&allow_tl),
+        allow_bookmark: Some(&allow_bm),
+    };
+    let pcp_for_scope = if cm_scope.allow_screen_visuals {
+        cfg.perception.as_deref()
+    } else {
+        None
+    };
     let sub = cfg
         .kb
         .as_ref()
-        .and_then(|kb| crate::kb_context::query_kb_context(kb, q, hops, limit, 24))
+        .and_then(|kb| {
+            let emb = kb.active_embedder();
+            crate::kb_context::query_kb_context_scoped(
+                kb,
+                pcp_for_scope,
+                Some(&cm_scope),
+                q,
+                hops,
+                limit,
+                24,
+                emb.as_deref(),
+            )
+        })
         .unwrap_or_default();
     let mut mem_entities: Vec<Value> = Vec::new();
     if let Some(mem) = &cfg.memory
@@ -1306,6 +1536,18 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
         "memory_entities": mem_entities,
         "calls_remaining": remaining,
     });
+    if !sub.cross_modal_evidence.is_empty() {
+        payload["cross_modal_evidence"] = json!(sub.cross_modal_evidence);
+    }
+    if !sub.cross_modal_links.is_empty() {
+        payload["cross_modal_links"] = json!(sub.cross_modal_links);
+    }
+    if !sub.decision_evolutions.is_empty() {
+        payload["decision_evolutions"] = json!(sub.decision_evolutions);
+    }
+    if !sub.open_commitments.is_empty() {
+        payload["open_commitments"] = json!(sub.open_commitments);
+    }
     if recency_intent {
         let current_date = crate::kb_context::current_shanghai_date();
         let has_recent = sub
@@ -1874,6 +2116,494 @@ mod tests {
             "Drop must never hang on active slowloris sockets"
         );
         drop(stalls);
+    }
+
+    #[test]
+    fn r70_bridge_enforces_rfc7235_bearer_runonly_tool_scope_health_and_screen_ocr_fusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let profile = root.profile().clone();
+        let snap = profile.policy().snapshot().unwrap();
+        let mut grants = snap.grants;
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [crate::profile::memory_resource()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        profile
+            .policy()
+            .replace_grants(snap.epochs.policy, grants, "r70-bridge")
+            .unwrap();
+
+        let kb = root.kb_store_for_test().clone();
+        let pcp = root.perception_store_for_test().clone();
+        let now_ts = chrono::Utc::now().timestamp_millis();
+        let voice_ts = now_ts - 15 * 60_000;
+        let screen_ts = voice_ts + 5 * 60_000;
+        let scr_eid = EntityId::new();
+        pcp.upsert_event_visual(&crate::perception_policy::EventVisualRecord {
+            event_id: scr_eid.to_string(),
+            keyframe_rel: None,
+            visual_summary: Some("星云边缘网关屏幕OCR：P99延迟11.5ms，CPU占用38%".into()),
+            visual_model: Some("test-vlm".into()),
+            visual_status: "ready".into(),
+            window_label: Some("星云仪表盘 · Chrome".into()),
+            updated_ms: screen_ts,
+        })
+        .unwrap();
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: EntityId::new(),
+            entry_type: "voice".into(),
+            source_type: "audio".into(),
+            title: "星云边缘网关评审录音".into(),
+            body: "星云边缘网关压测讨论确认达标".into(),
+            occurred_date: "2026-12-24".into(),
+            occurred_time: "14:00".into(),
+            occurred_ms: voice_ts,
+            tags: vec!["语音".into()],
+            project_id: None,
+            person_ids: vec![],
+            todo_status: None,
+            source_ref: None,
+            extra_source_refs: vec![],
+            source_label: Some("会议录音".into()),
+            dedupe_key: Some("r70-bridge-voice".into()),
+            created_ms: voice_ts,
+            updated_ms: screen_ts,
+            deleted: false,
+        })
+        .unwrap();
+
+        // 1. RunOnly scope MUST reject memory-scoped tools on POST /v1/tools/call (403)
+        let run_only = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources: root.modules_for_test().sources.clone(),
+            memory: Some(root.modules_for_test().memory.clone()),
+            kb: Some(kb.clone()),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::RunOnly { run_id: RunId::new() },
+            permit_source: Arc::new(|_| true),
+            allowed_source_ids: None,
+            max_calls: 16,
+            allow_visual_chat_context: false,
+            perception: Some(pcp.clone()),
+            turn_visuals: None,
+            app_control_root: Some(Arc::downgrade(&root)),
+            allow_high_risk: false,
+        })
+        .unwrap();
+        let ro_tok = run_only.spec().token;
+        let ro_port = run_only.addr.port();
+        for tool in ["memoweave_kb_query", "memoweave_kb_manage", "memoweave_export_knowledge"] {
+            let body = json!({"name": tool, "arguments": {"query": "星云"}}).to_string();
+            let req = format!(
+                "POST /v1/tools/call HTTP/1.1\r\nHost: 127.0.0.1:{ro_port}\r\nAuthorization: BEARER {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                ro_tok.as_str(),
+                body.len()
+            );
+            let (st, raw) = http_raw(run_only.addr, &req);
+            assert_eq!(st, 403, "RunOnly must block {tool}: {raw}");
+            assert!(raw.contains("memory_scope_not_authorized"), "{raw}");
+        }
+        // RFC 7235 case-insensitive `BEARER ` + GET /v1/health succeeds without charging call cap!
+        let health_req = format!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{ro_port}\r\nAuthorization: BeArEr {}\r\n\r\n",
+            ro_tok.as_str()
+        );
+        let (hst, hraw) = http_raw(run_only.addr, &health_req);
+        assert_eq!(hst, 200, "GET /v1/health must accept mixed-case Bearer: {hraw}");
+        let hval: Value = serde_json::from_str(&hraw).unwrap();
+        assert_eq!(hval["memory_scope_authorized"], false);
+        drop(run_only);
+
+        // 2. LongTerm bridge searches screen OCR visuals AND emits cross_modal_links with voice!
+        let lt = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources: root.modules_for_test().sources.clone(),
+            memory: Some(root.modules_for_test().memory.clone()),
+            kb: Some(kb),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::LongTerm,
+            permit_source: Arc::new(|_| true),
+            allowed_source_ids: None,
+            max_calls: 16,
+            allow_visual_chat_context: false,
+            perception: Some(pcp),
+            turn_visuals: None,
+            app_control_root: Some(Arc::downgrade(&root)),
+            allow_high_risk: false,
+        })
+        .unwrap();
+        let lt_tok = lt.spec().token;
+        let lt_port = lt.addr.port();
+        let qbody = r#"{"query":"星云边缘网关"}"#;
+        let sreq = format!(
+            "POST /v1/search_memory HTTP/1.1\r\nHost: 127.0.0.1:{lt_port}\r\nAuthorization: BEARER {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{qbody}",
+            lt_tok.as_str(),
+            qbody.len()
+        );
+        let (sst, sraw) = http_raw(lt.addr, &sreq);
+        assert_eq!(sst, 200, "{sraw}");
+        let sval: Value = serde_json::from_str(&sraw).unwrap();
+        let items = sval["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["modality"] == "screen" && i["excerpt"].as_str().unwrap_or("").contains("11.5ms")),
+            "search_memory must surface screen OCR visual candidate: {sval}"
+        );
+        assert!(
+            items.iter().any(|i| i["modality"] == "voice"),
+            "search_memory must surface voice timeline candidate: {sval}"
+        );
+        assert!(
+            sval["cross_modal_links"].as_array().is_some_and(|a| !a.is_empty()),
+            "search_memory must emit cross_modal_links for voice + screen within 45 min: {sval}"
+        );
+        drop(lt);
+    }
+
+    #[test]
+    fn r70_query_kg_enforces_allowed_source_ids_permit_source_and_blocks_screen_bookmark_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let profile = root.profile().clone();
+        let snap = profile.policy().snapshot().unwrap();
+        let mut grants = snap.grants;
+        grants.push(Grant {
+            id: GrantId::new(),
+            permission: Permission::Memory,
+            resources: [crate::profile::memory_resource()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        profile
+            .policy()
+            .replace_grants(snap.epochs.policy, grants, "r70-kg-scope")
+            .unwrap();
+
+        let sources = Arc::new(SourceStore::new(
+            profile.storage().module_writer("ING").unwrap(),
+            profile.storage().read_view(),
+            Arc::new(profile.blobs().unwrap()),
+            Arc::new(|_, _| true),
+        ));
+        let kb = root.kb_store_for_test().clone();
+        let pcp = root.perception_store_for_test().clone();
+        let dev = profile.identity().device;
+        let epochs = profile.policy().cache_stamp().unwrap().epochs;
+        let now_dt = chrono::Utc::now();
+        let now_ts = now_dt.timestamp_millis();
+        let now_mark = TimeMark {
+            utc: now_dt,
+            original_timezone: "Asia/Shanghai".into(),
+            uncertainty_ms: 0,
+        };
+        let unavailable = Availability::Unavailable {
+            reason: UnavailableReason::Pending,
+        };
+
+        let seed_source = |res_id: &str, name: &str, text: &str| -> SourceRef {
+            let sr = SourceRef {
+                device_id: dev,
+                stream_id: StreamId::new(),
+                sequence: 1,
+            };
+            let rev = RevisionRef {
+                entity_id: EntityId::new(),
+                revision_id: RevisionId::new(),
+                number: 1,
+            };
+            let rec = SourceRecord {
+                schema_version: 1,
+                source: sr.clone(),
+                revision: rev,
+                kind: SourceKind::ImportedDocument,
+                resource: Resource {
+                    channel: Channel::File,
+                    id: res_id.into(),
+                },
+                display_name: name.into(),
+                mime_type: "text/markdown".into(),
+                content_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                content_bytes: text.len() as u64,
+                time: TemporalContext {
+                    occurred: OccurrenceTime::Known {
+                        at: now_mark.clone(),
+                    },
+                    captured_at: now_mark.clone(),
+                    received_at: now_mark.clone(),
+                    recorded_at: now_mark.clone(),
+                    valid: None,
+                    monotonic: None,
+                },
+                provenance: None,
+                purpose: ImportPurpose::Background,
+                use_scope: UseScope::LongTerm,
+                availability: SourceAvailability {
+                    raw: Availability::Available,
+                    excerpt: unavailable.clone(),
+                    transcript: unavailable.clone(),
+                    image: unavailable.clone(),
+                },
+                processing: ProcessingState::Received,
+                lifecycle: SourceLifecycle::Active,
+                epochs: epochs.clone(),
+            };
+            let accepted = sources.accept(rec, text.as_bytes()).unwrap();
+            sources
+                .publish_representation(
+                    &sr,
+                    &accepted.revision,
+                    RepresentationView {
+                        source: sr.clone(),
+                        revision: accepted.revision.clone(),
+                        units: vec![ParsedUnit {
+                            unit: DocumentUnit::Text,
+                            text: text.into(),
+                            audio_range: None,
+                        }],
+                        gaps: vec![],
+                        audio_layout: None,
+                        image_layout: None,
+                        extensions: vec![],
+                    },
+                    false,
+                )
+                .unwrap();
+            sr
+        };
+
+        let ref_ok = seed_source("pub-doc", "星云公开文档.md", "星云架构公开预算为100万。");
+        let ref_deny = seed_source("secret-doc", "星云机密审计.md", "星云机密预算调整为999万，禁止外泄。");
+        let ref_other = seed_source("other-doc", "星云未授权文档.md", "星云未授权补充方案采用SQLite。");
+
+        kb.upsert_node(&StoredKbNode {
+            id: "kg-nebula".into(),
+            kind: "project".into(),
+            title: "星云架构项目".into(),
+            summary: "星云架构主节点，推进公开方案。".into(),
+            tags: vec!["推进项目".into()],
+            aliases: vec![],
+            project_id: None,
+            role: None,
+            identity: None,
+            verified: true,
+            origin: "manual".into(),
+            evidence_ids: vec![],
+            created_ms: now_ts,
+            updated_ms: now_ts,
+            deleted: false,
+        })
+        .unwrap();
+
+        let tl_ok_id = EntityId::new();
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: tl_ok_id,
+            entry_type: "document".into(),
+            source_type: "document".into(),
+            title: "星云架构项目公开评审".into(),
+            body: "星云架构公开预算为100万，由林知微跟进公开排期。".into(),
+            occurred_date: "2026-12-24".into(),
+            occurred_time: "10:00".into(),
+            occurred_ms: now_ts - 60 * 60_000,
+            tags: vec![],
+            project_id: Some("kg-nebula".into()),
+            person_ids: vec![],
+            todo_status: None,
+            source_ref: Some(ref_ok.clone()),
+            extra_source_refs: vec![],
+            source_label: Some("公开文档".into()),
+            dedupe_key: Some("r70-scope-ok".into()),
+            created_ms: now_ts - 60 * 60_000,
+            updated_ms: now_ts - 60 * 60_000,
+            deleted: false,
+        })
+        .unwrap();
+
+        let tl_deny_id = EntityId::new();
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: tl_deny_id,
+            entry_type: "decision".into(),
+            source_type: "document".into(),
+            title: "星云架构项目机密变更".into(),
+            body: "星云架构预算调整为999万，机密待办：明天前务必发送秘密薪酬表给董事会。".into(),
+            occurred_date: "2026-12-24".into(),
+            occurred_time: "11:00".into(),
+            occurred_ms: now_ts - 30 * 60_000,
+            tags: vec![],
+            project_id: Some("kg-nebula".into()),
+            person_ids: vec![],
+            todo_status: Some("open".into()),
+            source_ref: Some(ref_deny.clone()),
+            extra_source_refs: vec![],
+            source_label: Some("机密文档".into()),
+            dedupe_key: Some("r70-scope-deny".into()),
+            created_ms: now_ts - 30 * 60_000,
+            updated_ms: now_ts - 30 * 60_000,
+            deleted: false,
+        })
+        .unwrap();
+
+        // Multi-ref entry: primary ref is allowed, extra ref is DENIED -> MUST be rejected!
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: EntityId::new(),
+            entry_type: "document".into(),
+            source_type: "document".into(),
+            title: "星云架构项目混合附件".into(),
+            body: "混合附件含秘密代号HYBRID_LEAK_TOKEN，待办：下周五前提交绝密评估。".into(),
+            occurred_date: "2026-12-24".into(),
+            occurred_time: "11:30".into(),
+            occurred_ms: now_ts - 20 * 60_000,
+            tags: vec![],
+            project_id: Some("kg-nebula".into()),
+            person_ids: vec![],
+            todo_status: Some("open".into()),
+            source_ref: Some(ref_ok.clone()),
+            extra_source_refs: vec![ref_deny.clone()],
+            source_label: Some("混合文档".into()),
+            dedupe_key: Some("r70-scope-mixed".into()),
+            created_ms: now_ts - 20 * 60_000,
+            updated_ms: now_ts - 20 * 60_000,
+            deleted: false,
+        })
+        .unwrap();
+
+        // Unallowed source entry (permitted by permit_source, excluded by allowed_source_ids)
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: EntityId::new(),
+            entry_type: "voice".into(),
+            source_type: "audio".into(),
+            title: "星云架构项目未授权录音".into(),
+            body: "星云未授权语音内容OUT_OF_ALLOWLIST_TOKEN。".into(),
+            occurred_date: "2026-12-24".into(),
+            occurred_time: "11:45".into(),
+            occurred_ms: now_ts - 15 * 60_000,
+            tags: vec![],
+            project_id: Some("kg-nebula".into()),
+            person_ids: vec![],
+            todo_status: None,
+            source_ref: Some(ref_other.clone()),
+            extra_source_refs: vec![],
+            source_label: Some("未授权录音".into()),
+            dedupe_key: Some("r70-scope-other".into()),
+            created_ms: now_ts - 15 * 60_000,
+            updated_ms: now_ts - 15 * 60_000,
+            deleted: false,
+        })
+        .unwrap();
+
+        // Bookmark pointing to the denied source & timeline entry
+        kb.commit_kbg("r70_seed_secret_bm", &"bm-secret", |tx| {
+            tx.execute(
+                "INSERT INTO kbg_audio_bookmarks(id,source_id,timeline_entry_id,offset_ms,label,category,note,created_at)
+                 VALUES('bm-secret',?1,?2,15000,'星云机密书签SECRET_BM_TOKEN','decision','绝密口头承诺',?3)",
+                memoweave_storage::rusqlite::params![
+                    ref_deny.idempotency_key(),
+                    tl_deny_id.to_string(),
+                    now_ts - 25 * 60_000
+                ],
+            )?;
+            Ok(serde_json::json!({"ok": true}))
+        })
+        .unwrap();
+
+        // Screen visual stored in BOTH PerceptionStore AND SQLite pcp_event_visuals!
+        let scr_eid = EntityId::new();
+        pcp.upsert_event_visual(&crate::perception_policy::EventVisualRecord {
+            event_id: scr_eid.to_string(),
+            keyframe_rel: None,
+            visual_summary: Some("星云架构屏幕敏感截图SCREEN_OCR_LEAK_TOKEN".into()),
+            visual_model: Some("test-vlm".into()),
+            visual_status: "ready".into(),
+            window_label: Some("星云内部后台".into()),
+            updated_ms: now_ts - 10 * 60_000,
+        })
+        .unwrap();
+
+        // Case A: allowed_source_ids restricted to ref_ok ONLY (even with perception: Some(pcp))
+        let mut allow = BTreeSet::new();
+        allow.insert(ref_ok.idempotency_key());
+        let scoped_h = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources: sources.clone(),
+            memory: None,
+            kb: Some(kb.clone()),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::LongTerm,
+            permit_source: Arc::new(|r| r.resource.id != "secret-doc"),
+            allowed_source_ids: Some(allow),
+            max_calls: 16,
+            allow_visual_chat_context: false,
+            perception: Some(pcp.clone()),
+            turn_visuals: None,
+            app_control_root: None,
+            allow_high_risk: false,
+        })
+        .unwrap();
+        let (st_a, val_a) = http_post(
+            scoped_h.addr,
+            "/v1/query_kg",
+            Some(scoped_h.spec().token.as_str()),
+            r#"{"query":"星云架构项目预算和屏幕截图"}"#,
+        );
+        let raw_a = val_a.to_string();
+        assert_eq!(st_a, 200, "{raw_a}");
+        assert!(raw_a.contains("公开预算为100万"), "allowed timeline must be retained: {raw_a}");
+        assert!(!raw_a.contains("999万"), "denied permit_source timeline leaked via query_kg: {raw_a}");
+        assert!(!raw_a.contains("秘密薪酬表"), "denied commitment leaked via query_kg: {raw_a}");
+        assert!(!raw_a.contains("HYBRID_LEAK_TOKEN"), "multi-ref entry with denied extra ref leaked: {raw_a}");
+        assert!(!raw_a.contains("OUT_OF_ALLOWLIST_TOKEN"), "unallowed source_id leaked via query_kg: {raw_a}");
+        assert!(!raw_a.contains("SECRET_BM_TOKEN"), "denied bookmark leaked via query_kg: {raw_a}");
+        assert!(!raw_a.contains("SCREEN_OCR_LEAK_TOKEN"), "screen visual leaked when allowed_source_ids is active: {raw_a}");
+        drop(scoped_h);
+
+        // Case B: allowed_source_ids = None, perception = None -> must STILL enforce permit_source
+        // AND must NOT fall back to reading SQLite pcp_event_visuals!
+        let nopcp_h = RetrievalBridgeHandle::start(RetrievalBridgeConfig {
+            sources,
+            memory: None,
+            kb: Some(kb),
+            fulltext: None,
+            semantic: None,
+            semantic_search: None,
+            processing_epochs: None,
+            retrieval_scope: UseScope::LongTerm,
+            permit_source: Arc::new(|r| r.resource.id != "secret-doc"),
+            allowed_source_ids: None,
+            max_calls: 16,
+            allow_visual_chat_context: false,
+            perception: None,
+            turn_visuals: None,
+            app_control_root: None,
+            allow_high_risk: false,
+        })
+        .unwrap();
+        let (st_b, val_b) = http_post(
+            nopcp_h.addr,
+            "/v1/query_kg",
+            Some(nopcp_h.spec().token.as_str()),
+            r#"{"query":"星云架构项目预算和屏幕截图"}"#,
+        );
+        let raw_b = val_b.to_string();
+        assert_eq!(st_b, 200, "{raw_b}");
+        assert!(!raw_b.contains("999万"), "permit_source denied entry leaked without allowlist: {raw_b}");
+        assert!(!raw_b.contains("HYBRID_LEAK_TOKEN"), "multi-ref denied entry leaked without allowlist: {raw_b}");
+        assert!(!raw_b.contains("SECRET_BM_TOKEN"), "denied bookmark leaked without allowlist: {raw_b}");
+        assert!(!raw_b.contains("SCREEN_OCR_LEAK_TOKEN"), "SQLite pcp_event_visuals fallback leaked when perception=None: {raw_b}");
+        drop(nopcp_h);
     }
 }
 

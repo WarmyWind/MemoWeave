@@ -54,6 +54,20 @@ export function BackupRestoreWizard({
     window.setTimeout(() => keyInputRef.current?.focus(), 180);
   }, [downloadedBackup?.seq]);
 
+  useEffect(() => {
+    if (!confirmOpen) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && !restoring) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmOpen(false);
+      }
+    }
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [confirmOpen, restoring]);
+
   function fillLatest() {
     if (!latestReceipt) return;
     setBackupPath(latestReceipt.path);

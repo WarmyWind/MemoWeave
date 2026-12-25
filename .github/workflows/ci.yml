@@ -9,6 +9,7 @@ on:
 jobs:
   windows-frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: apps/windows
@@ -25,9 +26,10 @@ jobs:
 
   android-unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -38,39 +40,68 @@ jobs:
 
   python-workers-and-release-tests:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Compile and test Python execution/import/release modules
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pinned import parser test dependencies
         shell: pwsh
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $pyFiles = @(Get-ChildItem workers/execution/*.py | ForEach-Object { $_.FullName })
-          $pyFiles += @(
-            "workers/import/worker.py",
-            "tools/release/sign_update_manifest.py",
-            "tools/release/generate_release_feed.py",
-            "tools/release/publish_github_release.py"
-          )
-          python -B -m py_compile @pyFiles
+          python -B -m pip install --disable-pip-version-check --no-cache-dir lxml==6.1.3 pypdfium2==5.15.2
+      - name: Syntax-check and test Python execution/import/release modules
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import pathlib
+          files = sorted(pathlib.Path('workers/execution').glob('*.py')) + [
+              pathlib.Path('workers/import/worker.py'),
+              pathlib.Path('workers/import/broker.py'),
+              pathlib.Path('tools/release/sign_update_manifest.py'),
+              pathlib.Path('tools/release/generate_release_feed.py'),
+              pathlib.Path('tools/release/publish_github_release.py'),
+              pathlib.Path('tools/release/build_component_manifest.py'),
+              pathlib.Path('tools/test/regression_gate.py'),
+          ]
+          for p in files:
+              compile(p.read_text(encoding='utf-8'), str(p), 'exec')
+          print(f'Syntax-checked {len(files)} Python modules cleanly (0 .pyc written).')
+          '@ | python -B -
           python -B -m unittest discover -s workers/execution/tests -v
           python -B -m unittest discover -s tools/test -p test_release_feed.py -v
           python -B -m unittest discover -s tools/test -p test_import_worker_gaps.py -v
+          $pyc = @(Get-ChildItem -Path workers, tools -Recurse -Filter *.pyc -ErrorAction SilentlyContinue)
+          if ($pyc.Count -gt 0) {
+            Write-Error "Unexpected .pyc bytecode files generated: $($pyc.FullName -join ', ')"
+            exit 1
+          }
 
   windows-rust-workspace:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@v2
-      - name: Configure Perl for vendored OpenSSL and run locked Rust workspace checks
+      - name: Configure Perl/Python venv and run locked Rust workspace checks
         shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') {
@@ -79,12 +110,19 @@ jobs:
             $env:PERL_BADLANG = '0'
             $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
           }
+          if (-not (Test-Path '.venv\Scripts\python.exe')) {
+            python -B -m venv .venv
+          }
           New-Item -ItemType Directory -Force apps/windows/dist | Out-Null
           cargo metadata --locked --no-deps --format-version 1 | Out-Null
-          cargo check --locked --workspace --tests
+          cargo check --locked --workspace --lib --bins
           $pkgs = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.name | Where-Object { $_ -ne 'memoweave-app-runtime' } | Sort-Object
           foreach ($pkg in $pkgs) {
             Write-Host "Testing $pkg ..."
             cargo test --locked -p $pkg
+          }
+          foreach ($integ in @('artifact_handoff', 'phone_sync', 'work_registry', 'global_control')) {
+            Write-Host "Testing memoweave-app-runtime integration $integ ..."
+            cargo test --locked -p memoweave-app-runtime --test $integ
           }
           cargo test --locked -p memoweave-app-runtime --lib -- --skip r33_realistic_50_query_multiturn_longdoc_neural_eval

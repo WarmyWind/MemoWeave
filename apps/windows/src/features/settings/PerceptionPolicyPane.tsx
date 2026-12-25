@@ -260,7 +260,7 @@ export function PerceptionPolicyPane({
         <div className="pcp-head-actions">
           <span className="settings-pill" data-tone={visionReady ? 'positive' : undefined}>
             {visionReady ? <Eye size={12} aria-hidden="true" /> : <EyeOff size={12} aria-hidden="true" />}
-            {visionReady ? '多模态识图就绪' : '纯文本 OCR'}
+            {visionReady ? '多模态识图就绪' : '仅保留文字提取'}
           </span>
           <button
             type="button"
@@ -380,7 +380,7 @@ export function PerceptionPolicyPane({
                 <small>
                   {visionReady
                     ? '窗口画面出现显著变化时，自动调用当前支持识图的模型生成简明画面摘要。'
-                    : '需在模型设置选择支持识图的模型，如 glm-5.4 / gemini-4-neon。未就绪时仅保留文字 OCR。'}
+                    : '需在模型设置选择支持识图的模型，如 glm-5.4 / gemini-4-neon。未就绪时仍会自动提取窗口中的可见文字。'}
                 </small>
               </div>
               <div className="setting-row-right">

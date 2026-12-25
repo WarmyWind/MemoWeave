@@ -1,5 +1,7 @@
 package memoweave.ui.graph
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -14,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -23,7 +26,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CompletableDeferred
@@ -36,9 +42,18 @@ import memoweave.sync.PhoneSyncView
 import memoweave.sync.SmartArchiveCandidate
 import memoweave.sync.SyncCoordinator
 import memoweave.syncwire.MobileKbNode
+import memoweave.syncwire.MobileTimelineItem
 import memoweave.syncwire.TimelineDay
+import memoweave.ui.LocalSearchMatch
+import memoweave.ui.buildHighlightedSearchText
+import memoweave.ui.rankGraphNodesForSearch
+import memoweave.ui.tokenizeLocalSearchQuery
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
+import memoweave.ui.timeline.QuickCaptureDraftRepository
+import memoweave.ui.timeline.TimelineDetailSheet
+import memoweave.ui.timeline.TimelineDetailTarget
+import memoweave.ui.timeline.TimelineEntryEditorSheet
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -62,6 +77,8 @@ fun MobileGraphPanel(
     var userPullRefreshing by remember { mutableStateOf(false) }
     var curating by remember { mutableStateOf(false) }
     var activeDetailNode by remember { mutableStateOf<MobileKbNode?>(null) }
+    var activeTimelineDetailItem by remember { mutableStateOf<MobileTimelineItem?>(null) }
+    var editingTimelineItem by remember { mutableStateOf<MobileTimelineItem?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
     var editingNode by remember { mutableStateOf<MobileKbNode?>(null) }
     var smartArchiveOpen by remember { mutableStateOf(false) }
@@ -70,8 +87,8 @@ fun MobileGraphPanel(
     var smartArchiveOffline by remember { mutableStateOf(false) }
     var smartArchiveCandidates by remember { mutableStateOf<List<SmartArchiveCandidate>>(emptyList()) }
 
-    LaunchedEffect(activeDetailNode, editorOpen, smartArchiveOpen) {
-        if (activeDetailNode != null || editorOpen || smartArchiveOpen) {
+    LaunchedEffect(activeDetailNode, activeTimelineDetailItem, editingTimelineItem, editorOpen, smartArchiveOpen) {
+        if (activeDetailNode != null || activeTimelineDetailItem != null || editingTimelineItem != null || editorOpen || smartArchiveOpen) {
             userPullRefreshing = false
         }
     }
@@ -176,6 +193,9 @@ fun MobileGraphPanel(
     }
 
     val archivedNodeCount = remember(kbState.nodes) { kbState.nodes.count { it.archived } }
+    val pendingGraphMutationCount = remember(kbState.pendingMutations) {
+        kbState.pendingMutations.count { it.op in setOf("create_node", "update_node", "delete_node", "archive_items", "unarchive_items") }
+    }
     val kindChips = remember(kbState.nodes) {
         val extras = buildList {
             if (kbState.nodes.any { canonicalGraphKind(it.kind) == "event" }) add("event" to graphKindLabel("event"))
@@ -183,10 +203,12 @@ fun MobileGraphPanel(
         }
         GRAPH_PRIMARY_KINDS + extras
     }
+    val searchTokens = remember(searchQuery) { tokenizeLocalSearchQuery(searchQuery) }
     val q = searchQuery.trim().lowercase()
-    val filteredNodes = remember(kbState.nodes, selectedKind, showArchived, q) {
-        kbState.nodes.filter { it.matchesGraphFilter(selectedKind, showArchived, q) }
+    val rankedNodes = remember(kbState.nodes, selectedKind, showArchived, searchQuery) {
+        rankGraphNodesForSearch(kbState.nodes, selectedKind, showArchived, searchQuery)
     }
+    val filteredNodes = remember(rankedNodes) { rankedNodes.map { it.first } }
 
     activeDetailNode?.let { detail ->
         val fresh = kbState.nodes.firstOrNull { it.id == detail.id } ?: detail
@@ -221,6 +243,70 @@ fun MobileGraphPanel(
                 }
             },
             onDismiss = { activeDetailNode = null },
+            onOpenTimelineEntry = { entry ->
+                activeDetailNode = null
+                activeTimelineDetailItem = entry
+            },
+        )
+    }
+
+    activeTimelineDetailItem?.let { detailItem ->
+        val freshItem = kbState.timelineEntries.firstOrNull { it.id == detailItem.id } ?: detailItem
+        TimelineDetailSheet(
+            target = TimelineDetailTarget.KbEntry(freshItem),
+            onEditKb = { item ->
+                activeTimelineDetailItem = null
+                editingTimelineItem = item
+            },
+            onToggleTodoKb = { item, done ->
+                val m = kbStore.toggleTodo(item.id, done)
+                SyncCoordinator.mutateKb(context, m.id, m.op, m.payloadJson) { _, msg ->
+                    scope.launch { showToast(msg) }
+                }
+            },
+            onToggleArchiveKb = { item, archived ->
+                val m = kbStore.setArchived("timeline", item.id, archived)
+                SyncCoordinator.mutateKb(context, m.id, m.op, m.payloadJson) { _, msg ->
+                    scope.launch { showToast(msg) }
+                }
+            },
+            onDeleteKb = { item ->
+                val backup = kbStore.deleteTimelineEntry(item.id) ?: return@TimelineDetailSheet
+                backup.queuedMutationId?.let { mid ->
+                    SyncCoordinator.mutateKb(context, mid, "delete_timeline_entry", MobileKbPayloadJson.deleteTimeline(item.id))
+                }
+                showToast("已删除记录「${item.title}」")
+            },
+            onToggleDesktopTask = {},
+            onCopyText = { text ->
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cb?.setPrimaryClip(ClipData.newPlainText("MemoWeave", text))
+                showToast("已复制到剪贴板")
+            },
+            onAddFollowupNote = { _, _ -> },
+            onDismiss = { activeTimelineDetailItem = null },
+            allNodes = kbState.nodes,
+            onSelectGraphNode = { nextNode ->
+                activeTimelineDetailItem = null
+                activeDetailNode = nextNode
+            },
+        )
+    }
+
+    editingTimelineItem?.let { targetItem ->
+        TimelineEntryEditorSheet(
+            initialDate = selectedDate,
+            editing = targetItem,
+            paired = sync.paired,
+            draftStore = QuickCaptureDraftRepository.get(context),
+            onSave = { title, body, entryType, dateStr, tags ->
+                editingTimelineItem = null
+                val m = kbStore.updateTimelineEntry(targetItem.id, title, body, entryType, dateStr, tags)
+                SyncCoordinator.mutateKb(context, m.id, m.op, m.payloadJson) { _, msg ->
+                    scope.launch { showToast(msg) }
+                }
+            },
+            onDismiss = { editingTimelineItem = null },
         )
     }
 
@@ -287,8 +373,16 @@ fun MobileGraphPanel(
                                     "${filteredNodes.size} 个节点 · ${kbState.edges.size} 条关系"
                                 },
                                 style = MaterialTheme.typography.titleSmall.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            if (!showArchived && kbState.duplicateSuggestionsCount > 0) {
+                            if (!showArchived && pendingGraphMutationCount > 0) {
+                                Text(
+                                    "$pendingGraphMutationCount 项图谱修改待同步 · 离线照常可浏览",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.amberText,
+                                )
+                            } else if (!showArchived && kbState.duplicateSuggestionsCount > 0) {
                                 Text(
                                     "检测到 ${kbState.duplicateSuggestionsCount} 组疑似重复实体，可点「智能梳理」合并",
                                     style = MaterialTheme.typography.labelSmall,
@@ -320,26 +414,50 @@ fun MobileGraphPanel(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         color = colors.surface,
-                        border = BorderStroke(1.dp, colors.border),
+                        border = BorderStroke(1.dp, if (searchTokens.isNotEmpty()) colors.brandBorder else colors.border),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(MemoWeaveIcons.Search, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                            Icon(
+                                MemoWeaveIcons.Search,
+                                contentDescription = null,
+                                tint = if (searchTokens.isNotEmpty()) colors.brand else colors.textMuted,
+                                modifier = Modifier.size(16.dp),
+                            )
                             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                                 if (searchQuery.isEmpty()) {
-                                    Text("搜索节点名称、别名、标签或摘要…", style = MaterialTheme.typography.bodyMedium.copy(color = colors.textMuted), maxLines = 1)
+                                    Text("离线搜索节点名称、别名、角色或标签（空格分隔多词）…", style = MaterialTheme.typography.bodyMedium.copy(color = colors.textMuted), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 BasicTextField(
                                     value = searchQuery,
                                     onValueChange = { searchQuery = it },
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
                                     cursorBrush = SolidColor(colors.brand),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics { contentDescription = "离线搜索知识图谱节点" },
                                 )
+                            }
+                            if (searchTokens.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(99.dp),
+                                    color = if (rankedNodes.isNotEmpty()) colors.brandSoft else colors.surfaceMuted,
+                                ) {
+                                    Text(
+                                        "命中 ${rankedNodes.size} 个",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (rankedNodes.isNotEmpty()) colors.brandDark else colors.textMuted,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                             if (searchQuery.isNotEmpty()) {
                                 IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(24.dp)) {
@@ -445,8 +563,13 @@ fun MobileGraphPanel(
                     }
                 }
 
-                items(filteredNodes, key = { it.id }) { node ->
-                    GraphEntityCard(node = node, onClick = { activeDetailNode = node })
+                items(rankedNodes, key = { it.first.id }) { (node, match) ->
+                    GraphEntityCard(
+                        node = node,
+                        searchTokens = searchTokens,
+                        searchMatch = if (searchTokens.isNotEmpty()) match else null,
+                        onClick = { activeDetailNode = node },
+                    )
                 }
 
                 if (filteredNodes.isEmpty()) {
@@ -565,7 +688,12 @@ private fun ArchiveTogglePill(label: String, selected: Boolean, onClick: () -> U
 }
 
 @Composable
-private fun GraphEntityCard(node: MobileKbNode, onClick: () -> Unit) {
+private fun GraphEntityCard(
+    node: MobileKbNode,
+    searchTokens: List<String> = emptyList(),
+    searchMatch: LocalSearchMatch? = null,
+    onClick: () -> Unit,
+) {
     val colors = MemoWeaveTheme.colors
     val badge = graphKindBadge(node.kind, colors)
     val isHub = !node.archived && node.relation_count >= 5
@@ -614,13 +742,19 @@ private fun GraphEntityCard(node: MobileKbNode, onClick: () -> Unit) {
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        node.label,
+                        buildHighlightedSearchText(node.label, searchTokens, colors.brandSoft, colors.brandDark),
                         style = MaterialTheme.typography.titleMedium.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     node.role?.takeIf { it.isNotBlank() }?.let { role ->
-                        Text(role, style = MaterialTheme.typography.labelSmall, color = colors.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            buildHighlightedSearchText(role, searchTokens, colors.brandSoft, colors.brandDark),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 Surface(shape = RoundedCornerShape(99.dp), color = colors.surfaceMuted) {
@@ -632,20 +766,35 @@ private fun GraphEntityCard(node: MobileKbNode, onClick: () -> Unit) {
                 }
             }
 
-            if (node.summary.isNotBlank()) {
-                Text(node.summary, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val summaryDisplay = searchMatch?.previewText?.takeIf { searchMatch.matchedFieldLabel != "名称" } ?: node.summary
+            if (summaryDisplay.isNotBlank()) {
+                Text(
+                    buildHighlightedSearchText(summaryDisplay, searchTokens, colors.brandSoft, colors.brandDark),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             if (node.aliases.isNotEmpty() || node.tags.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     node.aliases.take(2).forEach { alias ->
                         Surface(shape = RoundedCornerShape(99.dp), color = colors.indigoSoft) {
-                            Text(alias, style = MaterialTheme.typography.labelSmall.copy(color = colors.indigo), modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
+                            Text(
+                                buildHighlightedSearchText(alias, searchTokens, colors.brandSoft, colors.brandDark),
+                                style = MaterialTheme.typography.labelSmall.copy(color = colors.indigo),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
                         }
                     }
                     node.tags.take(3).forEach { tag ->
                         Surface(shape = RoundedCornerShape(99.dp), color = colors.surfaceMuted) {
-                            Text("#$tag", style = MaterialTheme.typography.labelSmall.copy(color = colors.textSecondary), modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
+                            Text(
+                                buildHighlightedSearchText("#$tag", searchTokens, colors.brandSoft, colors.brandDark),
+                                style = MaterialTheme.typography.labelSmall.copy(color = colors.textSecondary),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
                         }
                     }
                 }

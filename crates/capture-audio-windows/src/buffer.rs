@@ -164,6 +164,98 @@ impl RawAudioBlock {
             _reservation: None,
         })
     }
+
+    /// Splits a continuous utterance at the lowest-RMS acoustic energy trough within
+    /// the final `search_tail_ms` so long monologues break at a natural inter-word
+    /// micro-pause instead of mid-syllable, preserving exact frame & QPC continuity.
+    pub fn split_at_quiet_trough(
+        self,
+        search_tail_ms: u32,
+        window_ms: u32,
+    ) -> (Self, Option<Self>) {
+        let rate = u64::from(self.format.sample_rate.max(1));
+        let channels = usize::from(self.format.channels.max(1));
+        let total_frames = self.frames();
+        let tail_frames = (rate * u64::from(search_tail_ms.clamp(200, 3_000))) / 1_000;
+        let win_frames = ((rate * u64::from(window_ms.clamp(15, 200))) / 1_000).max(1);
+        let min_head_frames = (rate * 1_500) / 1_000;
+        if total_frames < min_head_frames + tail_frames || tail_frames <= win_frames * 2 {
+            return (self, None);
+        }
+
+        let search_start = (total_frames - tail_frames) as usize;
+        let search_end = (total_frames - win_frames) as usize;
+        let win = win_frames as usize;
+        let hop = (win / 2).max(1);
+
+        let mut best_frame = None;
+        let mut best_energy = f64::INFINITY;
+        let mut pos = search_start;
+        while pos + win <= search_end + win && pos + win <= total_frames as usize {
+            let s0 = pos * channels;
+            let s1 = (pos + win) * channels;
+            let mut sum_sq = 0.0f64;
+            for &sample in &self.samples[s0..s1] {
+                sum_sq += f64::from(sample) * f64::from(sample);
+            }
+            let mean_sq = sum_sq / ((s1 - s0).max(1) as f64);
+            if mean_sq < best_energy {
+                best_energy = mean_sq;
+                best_frame = Some(pos + win / 2);
+            }
+            pos += hop;
+        }
+
+        let Some(split_frame_usize) = best_frame else {
+            return (self, None);
+        };
+        let split_frame = split_frame_usize as u64;
+        if split_frame == 0 || split_frame >= total_frames {
+            return (self, None);
+        }
+
+        let split_sample_idx = split_frame_usize * channels;
+        let head_samples = self.samples[..split_sample_idx].to_vec();
+        let tail_samples = self.samples[split_sample_idx..].to_vec();
+        let split_qpc = self
+            .first_qpc_100ns
+            .and_then(|q| q.checked_add(split_frame * 10_000_000 / rate));
+        let head_end_frame = self.first_frame.saturating_add(split_frame);
+
+        let head = Self {
+            sequence: self.sequence,
+            format: self.format.clone(),
+            samples: Zeroizing::new(head_samples),
+            first_frame: self.first_frame,
+            end_frame: head_end_frame,
+            first_qpc_100ns: self.first_qpc_100ns,
+            last_qpc_100ns: split_qpc.or(self.last_qpc_100ns),
+            clipped_samples: self.clipped_samples,
+            discontinuity_flags: self.discontinuity_flags,
+            timestamp_errors: self.timestamp_errors,
+            position_basis: self.position_basis,
+            first_raw_device_position: self.first_raw_device_position,
+            last_raw_device_position: self.last_raw_device_position,
+            _reservation: None,
+        };
+        let tail = Self {
+            sequence: self.sequence.saturating_add(1),
+            format: self.format,
+            samples: Zeroizing::new(tail_samples),
+            first_frame: head_end_frame,
+            end_frame: self.end_frame,
+            first_qpc_100ns: split_qpc,
+            last_qpc_100ns: self.last_qpc_100ns,
+            clipped_samples: 0,
+            discontinuity_flags: 0,
+            timestamp_errors: 0,
+            position_basis: self.position_basis,
+            first_raw_device_position: self.last_raw_device_position,
+            last_raw_device_position: self.last_raw_device_position,
+            _reservation: None,
+        };
+        (head, Some(tail))
+    }
 }
 
 struct QuietBoundary {

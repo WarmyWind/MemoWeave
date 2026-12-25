@@ -54,12 +54,12 @@ export function TimelineTopBar({
     'x',
   );
   return (
-    <header className="top" data-tauri-drag-region>
+    <header className="top">
       {onboardingOpen ? <h1>使用引导</h1>
         : timelineTab === 'records' ? (
           <div className="date-stepper" role="group" aria-label="日期切换">
             <button type="button" className="date-step" aria-label="前一天" disabled={!date || !memoryReady} onClick={() => onCommitDate(shiftDay(date, -1))}>‹</button>
-            <button ref={dateButtonRef} data-calendar-trigger className="date" aria-label={`当前日期 ${date}`} aria-expanded={calendar} aria-controls="work-calendar" title={!memoryReady ? '请先在“设置 → 记忆与数据”中开启工作记忆' : undefined} disabled={!date || !memoryReady} onClick={onToggleCalendar}>
+            <button ref={dateButtonRef} data-calendar-trigger className="date" aria-label={`当前日期 ${date}`} aria-expanded={calendar} aria-controls="work-calendar" title={!memoryReady ? '请先在“设置 → 记忆与资料”中开启工作记忆' : undefined} disabled={!date || !memoryReady} onClick={onToggleCalendar}>
               <AppIcon name="calendar" />
               <span>{formatDateTrigger(date)}</span>
               {today && date === today && <span className="tl-date-today-badge">今天</span>}
@@ -71,6 +71,7 @@ export function TimelineTopBar({
             )}
           </div>
         ) : <div className="top-title-group"><h1>{timelineTab === 'observations' ? '原话观察' : '汇报产物'}</h1></div>}
+      <div className="top-drag-spacer" data-tauri-drag-region aria-hidden="true" />
       <div className="top-actions">
         {!onboardingOpen && page === 'timeline' && (
           <>

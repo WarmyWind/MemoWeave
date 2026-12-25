@@ -76,10 +76,10 @@ fn append_thinking_capped(slot: &mut Option<String>, delta: &str) {
         buf.push(ch);
     }
 }
-/// Builds the KBG lookup query for a chat turn. When `history` is non-empty and the current
-/// question is short (`<= 32` chars) or contains anaphoric/follow-up cues (`它`/`其`/`这个`/
-/// `那个`/`上述`/`呢`/`由谁`/`多少`/`怎么`/`哪位`), prepends the immediately preceding turn's
-/// question topic so multi-turn follow-ups resolve entities in `kb_context`.
+/// Builds the KBG lookup query for a chat turn. Resolves multi-turn anaphora/follow-ups from both
+/// the immediately preceding user question AND salient entities introduced in the prior assistant
+/// answer (e.g. Turn 1 A: "由何志远负责" -> Turn 2 Q: "他还有什么工作？"), while avoiding topic
+/// pollution when the new question is already self-contained with its own distinctive entities.
 pub(crate) fn build_multiturn_kb_query(
     question: &str,
     history: &[ChatHistoryTurn],
@@ -94,27 +94,60 @@ pub(crate) fn build_multiturn_kb_query(
         return q.to_owned();
     }
     const FOLLOWUP_MARKERS: &[&str] = &[
-        "它", "其", "这个", "那个", "上述", "呢", "由谁", "多少", "怎么", "哪位",
-        "前面", "上面", "刚才", "该项目", "那份", "它们",
+        "它", "他", "她", "其", "这个", "那个", "这位", "那位", "上述", "呢", "由谁", "多少",
+        "怎么", "哪位", "前面", "上面", "刚才", "该项目", "那份", "它们", "还有", "另外",
+        "进一步", "具体", "细节", "展开",
     ];
-    let is_followup =
-        q.chars().count() <= 32 || FOLLOWUP_MARKERS.iter().any(|m| q.contains(m));
+    let has_followup_cue = FOLLOWUP_MARKERS.iter().any(|m| q.contains(m));
+    let (dist_bg, dist_asc) = crate::kb_index::extract_distinctive_terms(q);
+    let dist_count = dist_bg.len() + dist_asc.len();
+    // Self-contained topic-switch guard: if the question has >= 2 distinctive entity terms of its
+    // own AND no anaphoric/follow-up cue (e.g. "启明零信任网关供应商是谁？"), do NOT pollute it
+    // with the previous turn's unrelated topic or historical date.
+    let is_followup = has_followup_cue || (q.chars().count() <= 24 && dist_count <= 1);
     if !is_followup {
         return q.to_owned();
     }
-    let Some(prev_q) = history
+    let Some(last_turn) = history
         .iter()
         .rev()
-        .map(|t| t.question.trim())
-        .find(|pq| !pq.is_empty())
+        .find(|t| !t.question.trim().is_empty() || !t.answer.trim().is_empty())
     else {
         return q.to_owned();
     };
+    let prev_q = last_turn.question.trim();
+    let prev_a = last_turn.answer.trim();
     let prev_topic: String = prev_q.chars().take(120).collect();
-    if q.contains(prev_topic.as_str()) {
+    if !prev_topic.is_empty() && q.contains(prev_topic.as_str()) {
         return q.to_owned();
     }
-    format!("{prev_topic} {q}")
+    // When the follow-up refers back to a person/object introduced in the assistant's reply
+    // (e.g. "他"/"她"/"这位"/"那位"/"这个"/"那个"/"还有"), include a concise slice of the prior answer too.
+    const ANSWER_COREF_CUES: &[&str] = &["他", "她", "这位", "那位", "这个", "那个", "上述", "刚才", "还有"];
+    let needs_answer_ctx = !prev_a.is_empty()
+        && ANSWER_COREF_CUES.iter().any(|c| q.contains(c));
+    if needs_answer_ctx {
+        let ans_snippet: String = prev_a
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        if !prev_topic.is_empty() && !ans_snippet.is_empty() {
+            return format!("{prev_topic} {ans_snippet} {q}");
+        } else if !ans_snippet.is_empty() {
+            return format!("{ans_snippet} {q}");
+        }
+    }
+    if prev_topic.is_empty() {
+        q.to_owned()
+    } else {
+        format!("{prev_topic} {q}")
+    }
 }
 
 pub struct ChatConfig {
@@ -1237,18 +1270,43 @@ impl RootChatService {
                 }
             };
             let kb_subgraph = if allow_kb {
-                kb_arc
-                    .as_ref()
-                    .and_then(|kb| crate::kb_context::query_kb_context(kb, &kb_query_text, 2, 10, 24))
+                kb_arc.as_ref().and_then(|kb| {
+                    let emb = kb.active_embedder();
+                    crate::kb_context::query_kb_context_enriched(
+                        kb,
+                        pcp_arc.as_deref(),
+                        &kb_query_text,
+                        2,
+                        10,
+                        24,
+                        emb.as_deref(),
+                    )
+                })
             } else {
                 None
             };
             let kb_c1_summary = match &kb_subgraph {
-                Some(sub) if !sub.nodes.is_empty() || !sub.edges.is_empty() => format!(
-                    "已核验工作背景（含 {} 个知识图谱节点与 {} 条关联）",
-                    sub.nodes.len(),
-                    sub.edges.len()
-                ),
+                Some(sub)
+                    if !sub.nodes.is_empty()
+                        || !sub.edges.is_empty()
+                        || !sub.cross_modal_evidence.is_empty() =>
+                {
+                    let mut parts = vec![format!(
+                        "{} 个知识图谱节点与 {} 条关联",
+                        sub.nodes.len(),
+                        sub.edges.len()
+                    )];
+                    if !sub.cross_modal_evidence.is_empty() {
+                        parts.push(format!("{} 条跨模态依据", sub.cross_modal_evidence.len()));
+                    }
+                    if !sub.decision_evolutions.is_empty() {
+                        parts.push(format!("{} 条决议演进", sub.decision_evolutions.len()));
+                    }
+                    if !sub.open_commitments.is_empty() {
+                        parts.push(format!("{} 项待跟进承诺", sub.open_commitments.len()));
+                    }
+                    format!("已核验工作背景（含 {}）", parts.join("、"))
+                }
                 _ => "已由本地工作服务核验背景摘要。".to_owned(),
             };
             let mut kb_context = kb_subgraph
@@ -1814,5 +1872,22 @@ mod tests {
         assert!(msg.contains("设置 → 模型与对话 → 本机调用额度"), "msg={msg}");
         assert!(msg.contains("不限额度"), "msg={msg}");
         assert!(msg.contains("清零计数"), "msg={msg}");
+    }
+
+    #[test]
+    fn r70_multiturn_kb_query_resolves_assistant_coref_and_avoids_topic_switch_pollution() {
+        let history = vec![ChatHistoryTurn {
+            question: "星桥项目谁负责？".into(),
+            answer: "星桥迁移方案由何志远负责回滚演练。".into(),
+        }];
+        let q1 = build_multiturn_kb_query("他还有哪些任务？", &history);
+        assert!(q1.contains("何志远"), "must extract entity from prior assistant answer: {q1}");
+
+        let hist_date = vec![ChatHistoryTurn {
+            question: "2026年3月做了什么？".into(),
+            answer: "完成了旧版结算系统调研。".into(),
+        }];
+        let q2 = build_multiturn_kb_query("启明零信任网关供应商是谁？", &hist_date);
+        assert_eq!(q2, "启明零信任网关供应商是谁？", "self-contained topic switch must stay clean");
     }
 }

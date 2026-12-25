@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef } from 'react';
 import { ArrowUpRight, Radio, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -63,6 +64,29 @@ export function CaptureHubPopover({
   onRefreshStatus: () => Promise<void>;
   onRefreshCaptureStatus: () => void;
 }) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const closeWithRestore = useCallback(() => {
+    onOpenChange(false);
+    requestAnimationFrame(() => {
+      triggerRef.current?.focus({ preventScroll: true });
+    });
+  }, [onOpenChange]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closeWithRestore();
+      }
+    }
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, closeWithRestore]);
+
   const summary = deriveCaptureHubSummary(status, audioStatus, perceptionStatus, memoryReady);
   const { emergencyStopped, hasActiveCapture, proactiveEnabled, proactiveCardPhase, proactiveSubtitle, hubVisualState, hubText, policyBadge } = summary;
   const audioLiveActive = Boolean(
@@ -106,7 +130,7 @@ export function CaptureHubPopover({
         ariaLabel="采集来源与统一暂停恢复"
         className={`capture-hub-popover${emergencyStopped ? ' is-emergency-stopped' : ''}`}
         trigger={
-          <button type="button" className="capture-hub-trigger" data-state={hubVisualState} aria-expanded={open} aria-controls="capture-hub-popover" title={hubText} aria-label={`本机采集状态：${hubText}`}>
+          <button ref={triggerRef} type="button" className="capture-hub-trigger" data-state={hubVisualState} aria-haspopup="dialog" aria-expanded={open} aria-controls="capture-hub-popover" title={hubText} aria-label={`本机采集状态：${hubText}`}>
             <span className="capture-hub-compact-icon" aria-hidden="true"><Radio size={16} strokeWidth={1.75} /><span className="capture-hub-compact-dot" /></span>
             <span className="capture-hub-label"><span className="capture-hub-pulse" aria-hidden="true" />{hubText}</span>
             {['active', 'vad-standby', 'vad-recording', 'vad-processing'].includes(hubVisualState) ? (
@@ -124,7 +148,7 @@ export function CaptureHubPopover({
           </button>
         }
       >
-        <div className="capture-hub-header"><strong>采集状态与控制</strong><button type="button" aria-label="关闭采集控制" onClick={() => onOpenChange(false)}>×</button></div>
+        <div className="capture-hub-header"><strong>采集状态与控制</strong><button type="button" aria-label="关闭采集控制" onClick={closeWithRestore}>×</button></div>
         {status?.core_ready && status.mode === 'local' && (
           <>
             <div className="capture-hub-proactive" data-phase={proactiveCardPhase}>
@@ -237,7 +261,7 @@ export function CaptureHubPopover({
             const s = status?.sources.find(src => src.id === id);
             const cleanDetail = formatCaptureSourceDetail(id, status, audioStatus, perceptionStatus, summary);
             return (
-              <button type="button" key={id} className={`capture-hub-source ${s?.state || 'not_ready'}`} onClick={() => onOpenSettings(id)}>
+              <button type="button" key={id} className={`capture-hub-source ${s?.state || 'not_ready'}`} aria-label={`${sourceTitles[id]}：${cleanDetail}`} onClick={() => onOpenSettings(id)}>
                 <AppIcon name={id} />
                 <span className="capture-hub-source-meta"><strong>{sourceTitles[id]}</strong><small>{cleanDetail}</small></span>
                 <span aria-hidden="true">›</span>

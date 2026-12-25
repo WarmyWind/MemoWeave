@@ -38,7 +38,7 @@
 
 .watched-folders-manual-form input {
   flex: 1;
-  min-width: 0;
+  min-width: 180px;
   min-height: 32px;
   padding: 5px 10px;
   border-radius: 7px;
@@ -46,6 +46,11 @@
   background: var(--paper);
   color: var(--ink);
   font-size: 12.5px;
+  outline: none;
+}
+.watched-folders-manual-form input:focus {
+  border-color: var(--accent-fill);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .watched-folders-empty {
@@ -132,7 +137,7 @@
 }
 
 .watched-folder-remove-btn:hover:not(:disabled) {
-  color: var(--danger) !important;
-  border-color: var(--danger-border) !important;
-  background: var(--danger-surface) !important;
+  color: var(--warning) !important;
+  border-color: var(--warning-border) !important;
+  background: var(--warning-surface) !important;
 }

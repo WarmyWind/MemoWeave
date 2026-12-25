@@ -1,0 +1,473 @@
+//! 1-2 Hop Typed Personalized PageRank (Spreading Activation) and Entity-Bridge Boosting for KBG.
+//!
+//! Replaces arbitrary SQL/BFS row-order neighbor expansion with principled, hub-damped spreading
+//! activation over typed knowledge-graph relations (`supersedes`, `owner`, `depends_on`,
+//! `project`, `decision`, etc.), amplifying multi-seed bridge nodes and query-relevant neighbors
+//! while strictly preserving abstention (`FP = 0`) and temporal filters.
+use crate::{
+    kb_context::{MIN_VALID_WORK_MS, node_is_historical},
+    kb_index::{
+        compute_node_vector, compute_query_vector, contains_ascii_word, cosine_similarity,
+        count_matching_synonym_groups, extract_distinctive_terms, extract_terms,
+        match_synonym_groups,
+    },
+    kb_store::StoredKbEdge,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Lightweight resolved node metadata consumed by the spreading-activation scorer.
+#[derive(Debug, Clone)]
+pub(crate) struct SpreadingNodeView<'a> {
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub tags: &'a [String],
+    pub aliases: &'a [String],
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpreadingConfig {
+    /// Hop-1 propagation damping factor.
+    pub hop1_damping: f64,
+    /// Hop-2 propagation damping factor.
+    pub hop2_damping: f64,
+    /// Sub-linear degree exponent `gamma` (`1 / deg^gamma`) suppressing noisy mega-hubs.
+    pub hub_degree_exponent: f64,
+    /// Multiplicative boost per additional distinct seed reaching a bridge node.
+    pub bridge_boost_per_seed: f64,
+    /// Whether historical nodes must be blocked from receiving or relaying activation.
+    pub exclude_historical: bool,
+    /// Reference timestamp for edge recency calibration and historical checks.
+    pub ref_now_ms: i64,
+    /// Whether the query explicitly asks for a historical period (disables freshness skew).
+    pub explicit_period: bool,
+}
+
+impl Default for SpreadingConfig {
+    fn default() -> Self {
+        Self {
+            hop1_damping: 0.72,
+            hop2_damping: 0.45,
+            hub_degree_exponent: 0.65,
+            bridge_boost_per_seed: 0.35,
+            exclude_historical: false,
+            ref_now_ms: 0,
+            explicit_period: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpreadingOutput {
+    /// Spreading activation mass per node ID (including multi-seed bridge amplification).
+    pub activation: BTreeMap<String, f64>,
+    /// Minimum hop distance from any seed (`0` = seed, `1` = 1-hop, `2` = 2-hop).
+    pub min_hop: BTreeMap<String, usize>,
+    /// Distinct seed IDs that activated each node (used to detect multi-seed entity bridges).
+    pub seed_sources: BTreeMap<String, BTreeSet<String>>,
+    /// Nodes activated by >= 2 distinct seeds (entity bridges).
+    pub bridge_nodes: BTreeSet<String>,
+    /// Query-guided relevance affinity for non-seed neighbors (used for neighbor prioritization).
+    pub neighbor_query_affinity: BTreeMap<String, f64>,
+}
+
+/// Semantic conductance weight of a KG relation type for spreading activation.
+pub(crate) fn relation_conductance(relation: &str) -> f64 {
+    match relation.trim().to_ascii_lowercase().as_str() {
+        "supersedes" | "replaces" | "updates" => 1.35,
+        "owner" | "depends_on" | "project" | "decision" | "belongs_to" => 1.22,
+        "participant" | "assigned_to" | "assigned_by" | "subject" => 1.00,
+        "evidence" | "co_participant" | "work_change" | "work_action" => 0.85,
+        "related_work" | "mentioned_in" | "observed_in" => 0.65,
+        _ => 0.75,
+    }
+}
+
+fn edge_effective_weight(edge: &StoredKbEdge, cfg: &SpreadingConfig) -> f64 {
+    let base = relation_conductance(&edge.relation);
+    if !cfg.explicit_period
+        && cfg.ref_now_ms >= MIN_VALID_WORK_MS
+        && edge.updated_ms >= MIN_VALID_WORK_MS
+    {
+        let age_days = (cfg.ref_now_ms.saturating_sub(edge.updated_ms) as f64) / 86_400_000.0;
+        base * (0.92 + 0.16 * (-age_days / 180.0).exp())
+    } else {
+        base
+    }
+}
+
+/// Lightweight query affinity for 1-hop / 2-hop neighbor prioritization so dense hubs surface
+/// query-relevant neighbors instead of arbitrary SQL row-order neighbors.
+fn compute_neighbor_query_affinity(
+    node: &SpreadingNodeView<'_>,
+    q_bigrams: &BTreeSet<String>,
+    q_ascii: &BTreeSet<String>,
+    dist_bg: &BTreeSet<String>,
+    dist_asc: &BTreeSet<String>,
+    q_syns: &BTreeSet<usize>,
+    q_vec: &[f32],
+) -> f64 {
+    let title_lc = node.title.trim().to_lowercase();
+    let short_sum: String = node.summary.chars().take(480).collect();
+    let sum_lc = short_sum.to_lowercase();
+    let mut head = title_lc.clone();
+    for a in node.aliases {
+        head.push(' ');
+        head.push_str(&a.to_lowercase());
+    }
+    for t in node.tags {
+        head.push(' ');
+        head.push_str(&t.to_lowercase());
+    }
+    let mut score = 0.0f64;
+    for bg in q_bigrams {
+        let wt = if dist_bg.contains(bg) { 1.0 } else { 0.45 };
+        if head.contains(bg.as_str()) {
+            score += 0.18 * wt;
+        } else if sum_lc.contains(bg.as_str()) {
+            score += 0.10 * wt;
+        }
+    }
+    for w in q_ascii {
+        let wt = if dist_asc.contains(w) { 1.2 } else { 0.5 };
+        if contains_ascii_word(&head, w) {
+            score += 0.22 * wt;
+        } else if contains_ascii_word(&sum_lc, w) {
+            score += 0.12 * wt;
+        }
+    }
+    if !q_syns.is_empty() {
+        let hits = count_matching_synonym_groups(&head, &sum_lc, q_syns);
+        score += (hits as f64) * 0.14;
+    }
+    let vec_sum: String = short_sum.chars().take(220).collect();
+    let n_vec = compute_node_vector(node.title, node.aliases, node.tags, &vec_sum);
+    let cos = cosine_similarity(q_vec, &n_vec).max(0.0) as f64;
+    score += cos * 0.25;
+    // Slight structural preference for concrete knowledge objects over generic workspace roots.
+    if node.tags.iter().any(|t| t == "工作区") {
+        score *= 0.4;
+    } else if matches!(node.kind, "project" | "decision" | "person") {
+        score += 0.03;
+    }
+    score.min(1.5)
+}
+
+/// Computes 1-2 hop hub-damped Typed Personalized PageRank / Spreading Activation over
+/// the retrieved neighborhood graph starting strictly from grounded query seeds.
+pub(crate) fn compute_spreading_activation(
+    seeds: &[(String, f64)],
+    edges: &[StoredKbEdge],
+    nodes: &BTreeMap<String, SpreadingNodeView<'_>>,
+    query: &str,
+    max_hops: usize,
+    cfg: &SpreadingConfig,
+) -> SpreadingOutput {
+    let mut out = SpreadingOutput::default();
+    if seeds.is_empty() || max_hops == 0 {
+        return out;
+    }
+
+    let is_allowed = |id: &str| -> bool {
+        match nodes.get(id) {
+            Some(n) => {
+                !cfg.exclude_historical || !node_is_historical(n.tags, n.updated_ms, cfg.ref_now_ms)
+            }
+            None => false,
+        }
+    };
+
+    // 1. Build undirected weighted adjacency list over allowed nodes.
+    let mut adj: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+    let mut weighted_deg: BTreeMap<String, f64> = BTreeMap::new();
+    let mut dedup_edge: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for e in edges {
+        if e.deleted || e.from_id == e.to_id {
+            continue;
+        }
+        if !is_allowed(&e.from_id) || !is_allowed(&e.to_id) {
+            continue;
+        }
+        let w = edge_effective_weight(e, cfg);
+        let key = if e.from_id < e.to_id {
+            (e.from_id.clone(), e.to_id.clone())
+        } else {
+            (e.to_id.clone(), e.from_id.clone())
+        };
+        dedup_edge
+            .entry(key)
+            .and_modify(|old| *old = old.max(w))
+            .or_insert(w);
+    }
+    for ((u, v), w) in dedup_edge {
+        adj.entry(u.clone()).or_default().push((v.clone(), w));
+        adj.entry(v.clone()).or_default().push((u.clone(), w));
+        *weighted_deg.entry(u).or_default() += w;
+        *weighted_deg.entry(v).or_default() += w;
+    }
+
+    // 2. Initialize normalized teleport vector p(u) over grounded seeds.
+    let mut seed_mass: BTreeMap<String, f64> = BTreeMap::new();
+    let mut total_seed = 0.0f64;
+    for (id, sc) in seeds {
+        if !is_allowed(id) {
+            continue;
+        }
+        let pos_sc = sc.max(1e-4);
+        seed_mass.insert(id.clone(), pos_sc);
+        total_seed += pos_sc;
+        out.min_hop.insert(id.clone(), 0);
+        out.seed_sources
+            .entry(id.clone())
+            .or_default()
+            .insert(id.clone());
+    }
+    if total_seed <= 0.0 {
+        return out;
+    }
+    for v in seed_mass.values_mut() {
+        *v /= total_seed;
+    }
+
+    // Helper: hub-damped transition probabilities out of `u`.
+    let out_transitions = |u: &str| -> Vec<(String, f64)> {
+        let Some(nbrs) = adj.get(u) else {
+            return Vec::new();
+        };
+        let deg = weighted_deg.get(u).copied().unwrap_or(1.0).max(1e-6);
+        let hub_damp = deg.powf(cfg.hub_degree_exponent).max(1.0);
+        let sum_w: f64 = nbrs.iter().map(|(_, w)| *w).sum::<f64>().max(1e-6);
+        // Normalize mass across neighbors while scaling total outgoing strength by sub-linear hub damping.
+        let scale = (deg / sum_w).min(1.0) / hub_damp;
+        nbrs.iter()
+            .map(|(v, w)| (v.clone(), (*w) * scale))
+            .collect()
+    };
+
+    // 3. Hop 1 spreading activation from seeds.
+    let mut hop1_mass: BTreeMap<String, f64> = BTreeMap::new();
+    let mut hop1_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (seed_id, &p0) in &seed_mass {
+        for (nbr, trans) in out_transitions(seed_id) {
+            let delta = cfg.hop1_damping * p0 * trans;
+            *hop1_mass.entry(nbr.clone()).or_default() += delta;
+            hop1_sources
+                .entry(nbr.clone())
+                .or_default()
+                .insert(seed_id.clone());
+            out.min_hop.entry(nbr).or_insert(1);
+        }
+    }
+
+    // 4. Hop 2 spreading activation from Hop-1 frontier (when max_hops >= 2).
+    let mut hop2_mass: BTreeMap<String, f64> = BTreeMap::new();
+    let mut hop2_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if max_hops >= 2 {
+        for (mid_id, &m1) in &hop1_mass {
+            if m1 <= 1e-6 {
+                continue;
+            }
+            let mid_srcs = hop1_sources.get(mid_id);
+            for (nbr, trans) in out_transitions(mid_id) {
+                if seed_mass.contains_key(&nbr) {
+                    // Reinforce connected seed clusters gently when another seed reaches it in 2 hops.
+                    if let Some(srcs) = mid_srcs
+                        && srcs.iter().any(|s| s != &nbr)
+                    {
+                        *hop2_mass.entry(nbr.clone()).or_default() +=
+                            cfg.hop2_damping * 0.5 * m1 * trans;
+                        for s in srcs {
+                            if s != &nbr {
+                                hop2_sources
+                                    .entry(nbr.clone())
+                                    .or_default()
+                                    .insert(s.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let delta = cfg.hop2_damping * m1 * trans;
+                *hop2_mass.entry(nbr.clone()).or_default() += delta;
+                if let Some(srcs) = mid_srcs {
+                    hop2_sources
+                        .entry(nbr.clone())
+                        .or_default()
+                        .extend(srcs.iter().cloned());
+                }
+                out.min_hop.entry(nbr).or_insert(2);
+            }
+        }
+    }
+
+    // 5. Merge activation masses, seed sources, multi-seed bridge boosts, and query affinities.
+    let q_lc = query.trim().to_lowercase();
+    let (q_bg, q_asc) = extract_terms(&q_lc);
+    let (dist_bg, dist_asc) = extract_distinctive_terms(&q_lc);
+    let q_syns = match_synonym_groups(&q_lc);
+    let q_vec = compute_query_vector(&q_lc);
+
+    let mut all_ids: BTreeSet<String> = BTreeSet::new();
+    all_ids.extend(seed_mass.keys().cloned());
+    all_ids.extend(hop1_mass.keys().cloned());
+    all_ids.extend(hop2_mass.keys().cloned());
+
+    for id in all_ids {
+        let m1 = hop1_mass.get(&id).copied().unwrap_or(0.0);
+        let m2 = hop2_mass.get(&id).copied().unwrap_or(0.0);
+        let srcs = out.seed_sources.entry(id.clone()).or_default();
+        if let Some(s1) = hop1_sources.get(&id) {
+            srcs.extend(s1.iter().cloned());
+        }
+        if let Some(s2) = hop2_sources.get(&id) {
+            srcs.extend(s2.iter().cloned());
+        }
+        // Distinct external seeds reaching this node (excluding self for seed nodes).
+        let distinct_seeds = srcs.len();
+        let is_bridge = if seed_mass.contains_key(&id) {
+            distinct_seeds >= 2
+        } else {
+            distinct_seeds >= 2
+        };
+        if is_bridge {
+            out.bridge_nodes.insert(id.clone());
+        }
+        let bridge_mult = if distinct_seeds >= 2 {
+            1.0 + cfg.bridge_boost_per_seed * ((distinct_seeds - 1).min(3) as f64)
+        } else {
+            1.0
+        };
+        let mut act = (m1 + m2) * bridge_mult;
+        if !seed_mass.contains_key(&id)
+            && let Some(nv) = nodes.get(&id)
+        {
+            let aff = compute_neighbor_query_affinity(
+                nv, &q_bg, &q_asc, &dist_bg, &dist_asc, &q_syns, &q_vec,
+            );
+            out.neighbor_query_affinity.insert(id.clone(), aff);
+            // Multiply & additively blend query affinity so query-relevant 1-hop / 2-hop neighbors
+            // decisively outrank noisy incidental hub neighbors.
+            act = act * (1.0 + aff * 1.4) + aff * 0.08;
+        }
+        if act > 0.0 {
+            out.activation.insert(id, act);
+        }
+    }
+
+    out
+}
+
+/// Selects the highest-priority non-seed 1-hop / 2-hop neighbors up to `budget`, replacing
+/// arbitrary row-order BFS truncation. Preserves deterministic tie-breaking.
+pub(crate) fn select_prioritized_neighbors(
+    spreading: &SpreadingOutput,
+    seed_ids: &BTreeSet<String>,
+    allowed_ids: &BTreeSet<String>,
+    budget: usize,
+) -> Vec<(String, usize, f64)> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let mut cands: Vec<(String, usize, f64, bool)> = spreading
+        .activation
+        .iter()
+        .filter(|(id, _)| !seed_ids.contains(*id) && allowed_ids.contains(*id))
+        .filter_map(|(id, &score)| {
+            let hop = spreading.min_hop.get(id).copied()?;
+            if hop == 0 {
+                return None;
+            }
+            let is_bridge = spreading.bridge_nodes.contains(id);
+            Some((id.clone(), hop, score, is_bridge))
+        })
+        .collect();
+
+    cands.sort_by(|a, b| {
+        // Strong multi-seed bridges and high-activation neighbors rise to the top regardless of
+        // whether they are hop 1 or hop 2, while preserving hop-1 tie preference on equal score.
+        let eff_a = a.2 + if a.3 { 0.05 } else { 0.0 };
+        let eff_b = b.2 + if b.3 { 0.05 } else { 0.0 };
+        eff_b
+            .total_cmp(&eff_a)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    cands
+        .into_iter()
+        .take(budget)
+        .map(|(id, hop, sc, _)| (id, hop, sc))
+        .collect()
+}
+
+/// Applies 3rd-channel Graph RRF reinforcement (`w_graph / (K + graph_rank)`) onto existing
+/// seed/candidate scores so nodes reinforced by coherent multi-hop connections get boosted
+/// cleanly without violating grounded relevance.
+pub(crate) fn apply_graph_rrf_reinforcement(
+    ranked: &mut [(String, f64)],
+    spreading: &SpreadingOutput,
+) {
+    if ranked.len() < 2 || spreading.activation.is_empty() {
+        return;
+    }
+    let mut order: Vec<(&String, f64)> = spreading
+        .activation
+        .iter()
+        .map(|(id, &sc)| (id, sc))
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut graph_rank: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut prev: Option<f64> = None;
+    let mut cur_rank = 0usize;
+    for (pos, (id, sc)) in order.into_iter().enumerate() {
+        if prev.is_none_or(|p| (p - sc).abs() > 1e-9) {
+            cur_rank = pos + 1;
+            prev = Some(sc);
+        }
+        graph_rank.insert(id.as_str(), cur_rank);
+    }
+
+    const K: f64 = 60.0;
+    const GRAPH_RRF_WEIGHT: f64 = 0.32;
+    for (id, sc) in ranked.iter_mut() {
+        if let Some(&rk) = graph_rank.get(id.as_str()) {
+            let bridge_extra = if spreading.bridge_nodes.contains(id) {
+                0.004
+            } else {
+                0.0
+            };
+            *sc += GRAPH_RRF_WEIGHT / (K + rk as f64) + bridge_extra;
+        }
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+}
+
+/// Ranks edges connecting selected nodes so the highest-salience semantic relations (`supersedes`,
+/// `owner`, `depends_on`, `decision`, `project`) and highest-activation endpoints survive `max_edges`.
+pub(crate) fn prioritize_edges(
+    edges: Vec<StoredKbEdge>,
+    spreading: &SpreadingOutput,
+    max_edges: usize,
+) -> Vec<StoredKbEdge> {
+    let mut scored: Vec<(f64, StoredKbEdge)> = edges
+        .into_iter()
+        .map(|e| {
+            let cond = relation_conductance(&e.relation);
+            let a_from = spreading.activation.get(&e.from_id).copied().unwrap_or(0.0);
+            let a_to = spreading.activation.get(&e.to_id).copied().unwrap_or(0.0);
+            let bridge_bonus = if spreading.bridge_nodes.contains(&e.from_id)
+                || spreading.bridge_nodes.contains(&e.to_id)
+            {
+                0.35
+            } else {
+                0.0
+            };
+            let sc = cond + (a_from + a_to) * 0.8 + bridge_bonus;
+            (sc, e)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored.into_iter().take(max_edges).map(|(_, e)| e).collect()
+}

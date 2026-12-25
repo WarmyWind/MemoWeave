@@ -176,6 +176,11 @@
   border-color: var(--border-default);
   box-shadow: var(--aero-rim-inset), var(--shadow-lg);
 }
+.notification-center .notification-heading {
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
 
 /* White Porcelain A brand emblem keeps its authentic porcelain & woven indigo palette */
 .rail .brand svg:not(.brand-porcelain-emblem) {
@@ -439,9 +444,16 @@
 dialog.project-correction[open],
 dialog.desktop-close-dialog[open],
 dialog.feedback-dialog[open],
-.quick-search-dialog,
+.quick-search-modal,
+.kb-modal,
 .kb-modal-dialog {
   animation: mw-dialog-pop 220ms var(--mw-ease-spring);
+}
+.task-drawer {
+  background: var(--aero-glass-strong) !important;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: -8px 0 30px rgba(15, 23, 42, 0.14);
 }
 dialog::backdrop {
   backdrop-filter: blur(6px);
@@ -707,7 +719,7 @@ dialog::backdrop {
   transform: translateY(-1px);
   box-shadow: var(--aero-card-shadow);
 }
-.tl-card.is-selected {
+.tl-card.is-chosen {
   border-color: color-mix(in srgb, var(--accent-fill) 42%, var(--border-subtle));
   box-shadow: var(--aero-card-shadow), 0 0 0 2px var(--accent-soft);
 }
@@ -723,24 +735,43 @@ dialog::backdrop {
 /* Precision Aero Auto-Push Update Banner & Sidebar Dot */
 .app-update-push-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 8px 16px;
-  background: linear-gradient(90deg, var(--accent-soft), var(--aero-weave-soft));
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent-soft) 72%, var(--paper)),
+    color-mix(in srgb, var(--aero-weave-soft) 52%, var(--paper))
+  );
   border-bottom: 1px solid color-mix(in srgb, var(--accent-fill) 24%, var(--border-subtle));
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   animation: mw-view-enter 220ms var(--mw-ease-spring);
   z-index: 20;
 }
+.app-update-push-banner[data-tone="warning"] {
+  background: color-mix(in srgb, var(--warning-surface) 84%, var(--paper));
+  border-bottom-color: var(--warning-border);
+}
+/* Keep right-side buttons clear of frameless Windows controls when banner sits at y=0 */
+.window-controls-slot + .app-update-push-banner {
+  min-height: 48px;
+  padding-right: 152px;
+}
 .app-update-push-main {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 280px;
   font-size: 13px;
   color: var(--ink);
+}
+.app-update-push-main strong {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .app-update-push-badge {
   display: inline-flex;
@@ -755,15 +786,25 @@ dialog::backdrop {
   font-weight: 600;
   flex: none;
 }
-.app-update-push-note {
-  color: var(--muted);
+.app-update-push-note,
+.app-update-push-warn {
+  min-width: 0;
+  flex: 1 1 120px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.app-update-push-note {
+  color: var(--muted);
+}
+.app-update-push-warn {
+  color: var(--warning);
+  font-size: 12.5px;
+}
 .app-update-push-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex: none;
 }
@@ -772,10 +813,21 @@ dialog::backdrop {
   min-height: 28px !important;
   padding: 0 11px !important;
   font-size: 12px !important;
+  white-space: nowrap;
 }
 .app-update-push-dismiss {
   min-height: 28px !important;
   padding: 0 6px !important;
+}
+@media (max-width: 1120px) {
+  .app-update-push-banner {
+    padding: 8px 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-update-push-banner {
+    animation: none !important;
+  }
 }
 .rail-gear-update-dot {
   width: 7px;
@@ -1014,6 +1066,14 @@ dialog.feedback-dialog[open] {
   .chat-message,
   .composer-dock,
   dialog.desktop-close-dialog[open],
+  dialog.feedback-dialog[open],
+  .quick-search-modal,
+  .shortcuts-modal,
+  .composer-assist-popover,
+  .scroll-latest-wrap .builtin-latest,
+  .scroll-latest-live-dot,
+  .chat-followup-chip,
+  .kb-modal,
   .graph-detail-drawer {
     animation: none !important;
     transition: none !important;

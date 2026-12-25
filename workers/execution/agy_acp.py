@@ -16,7 +16,12 @@ import sys
 import threading
 import time
 
-from codex_appserver import ProtocolFailure
+from codex_appserver import (
+    MEMOWEAVE_TOOL_LABELS_CN,
+    ProtocolFailure,
+    summarize_memoweave_tool_call,
+    summarize_memoweave_tool_output,
+)
 from process_job import JobProcess, child_environment
 
 BACKEND_ID = 'installed-agy-acp-v1'
@@ -204,15 +209,7 @@ def _is_memoweave_acp_permission(params, allowed_ids=None):
     return _is_memoweave_acp_tool_update(tc, allowed_ids=allowed_ids)
 
 
-_MEMOWEAVE_TOOL_CN = {
-    'memoweave_search_memory': '检索记忆',
-    'memoweave_query_kg': '查询知识图谱',
-    'memoweave_kb_query': '查询知识图谱',
-    'memoweave_kb_search': '检索记忆',
-    'memoweave_filter_timeline': '按时间筛选',
-    'memoweave_get_source_slice': '读取来源片段',
-    'memoweave_list_visual_sources': '检索视觉截图',
-}
+_MEMOWEAVE_TOOL_CN = MEMOWEAVE_TOOL_LABELS_CN
 
 
 def _extract_mcp_input_brief(raw_input):
@@ -316,8 +313,19 @@ def _summarize_acp_tool_call(update, prev_summary=''):
         for loc in locations[:3]:
             if isinstance(loc, dict) and loc.get('path'):
                 loc_paths.append(str(loc['path']))
-    in_brief = _extract_mcp_input_brief(update.get('rawInput') or update.get('input') or update.get('arguments'))
-    out_brief = _extract_mcp_output_brief(update.get('rawOutput') or update.get('output') or update.get('content'))
+    raw_in = update.get('rawInput') or update.get('input') or update.get('arguments')
+    raw_out = update.get('rawOutput') or update.get('output') or update.get('content')
+    mw_summary = summarize_memoweave_tool_call(name or title or kind, raw_in, raw_out)
+    if mw_summary:
+        base_prev = str(prev_summary or '').split(' → ', 1)[0].strip()
+        if ' · ' not in mw_summary and ' → ' in mw_summary and base_prev and ' · ' in base_prev:
+            out_part = mw_summary.split(' → ', 1)[1]
+            mw_summary = f'{base_prev} → {out_part}'
+        elif ' · ' not in mw_summary and ' → ' not in mw_summary and base_prev and ' · ' in base_prev:
+            mw_summary = base_prev
+        return {'id': tool_id, 'kind': kind, 'summary': mw_summary[:280], 'status': status}
+    in_brief = _extract_mcp_input_brief(raw_in)
+    out_brief = summarize_memoweave_tool_output(raw_out) or _extract_mcp_output_brief(raw_out)
     label = _clean_mcp_tool_label(name or title or kind)
     base_prev = str(prev_summary or '').split(' → ', 1)[0].strip()
 

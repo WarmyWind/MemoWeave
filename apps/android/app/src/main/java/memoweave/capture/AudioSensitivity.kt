@@ -20,6 +20,8 @@ enum class AudioSensitivityPreset(
     val minCoreSamples: Int,
     val absMinRms: Float,
     val snrMultiplier: Float,
+    val vadOnsetThreshold: Float,
+    val vadContinuationThreshold: Float,
 ) {
     QUIET_STUDY(
         key = "quiet_study",
@@ -30,6 +32,8 @@ enum class AudioSensitivityPreset(
         minCoreSamples = 12_800,   // 800 ms @ 16 kHz
         absMinRms = 0.007f,
         snrMultiplier = 2.2f,
+        vadOnsetThreshold = 0.36f,
+        vadContinuationThreshold = 0.22f,
     ),
     BALANCED(
         key = "balanced",
@@ -40,6 +44,8 @@ enum class AudioSensitivityPreset(
         minCoreSamples = 16_000,   // 1.0 s @ 16 kHz
         absMinRms = 0.012f,
         snrMultiplier = 2.8f,
+        vadOnsetThreshold = 0.40f,
+        vadContinuationThreshold = 0.25f,
     ),
     NOISY_OFFICE(
         key = "noisy_office",
@@ -50,6 +56,8 @@ enum class AudioSensitivityPreset(
         minCoreSamples = 19_200,   // 1.2 s @ 16 kHz
         absMinRms = 0.020f,
         snrMultiplier = 3.5f,
+        vadOnsetThreshold = 0.46f,
+        vadContinuationThreshold = 0.30f,
     );
 
     companion object {

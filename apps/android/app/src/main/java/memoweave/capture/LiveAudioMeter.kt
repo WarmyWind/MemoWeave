@@ -45,7 +45,7 @@ fun resolveAudioHealthPresentation(meter: LiveAudioMeterState): AudioHealthPrese
 
     return when {
         meter.active && meter.clipping -> AudioHealthPresentation(
-            pillText = "输入削波 · 音量过大",
+            pillText = "音量过高 · 建议稍远一点",
             tone = AudioHealthTone.WARNING,
             levelDbText = levelDbText,
         )

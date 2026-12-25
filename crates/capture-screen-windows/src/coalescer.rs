@@ -52,6 +52,7 @@ pub struct CaptureCoalescer {
     last_fallback: Option<u64>,
     explicit: bool,
     paused: bool,
+    static_backoff_level: u8,
 }
 impl CaptureCoalescer {
     pub fn new(config: SamplingConfig) -> Result<Self, ScreenError> {
@@ -76,13 +77,30 @@ impl CaptureCoalescer {
         }
         match kind {
             ChangeKind::CursorOrCaret => (),
-            ChangeKind::ExplicitRequest => self.explicit = true,
+            ChangeKind::ExplicitRequest => {
+                self.explicit = true;
+                self.static_backoff_level = 0;
+            }
             ChangeKind::Content | ChangeKind::WindowChanged => {
                 self.dirty_since.get_or_insert(now_ms);
                 self.last_change = Some(now_ms);
+                self.static_backoff_level = 0;
             }
         }
         Ok(())
+    }
+    /// Stretches low-frequency fallback interval exponentially (up to 4x, capped at 300s)
+    /// while a foreground window remains perceptually static, saving CPU/battery.
+    pub fn note_static_frame(&mut self) {
+        self.static_backoff_level = (self.static_backoff_level + 1).min(2);
+    }
+    /// Resets fallback interval immediately after any meaningful content change.
+    pub fn note_changed_frame(&mut self) {
+        self.static_backoff_level = 0;
+    }
+    pub fn effective_fallback_ms(&self) -> u64 {
+        let mult = 1u64 << u64::from(self.static_backoff_level);
+        self.config.fallback_ms.saturating_mul(mult).min(300_000)
     }
     pub fn due(&mut self, now_ms: u64) -> Result<Option<CaptureReason>, ScreenError> {
         self.clock(now_ms)?;
@@ -112,7 +130,7 @@ impl CaptureCoalescer {
             return Ok(Some(CaptureReason::StableChange));
         }
         let previous = *self.last_fallback.get_or_insert(now_ms);
-        if interval_ok && now_ms - previous >= self.config.fallback_ms {
+        if interval_ok && now_ms - previous >= self.effective_fallback_ms() {
             self.last_parse = Some(now_ms);
             self.last_fallback = Some(now_ms);
             return Ok(Some(CaptureReason::LowFrequencyFallback));
@@ -125,11 +143,13 @@ impl CaptureCoalescer {
         self.dirty_since = None;
         self.last_change = None;
         self.explicit = false;
+        self.static_backoff_level = 0;
     }
     pub fn resume(&mut self, now_ms: u64) -> Result<(), ScreenError> {
         self.clock(now_ms)?;
         self.paused = false;
         self.last_fallback = Some(now_ms);
+        self.static_backoff_level = 0;
         Ok(())
     }
 }

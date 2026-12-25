@@ -1702,8 +1702,8 @@
     {
       "root": "workspace",
       "path": "workers/import/worker.py",
-      "bytes": 19029,
-      "sha256": "268852f0fcadfc3f675a360abf43827e3dad7bc7c96aa21fa479bf1787223bb3"
+      "bytes": 19697,
+      "sha256": "e08f685b8fa4ce535adce3448f13cc3cb42ebcc97743111387b7ef459a32314a"
     },
     {
       "root": "workspace",

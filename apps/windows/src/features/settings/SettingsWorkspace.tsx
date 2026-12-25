@@ -226,7 +226,7 @@ export function SettingsWorkspace({
 
  useEffect(()=>{
   function onKey(e:KeyboardEvent){
-   if(e.key!=='Escape'||e.defaultPrevented)return;
+   if(e.key!=='Escape'||e.defaultPrevented||e.isComposing||e.keyCode===229)return;
    const activeEl=document.activeElement;
    if(activeEl&&['INPUT','TEXTAREA','SELECT'].includes(activeEl.tagName))return;
    if(document.querySelector('dialog[open], [aria-modal="true"]'))return;

@@ -32,6 +32,17 @@ internal sealed class CompanionRequest {
         var snapshot: SyncBody.MobileKbSnapshot? = null,
     ) : CompanionRequest()
 
+    data class KbDeltaQuery(
+        val month: String?,
+        val date: String?,
+        val query: String?,
+        val archiveMode: String?,
+        val knownEtag: String?,
+        val knownCursor: Long?,
+        var delta: MobileKbDeltaSnapshotWire? = null,
+        var outcome: KbDeltaApplyOutcome? = null,
+    ) : CompanionRequest()
+
     data class KbMutate(
         val op: String,
         val payloadJson: String,
@@ -81,6 +92,7 @@ internal object SyncCompanionRpc {
         is CompanionRequest.DraftSync -> executeDraftSync(context, transport, kbStore, companion, applyControl, onDesktopProfileChanged)
         is CompanionRequest.WorkSnapshotQuery -> executeWorkSnapshotQuery(transport, mobileWorkStore, companion, applyControl)
         is CompanionRequest.KbQuery -> executeKbQuery(context, transport, kbStore, companion, applyControl, onDesktopProfileChanged)
+        is CompanionRequest.KbDeltaQuery -> executeKbDeltaQuery(context, transport, codec, kbStore, companion, applyControl, onDesktopProfileChanged)
         is CompanionRequest.KbMutate -> executeKbMutate(transport, kbStore, companion, applyControl, onDesktopProfileChanged)
         is CompanionRequest.ScheduleQuery -> executeScheduleQuery(context, transport, codec, companion, applyControl)
         is CompanionRequest.HotwordsQuery, is CompanionRequest.HotwordsMutate ->
@@ -247,7 +259,13 @@ internal object SyncCompanionRpc {
                     profile_id = reply.profile_id,
                     timeline_entries = reply.timeline_entries,
                 )
-                kbStore.applyServerSnapshot(data, reply.as_of.utc) { _, newId ->
+                val scopeKey = buildKbDeltaScopeKey(
+                    month = companion.month,
+                    date = companion.date,
+                    query = companion.query,
+                    archiveMode = companion.archiveMode,
+                )
+                kbStore.applyServerSnapshot(data, reply.as_of.utc, scopeKey = scopeKey) { _, newId ->
                     onDesktopProfileChanged(newId)
                 }
                 runCatching {
@@ -262,12 +280,106 @@ internal object SyncCompanionRpc {
                         lastSuccessElapsedMs = SystemClock.elapsedRealtime(),
                         lastSyncFailed = false,
                         lastSyncClock = SyncWireTransport.clockNowHHmm(),
+                        lastKbSyncMode = KbSyncModeKind.FULL_SNAPSHOT,
                         text = "已同步电脑知识库与时间线",
                     )
                 }
                 false
             }
             else -> error("unexpected mobile kb response")
+        }
+    }
+
+    private fun executeKbDeltaQuery(
+        context: Context,
+        transport: SyncSessionTransport,
+        codec: SyncWireCodec,
+        kbStore: FileMobileKbStore,
+        companion: CompanionRequest.KbDeltaQuery,
+        applyControl: (SyncBody.ControlSnapshot, Boolean) -> Boolean,
+        onDesktopProfileChanged: (String) -> Unit,
+    ): Boolean {
+        val reqId = UUID.randomUUID().toString()
+        val features = SyncWireTransport.featuresWithExtra(MOBILE_KB_DELTA_FEATURE)
+        val wireQuery = MobileKbDeltaQueryWire(
+            request_id = reqId,
+            month = companion.month,
+            date = companion.date,
+            query = companion.query,
+            archive_mode = companion.archiveMode,
+            known_etag = companion.knownEtag,
+            known_cursor = companion.knownCursor,
+        )
+        val encoded = codec.encodeMobileKbDeltaQuery(
+            deviceId = transport.deviceId,
+            messageId = UUID.randomUUID().toString(),
+            sessionId = transport.sessionId,
+            query = wireQuery,
+            features = features,
+        )
+        transport.sendRawEncoded(encoded)
+        val decoded = codec.decodeKbDeltaOrMessage(transport.receiveRawText())
+        return when (decoded) {
+            is DecodedKbDeltaMessage.Envelope -> {
+                transport.verifyEnvelopeHeader(decoded.message.session_id, decoded.message.device_id)
+                when (val reply = decoded.message.body) {
+                    is SyncBody.ControlSnapshot -> {
+                        applyControl(reply, false)
+                        true
+                    }
+                    else -> error("unexpected mobile kb delta response")
+                }
+            }
+            is DecodedKbDeltaMessage.DeltaSnapshot -> {
+                transport.verifyEnvelopeHeader(decoded.sessionId, decoded.deviceId)
+                val reply = decoded.snapshot
+                require(reply.request_id == reqId)
+                companion.delta = reply
+                val scopeKey = buildKbDeltaScopeKey(
+                    month = companion.month,
+                    date = companion.date,
+                    query = companion.query,
+                    archiveMode = companion.archiveMode,
+                )
+                val outcome = kbStore.applyServerDelta(
+                    delta = reply,
+                    scopeKey = scopeKey,
+                    asOfIso = reply.as_of.utc,
+                ) { _, newId ->
+                    onDesktopProfileChanged(newId)
+                }
+                companion.outcome = outcome
+                if (outcome != KbDeltaApplyOutcome.ETAG_MISMATCH) {
+                    if (reply.upserted_timeline.isNotEmpty()) {
+                        runCatching {
+                            memoweave.capture.OfflineDraftRepository.get(context)
+                                .supersedeFromDesktopTranscripts(desktopTimelineItems = reply.upserted_timeline)
+                        }
+                    }
+                    val syncMode = when (outcome) {
+                        KbDeltaApplyOutcome.APPLIED_NOT_MODIFIED -> KbSyncModeKind.DELTA_NOT_MODIFIED
+                        KbDeltaApplyOutcome.APPLIED_DELTA -> KbSyncModeKind.DELTA_INCREMENTAL
+                        else -> KbSyncModeKind.FULL_SNAPSHOT
+                    }
+                    PhoneSyncView.update {
+                        it.copy(
+                            paired = true,
+                            connected = false,
+                            timelineError = null,
+                            lastSuccessElapsedMs = SystemClock.elapsedRealtime(),
+                            lastSyncFailed = false,
+                            lastSyncClock = SyncWireTransport.clockNowHHmm(),
+                            lastKbSyncMode = syncMode,
+                            text = if (outcome == KbDeltaApplyOutcome.APPLIED_NOT_MODIFIED) {
+                                "知识库已是最新状态"
+                            } else {
+                                "已增量同步电脑知识库与时间线"
+                            },
+                        )
+                    }
+                }
+                false
+            }
         }
     }
 

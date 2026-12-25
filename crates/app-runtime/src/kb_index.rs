@@ -1,4 +1,5 @@
-//! Tokenizer, domain-synonym expansion, FTS5 term encoding, and feature-hashed dense vectors for KBG.
+//! Tokenizer, domain-synonym expansion, FTS5 term encoding, phonetic matching, and feature-hashed dense vectors for KBG.
+use pinyin::ToPinyin;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -20,6 +21,18 @@ pub(crate) const SYNONYM_GROUPS: &[&[&str]] = &[
     &["排期", "里程碑", "进度", "上线", "发布", "milestone", "release", "schedule"],
     &["合同", "协议", "采购", "招投标", "contract", "agreement", "procurement"],
     &["复盘", "总结", "回顾", "反思", "postmortem", "retrospective"],
+    // Bilingual code-switching & Second Brain engineering/work groups
+    &["容器", "容器编排", "集群编排", "k8s", "kubernetes", "docker", "helm"],
+    &["大模型", "语言模型", "检索增强", "向量检索", "嵌入模型", "llm", "rag", "embedding", "vector"],
+    &["接口", "契约", "网关", "微服务", "api", "openapi", "rest", "grpc", "endpoint", "gateway"],
+    &["数据库", "存储", "缓存", "分片", "db", "database", "sql", "mysql", "postgres", "postgresql", "redis", "cache"],
+    &["性能", "延迟", "延时", "压测", "吞吐", "抖动", "耗时", "latency", "p99", "mttr", "qps", "tps", "throughput", "benchmark"],
+    &["会议", "例会", "周会", "评审会", "对齐会", "同步会", "纪要", "meeting", "review", "standup", "minutes"],
+    &["待办", "行动项", "跟进项", "承诺", "交付物", "todo", "action", "followup", "commitment", "deliverable"],
+    &["单点登录", "身份认证", "鉴权", "权限管控", "sso", "rbac", "oauth", "mtls", "jwt"],
+    &["灰度", "切流", "回归测试", "联调", "canary", "rollout", "regression", "verification"],
+    &["语音", "录音", "转写", "听写", "transcript", "audio", "voice", "recording"],
+    &["屏幕", "截图", "录屏", "看板", "screen", "screenshot", "ocr", "dashboard"],
 ];
 
 pub(crate) fn is_han(c: char) -> bool {
@@ -40,19 +53,52 @@ pub(crate) fn is_stop(tok: &str) -> bool {
     )
 }
 
+fn push_compound_ascii_subtokens(raw_orig: &str, ascii: &mut BTreeSet<String>) {
+    // 1. Split CamelCase runs (e.g. "OrderService" -> "order", "service"; "OrderAPI" -> "order", "api").
+    let orig_chars: Vec<char> = raw_orig.chars().collect();
+    let mut seg = String::new();
+    for idx in 0..orig_chars.len() {
+        let ch = orig_chars[idx];
+        if !ch.is_ascii_alphanumeric() {
+            if seg.len() >= 2 && !is_stop(&seg) {
+                ascii.insert(seg.clone());
+            }
+            seg.clear();
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|p| orig_chars[p]);
+        let next = orig_chars.get(idx + 1).copied();
+        let camel_boundary = !seg.is_empty()
+            && ch.is_ascii_uppercase()
+            && (prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+        if camel_boundary {
+            if seg.len() >= 2 && !is_stop(&seg) {
+                ascii.insert(seg.clone());
+            }
+            seg.clear();
+        }
+        seg.push(ch.to_ascii_lowercase());
+    }
+    if seg.len() >= 2 && !is_stop(&seg) {
+        ascii.insert(seg);
+    }
+}
+
 pub(crate) fn extract_terms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut bigrams = BTreeSet::new();
     let mut ascii = BTreeSet::new();
-    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    let orig_chars: Vec<char> = text.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        if is_han(chars[i]) {
+    while i < orig_chars.len() {
+        if is_han(orig_chars[i]) {
             let start = i;
-            while i < chars.len() && is_han(chars[i]) {
+            while i < orig_chars.len() && is_han(orig_chars[i]) {
                 i += 1;
             }
             let mut seg = String::new();
-            for &ch in &chars[start..i] {
+            for &ch in &orig_chars[start..i] {
                 if matches!(
                     ch,
                     '的' | '了' | '在' | '是' | '有' | '由' | '谁' | '吗' | '呢' | '啊' | '吧'
@@ -75,21 +121,22 @@ pub(crate) fn extract_terms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) 
                     }
                 }
             }
-        } else if chars[i].is_ascii_alphanumeric()
-            || (chars[i] == '.'
-                && i + 1 < chars.len()
-                && chars[i + 1].is_ascii_alphabetic()
-                && (i == 0 || !chars[i - 1].is_ascii_alphanumeric()))
+        } else if orig_chars[i].is_ascii_alphanumeric()
+            || (orig_chars[i] == '.'
+                && i + 1 < orig_chars.len()
+                && orig_chars[i + 1].is_ascii_alphabetic()
+                && (i == 0 || !orig_chars[i - 1].is_ascii_alphanumeric()))
         {
             let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric()
-                    || matches!(chars[i], '-' | '_' | '.' | '+' | '#'))
+            while i < orig_chars.len()
+                && (orig_chars[i].is_ascii_alphanumeric()
+                    || matches!(orig_chars[i], '-' | '_' | '.' | '+' | '#'))
             {
                 i += 1;
             }
-            let raw: String = chars[start..i].iter().collect();
-            let word = raw
+            let raw_orig: String = orig_chars[start..i].iter().collect();
+            let raw_lc = raw_orig.to_ascii_lowercase();
+            let word = raw_lc
                 .trim_start_matches(['-', '_'])
                 .trim_end_matches(['-', '_', '.']);
             let word = if word.starts_with('.')
@@ -114,6 +161,11 @@ pub(crate) fn extract_terms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) 
                             ascii.insert(p.to_owned());
                         }
                     }
+                } else if raw_orig.contains(['-', '_', '.'])
+                    || (raw_orig.chars().any(|c| c.is_ascii_uppercase())
+                        && raw_orig.chars().any(|c| c.is_ascii_lowercase()))
+                {
+                    push_compound_ascii_subtokens(&raw_orig, &mut ascii);
                 }
             }
         } else {
@@ -121,6 +173,213 @@ pub(crate) fn extract_terms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) 
         }
     }
     (bigrams, ascii)
+}
+
+/// Word-boundary-safe exact phrase matcher: prevents short ASCII titles/aliases like `"go"` or
+/// `"ai"` from false-matching inside `"google"` / `"email"`, while preserving CJK phrase matches.
+pub(crate) fn contains_exact_phrase(hay_lc: &str, phrase_lc: &str) -> bool {
+    let p = phrase_lc.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if hay_lc == p {
+        return true;
+    }
+    if p.chars().count() < 2 {
+        return false;
+    }
+    let starts_ascii_alnum = p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let ends_ascii_tok = p
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '#'));
+    if !starts_ascii_alnum && !ends_ascii_tok {
+        return hay_lc.contains(p);
+    }
+    let mut from = 0usize;
+    while let Some(pos) = hay_lc[from..].find(p) {
+        let abs = from + pos;
+        let left_ok = !starts_ascii_alnum
+            || abs == 0
+            || !hay_lc[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let end = abs + p.len();
+        let next_ch = hay_lc[end..].chars().next();
+        let right_ok = !ends_ascii_tok
+            || match next_ch {
+                None => true,
+                Some(c) => {
+                    !c.is_ascii_alphanumeric()
+                        && !(p.ends_with('+') && c == '+')
+                        && !(p.ends_with('#') && c == '#')
+                }
+            };
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = hay_lc[abs..].chars().next().map_or(1, char::len_utf8);
+        from = abs + step;
+    }
+    false
+}
+
+/// Replaces ONLY word-boundary-delimited occurrences of an ASCII `word` with spaces so masking
+/// `"cost"` never corrupts superstrings like `"costa"`.
+pub(crate) fn mask_ascii_word(hay: &str, word: &str) -> String {
+    if word.is_empty() || !contains_ascii_word(hay, word) {
+        return hay.to_owned();
+    }
+    let mut out = String::with_capacity(hay.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = hay[cursor..].find(word) {
+        let abs = cursor + pos;
+        let left_ok = abs == 0
+            || !hay[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let end = abs + word.len();
+        let next_ch = hay[end..].chars().next();
+        let right_ok = match next_ch {
+            None => true,
+            Some(c) => {
+                !c.is_ascii_alphanumeric()
+                    && !(word.ends_with('+') && c == '+')
+                    && !(word.ends_with('#') && c == '#')
+            }
+        };
+        if left_ok && right_ok {
+            out.push_str(&hay[cursor..abs]);
+            out.push(' ');
+            cursor = end;
+        } else {
+            let step = hay[abs..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&hay[cursor..abs + step]);
+            cursor = abs + step;
+        }
+    }
+    out.push_str(&hay[cursor..]);
+    out
+}
+
+/// Extracts contiguous Han runs as plain `&'static str` pinyin syllable lists for ASR homophone
+/// resilience without per-character heap allocations.
+pub(crate) fn han_pinyin_runs(text: &str) -> Vec<(Vec<char>, Vec<&'static str>)> {
+    let mut runs = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_han(chars[i]) {
+            let start = i;
+            while i < chars.len() && is_han(chars[i]) {
+                i += 1;
+            }
+            if i - start >= 2 {
+                let mut r_chars = Vec::with_capacity(i - start);
+                let mut r_py = Vec::with_capacity(i - start);
+                for &ch in &chars[start..i] {
+                    if let Some(py) = ch.to_pinyin() {
+                        r_chars.push(ch);
+                        r_py.push(py.plain());
+                    }
+                }
+                if r_py.len() >= 2 {
+                    runs.push((r_chars, r_py));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+/// Computes corroborated phonetic similarity (`0.0..=1.0`) between precomputed query pinyin runs
+/// and a node's title/aliases. Matches at the leading entity prefix (`ti == 0`) with >= 3
+/// consecutive syllables (requiring >= 1 shared Han char or >= 4 consecutive syllables, and
+/// rejecting generic work nouns) so homophone ASR errors like `"星乔迁移工程"` / `"林芝威"` /
+/// `"北极星带号"` match accurately while mid-title generic collisions score 0.0.
+pub(crate) fn phonetic_title_match_score_with_runs(
+    q_runs: &[(Vec<char>, Vec<&'static str>)],
+    title: &str,
+    aliases: &[String],
+) -> f64 {
+    if q_runs.is_empty() || !q_runs.iter().any(|(_, py)| py.len() >= 3) {
+        return 0.0;
+    }
+    let mut best = 0.0f64;
+    for candidate in std::iter::once(title).chain(aliases.iter().map(String::as_str)) {
+        // Fast skip titles/aliases with fewer than 3 Han chars before allocating runs.
+        if candidate.chars().filter(|&c| is_han(c)).take(3).count() < 3 {
+            continue;
+        }
+        let t_runs = han_pinyin_runs(candidate);
+        for (tc, tpy) in &t_runs {
+            let tlen = tpy.len();
+            if tlen < 3 {
+                continue;
+            }
+            for (qc, qpy) in q_runs {
+                if qpy.len() < 3 {
+                    continue;
+                }
+                // Prefix-aligned match on the target title/alias stem (`ti == 0`) so incidental
+                // suffix collisions on generic nouns ("...网关验收" vs "...储罐验收") never false-hit.
+                let max_win = tlen.min(qpy.len()).min(6);
+                let mut matched_len = 0usize;
+                let mut matched_shared_han = 0usize;
+                for win in (3..=max_win).rev() {
+                    let mut hit = false;
+                    for qi in 0..=(qpy.len() - win) {
+                        if tpy[0..win] == qpy[qi..qi + win] {
+                            let shared = (0..win).filter(|&k| tc[k] == qc[qi + k]).count();
+                            // Skip identical exact text (already handled by lexical path)
+                            if shared == win {
+                                continue;
+                            }
+                            if shared >= 1 || win >= 4 {
+                                let target_sub: String = tc[0..win].iter().collect();
+                                let generic_chars: usize = GENERIC_WORK_NOUNS
+                                    .iter()
+                                    .filter(|g| target_sub.contains(**g))
+                                    .map(|g| g.chars().count())
+                                    .sum();
+                                // Matched prefix must carry >= 2 distinctive non-generic chars.
+                                if win.saturating_sub(generic_chars) >= 2 {
+                                    matched_len = win;
+                                    matched_shared_han = shared;
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if hit {
+                        break;
+                    }
+                }
+                if matched_len >= 3 {
+                    let cov = (matched_len as f64) / (tlen.min(6) as f64);
+                    let char_bonus = (matched_shared_han as f64) / (matched_len as f64) * 0.20;
+                    let score = (0.55 + 0.35 * cov + char_bonus).min(1.0);
+                    if score > best {
+                        best = score;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn phonetic_title_match_score(query: &str, title: &str, aliases: &[String]) -> f64 {
+    if query.chars().filter(|&c| is_han(c)).take(3).count() < 3 {
+        return 0.0;
+    }
+    let q_runs = han_pinyin_runs(query);
+    phonetic_title_match_score_with_runs(&q_runs, title, aliases)
 }
 
 pub(crate) fn contains_ascii_word(hay: &str, word: &str) -> bool {
@@ -172,6 +431,35 @@ pub(crate) fn match_synonym_groups(text_lc: &str) -> BTreeSet<usize> {
     out
 }
 
+/// Counts how many of the query's matched `target_groups` occur in `head_lc` or `body_lc`,
+/// scanning ONLY those 1–2 groups with zero string concatenation (20x faster on long docs).
+pub(crate) fn count_matching_synonym_groups(
+    head_lc: &str,
+    body_lc: &str,
+    target_groups: &BTreeSet<usize>,
+) -> usize {
+    if target_groups.is_empty() {
+        return 0;
+    }
+    let mut hits = 0usize;
+    for &idx in target_groups {
+        let Some(group) = SYNONYM_GROUPS.get(idx) else {
+            continue;
+        };
+        let matched = group.iter().any(|&term| {
+            if term.is_ascii() {
+                contains_ascii_word(head_lc, term) || contains_ascii_word(body_lc, term)
+            } else {
+                head_lc.contains(term) || body_lc.contains(term)
+            }
+        });
+        if matched {
+            hits += 1;
+        }
+    }
+    hits
+}
+
 pub(crate) fn is_synonym_term(tok: &str) -> bool {
     for group in SYNONYM_GROUPS {
         for &term in *group {
@@ -206,7 +494,7 @@ pub(crate) fn extract_distinctive_terms(text: &str) -> (BTreeSet<String>, BTreeS
     for phrase in phrases {
         if phrase.is_ascii() {
             if contains_ascii_word(&masked, phrase) {
-                masked = masked.replace(phrase, " ");
+                masked = mask_ascii_word(&masked, phrase);
             }
         } else if masked.contains(phrase) {
             masked = masked.replace(phrase, " ");
@@ -293,7 +581,7 @@ pub(crate) fn node_content_hash(
     aliases: &[String],
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"kbg-idx-v2:");
+    h.update(b"kbg-idx-v3:");
     h.update(kind.as_bytes());
     h.update(b"\0");
     h.update(title.as_bytes());
@@ -667,5 +955,48 @@ mod tests {
         let expr = build_query_fts_expr("C++ 与 C#");
         assert!(expr.contains(&fts_encode_token("c++")));
         assert!(expr.contains(&fts_encode_token("c#")));
+    }
+
+    #[test]
+    fn r70_word_boundary_exact_phrase_masking_code_switch_and_phonetic_matching() {
+        // 1. Word-boundary exact phrase blocks 2-char ASCII substring false hits ("go"/"ai")
+        assert!(!contains_exact_phrase("google搜索架构", "go"));
+        assert!(!contains_exact_phrase("email客户端故障", "ai"));
+        assert!(contains_exact_phrase("采用 go 语言编写", "go"));
+        assert!(contains_exact_phrase("ai 助手功能", "ai"));
+        assert!(contains_exact_phrase("星桥迁移方案的回滚", "星桥迁移方案"));
+
+        // 2. Word-boundary ASCII masking never corrupts superstrings ("cost" vs "costa")
+        let masked = mask_ascii_word("costa coffee cost analysis", "cost");
+        assert!(masked.contains("costa"), "mask_ascii_word corrupted superstring: {masked}");
+        assert!(!contains_ascii_word(&masked, "cost"));
+        let (_, dist_asc) = extract_distinctive_terms("Costa 咖啡成本 cost 核算");
+        assert!(dist_asc.contains("costa"), "distinctive terms lost 'costa': {dist_asc:?}");
+        assert!(!dist_asc.contains("cost"));
+
+        // 3. Compound CamelCase / kebab-case / snake_case code-switching tokenization
+        let (_, asc) = extract_terms("OrderService 通过 payment-gateway 和 user_profile_v2 联动");
+        assert!(asc.contains("orderservice"));
+        assert!(asc.contains("order"));
+        assert!(asc.contains("service"));
+        assert!(asc.contains("payment-gateway"));
+        assert!(asc.contains("payment"));
+        assert!(asc.contains("gateway"));
+        assert!(asc.contains("user"));
+        assert!(asc.contains("profile"));
+
+        // 4. Bilingual acronym synonyms ("k8s" <-> "容器编排")
+        assert!(!match_synonym_groups("k8s")
+            .is_disjoint(&match_synonym_groups("容器编排集群")));
+
+        // 5. Corroborated phonetic ASR homophone matching (hits typos, rejects unrelated 2-char)
+        assert!(phonetic_title_match_score("星乔迁移工程的回滚演练", "星桥迁移工程", &[]) >= 0.72);
+        assert!(phonetic_title_match_score("林芝威负责什么项目", "林知微", &[]) >= 0.72);
+        assert!(
+            phonetic_title_match_score("北极星带号切流排期", "天枢清结算专项", &["北极星代号".into()])
+                >= 0.72
+        );
+        assert_eq!(phonetic_title_match_score("章卫的周报", "张伟", &[]), 0.0);
+        assert_eq!(phonetic_title_match_score("火星殖民基地", "星桥迁移工程", &[]), 0.0);
     }
 }

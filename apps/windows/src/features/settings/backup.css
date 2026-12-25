@@ -103,8 +103,8 @@
   outline: 0;
 }
 
-.bkp-input-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.bkp-input-row input { flex: 1; }
+.bkp-input-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.bkp-input-row input { flex: 1 1 200px; min-width: 160px; }
 .bkp-action-btn {
   display: inline-flex;
   align-items: center;
@@ -474,14 +474,54 @@
 .rdist-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--accent-fill);
+  background: linear-gradient(90deg, var(--accent-fill), var(--aero-weave, #0D9488));
   transition: width .22s ease;
+}
+.rdist-progress-fill.is-animated {
+  background-size: 180% 100%;
+  animation: rdist-progress-glide 1.8s linear infinite;
 }
 .rdist-progress-box[data-tone="positive"] .rdist-progress-fill { background: var(--positive); }
 .rdist-progress-box[data-tone="warning"] .rdist-progress-fill { background: var(--warning); }
 .rdist-progress-box[data-tone="danger"] .rdist-progress-fill { background: var(--warning); }
 .rdist-cancel-btn { color: var(--warning); border-color: var(--warning-border); }
 .rdist-progress-detail { font-size: 11.5px; color: var(--muted); }
+.rdist-inline-err-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-surface);
+}
+.rdist-inline-err-row .bkp-inline-err {
+  flex: 1 1 200px;
+}
+.rdist-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px !important;
+  padding: 0 9px !important;
+  font-size: 11.5px !important;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+@keyframes rdist-progress-glide {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 180% 50%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rdist-progress-fill.is-animated {
+    animation: none !important;
+  }
+  .rdist-progress-fill {
+    transition: none !important;
+  }
+}
 .rdist-feed-disclosure { margin-top: 0 !important; }
 .rdist-update-head {
   display: flex;

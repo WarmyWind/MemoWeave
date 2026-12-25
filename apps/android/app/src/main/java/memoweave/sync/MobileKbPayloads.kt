@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import memoweave.syncwire.MobileKbEdge
 import memoweave.syncwire.MobileKbNode
+import memoweave.syncwire.MobileKbSnapshotData
 import memoweave.syncwire.MobileTimelineItem
 
 @Serializable
@@ -33,7 +34,18 @@ data class MobileKbState(
     val archivedCount: Long = 0L,
     val duplicateSuggestionsCount: Long = 0L,
     val pendingMutations: List<QueuedKbMutation> = emptyList(),
+    val serverBaseline: MobileKbSnapshotData? = null,
+    val serverBaselineEtag: String? = null,
+    val serverBaselineCursor: Long = 0L,
+    val serverBaselineScopeKey: String? = null,
 )
+
+enum class KbDeltaApplyOutcome {
+    APPLIED_NOT_MODIFIED,
+    APPLIED_DELTA,
+    APPLIED_FULL,
+    ETAG_MISMATCH,
+}
 
 data class DeletedTimelineBackup(
     val index: Int,

@@ -45,16 +45,99 @@ export interface LlmChoice {provider:LlmProviderId;endpoint:string;base_url?:str
 export interface LlmSettings {revision:number;choice:LlmChoice|null;has_credential:boolean;has_api_key?:boolean;has_client_secret?:boolean;has_oauth_credentials?:boolean;oauth_expires_at?:number|null;oauth_account_label?:string|null;provider_credentials?:Record<string,ProviderCredentialStatus>}
 export type CredentialChange={kind:'keep'}|{kind:'clear'}|{kind:'replace';secret:string};
 export interface LlmProbeResult {schema_version:number;state:'connected'|'failed';code:string|null;requests:number|null;pi_version:string;provider?:string|null;modelId?:string|null;resolvedApi?:string|null;supportsImage?:boolean|null;latencyMs?:number|null;replyPreview?:string|null;requiresClientCredentials?:boolean|null;message?:string|null}
-export interface ChatCitation {id:string;label:string;text:string;truncated:boolean;source_kind?:string}
-export interface ChatMessage {id:string;state:string;detail:string;error_code?:string;error_detail?:string;answer:unknown|null;markdown?:string|null;execution_mode?:CodexExecutionMode|null;tool_steps?:CodexToolStep[];pending_approval?:CodexApprovalRequest|null;thinking_summary?:string;citations:ChatCitation[];query_revision:number;can_adjust:boolean;scope_label:string}
+export interface CrossModalEvidenceItem {
+  id: string;
+  modality: string;
+  title: string;
+  excerpt: string;
+  occurred_date?: string | null;
+  occurred_time?: string | null;
+  occurred_ms?: number | null;
+  source_label: string;
+  citation_tag: string;
+  linked_node_ids?: string[];
+  correlation_reasons?: string[];
+  relevance_score?: number;
+}
+export interface CrossModalLink {
+  modality_a: string;
+  item_a_id: string;
+  modality_b: string;
+  item_b_id: string;
+  reason: string;
+  time_delta_minutes?: number | null;
+}
+export interface DecisionSnapshot {
+  id: string;
+  title: string;
+  date?: string | null;
+  modality: string;
+  value: string;
+  excerpt: string;
+}
+export interface DecisionEvolution {
+  subject: string;
+  dimension: string;
+  status: string;
+  previous: DecisionSnapshot;
+  latest: DecisionSnapshot;
+  summary: string;
+}
+export interface OpenCommitment {
+  id: string;
+  text: string;
+  owner?: string | null;
+  due_hint?: string | null;
+  subject?: string | null;
+  source_id: string;
+  source_label: string;
+  modality: string;
+  occurred_date?: string | null;
+  evidence_quote: string;
+  confidence?: number;
+}
+export interface ChatCitation {
+  id: string;
+  label: string;
+  text: string;
+  truncated: boolean;
+  source_kind?: string;
+  modality?: string | null;
+  occurred_date?: string | null;
+  occurred_time?: string | null;
+  occurred_at?: string | null;
+  citation_tag?: string | null;
+  correlation_reasons?: string[];
+}
+export interface ChatMessage {
+  id: string;
+  state: string;
+  detail: string;
+  error_code?: string;
+  error_detail?: string;
+  answer: unknown | null;
+  markdown?: string | null;
+  execution_mode?: CodexExecutionMode | null;
+  tool_steps?: CodexToolStep[];
+  pending_approval?: CodexApprovalRequest | null;
+  thinking_summary?: string;
+  citations: ChatCitation[];
+  cross_modal_evidence?: CrossModalEvidenceItem[];
+  cross_modal_links?: CrossModalLink[];
+  decision_evolutions?: DecisionEvolution[];
+  open_commitments?: OpenCommitment[];
+  query_revision: number;
+  can_adjust: boolean;
+  scope_label: string;
+}
 export interface ChatHistoryTurn {question:string;answer:string}
-export interface SavedChatTurn {id:string;question:string;answer:string;citations:ChatCitation[];state:string;tool_steps?:CodexToolStep[];workspace_view?:unknown;model?:string|null;thinking_summary?:string;created_at_ms:number}
+export interface SavedChatTurn {id:string;question:string;answer:string;citations:ChatCitation[];state:string;tool_steps?:CodexToolStep[];workspace_view?:unknown;model?:string|null;thinking_summary?:string;cross_modal_evidence?:CrossModalEvidenceItem[];cross_modal_links?:CrossModalLink[];decision_evolutions?:DecisionEvolution[];open_commitments?:OpenCommitment[];created_at_ms:number}
 export interface SavedChatSession {id:string;title:string;backend:string;model:string|null;updated_at_ms:number;pinned?:boolean;custom_title?:boolean;source?:string|null;turns:SavedChatTurn[]}
 
 export interface BuiltinToolStep {id:string;tool:'select_preparation_task'|'memory_search'|'find_confirmed_methods'|'read_memory_source'|'list_session_documents'|'read_session_document'|'read_selected_window'|'observe_window_controls'|'act_on_window_control'|'write_markdown'|'write_docx'|'list_agent_skills'|'read_agent_skill'|'unknown';state:'running'|'waiting_approval'|'completed'|'failed'|'cancelled';failure:'denied'|'invalid'|'unavailable'|'stale'|'not_approved'|'interrupted'|null;method?:string|null;query?:string|null;hit_count?:number|null;summary?:string|null}
 export type BuiltinScopeChoice={kind:'automatic'}|{kind:'general'}|{kind:'project';project:string};
 export interface BuiltinQueryScope {revision:number;choice:BuiltinScopeChoice;label:string;events:{id:string;label:string}[];read_only:boolean;can_adjust:boolean}
-export interface BuiltinTurn {id:string;question:string;answer:string;state:string;citations:ChatCitation[];tool_calls:number;model_requests?:number;steps?:BuiltinToolStep[];failure?:'unavailable'|'rejected_response'|'timed_out'|'budget_exhausted'|'agent_failed'|null;failure_detail?:{code:string;http_status:number|null}|null;query_scope?:BuiltinQueryScope|null;can_record_preparation_exception?:boolean}
+export interface BuiltinTurn {id:string;question:string;answer:string;state:string;citations:ChatCitation[];cross_modal_evidence?:CrossModalEvidenceItem[];cross_modal_links?:CrossModalLink[];decision_evolutions?:DecisionEvolution[];open_commitments?:OpenCommitment[];tool_calls:number;model_requests?:number;steps?:BuiltinToolStep[];failure?:'unavailable'|'rejected_response'|'timed_out'|'budget_exhausted'|'agent_failed'|null;failure_detail?:{code:string;http_status:number|null}|null;query_scope?:BuiltinQueryScope|null;can_record_preparation_exception?:boolean}
 export interface MethodDefinition {
   title:string;purpose:string;project:string|null;audience:string|null;parameters:BuiltinMethodParameter[];
   steps:{instruction:string;verification:string}[];prerequisites:string[];

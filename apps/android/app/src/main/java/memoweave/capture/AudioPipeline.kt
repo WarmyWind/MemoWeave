@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicLong
  * - Flushes long continuous speech at 192000 samples (12s) without unbounded buffers
  */
 internal class ProactiveVadTracker(
-    private val onsetThreshold: Float = 0.40f,
-    private val continuationThreshold: Float = 0.25f,
+    private var onsetThreshold: Float = 0.40f,
+    private var continuationThreshold: Float = 0.25f,
     private val minOnsetSamples: Int = 1024,
     private val silenceHangoverSamples: Int = DEFAULT_SILENCE_HANGOVER_SAMPLES,
     private val preRollSamples: Int = DEFAULT_PRE_ROLL_SAMPLES,
@@ -36,6 +36,15 @@ internal class ProactiveVadTracker(
     private var minSpeechRms: Float = DEFAULT_MIN_SPEECH_RMS,
     private val maxSegmentSamples: Int = DEFAULT_MAX_SEGMENT_SAMPLES,
 ) {
+    val currentOnsetThreshold: Float
+        get() = onsetThreshold
+
+    val currentContinuationThreshold: Float
+        get() = continuationThreshold
+
+    val currentMinSpeechRms: Float
+        get() = minSpeechRms
+
     fun applySensitivity(
         preset: AudioSensitivityPreset,
         effectiveMinRms: Float = preset.absMinRms,
@@ -43,7 +52,25 @@ internal class ProactiveVadTracker(
         minVoicedSamples = preset.minVoicedSamples
         minCoreSamples = preset.minCoreSamples
         val safeRms = if (effectiveMinRms.isFinite()) effectiveMinRms else preset.absMinRms
-        minSpeechRms = maxOf(preset.absMinRms, safeRms)
+        val targetRms = maxOf(preset.absMinRms, safeRms)
+        if (active) {
+            // Smooth upward/downward threshold transitions during active speech so switching presets
+            // or walking into a noisier area mid-sentence does not abruptly chop an in-progress utterance.
+            val delta = targetRms - minSpeechRms
+            minSpeechRms = when {
+                delta > MAX_ACTIVE_RMS_STEP -> minSpeechRms + MAX_ACTIVE_RMS_STEP
+                delta < -MAX_ACTIVE_RMS_STEP -> minSpeechRms - MAX_ACTIVE_RMS_STEP
+                else -> targetRms
+            }
+            val onsetDelta = preset.vadOnsetThreshold - onsetThreshold
+            onsetThreshold += onsetDelta.coerceIn(-MAX_ACTIVE_PROB_STEP, MAX_ACTIVE_PROB_STEP)
+            val contDelta = preset.vadContinuationThreshold - continuationThreshold
+            continuationThreshold += contDelta.coerceIn(-MAX_ACTIVE_PROB_STEP, MAX_ACTIVE_PROB_STEP)
+        } else {
+            minSpeechRms = targetRms
+            onsetThreshold = preset.vadOnsetThreshold
+            continuationThreshold = preset.vadContinuationThreshold
+        }
     }
     var active: Boolean = false
         private set
@@ -78,8 +105,12 @@ internal class ProactiveVadTracker(
             return flushed
         }
         if (!active) {
+            // Gate onset on minimum acoustic energy (with a soft 0.72x margin for quiet opening consonants)
+            // so steady low-amplitude fan/hum noise never flickers AutoRecording UI/notifications.
+            val onsetRmsFloor = minSpeechRms * ONSET_RMS_MARGIN
+            val hasSpeechEnergy = safeRms >= onsetRmsFloor
             when {
-                probability >= onsetThreshold -> {
+                probability >= onsetThreshold && hasSpeechEnergy -> {
                     if (onsetStart == null) onsetStart = frameStart
                     onsetSamples += samples
                     onsetEnergySumSquares += safeRms.toDouble() * safeRms.toDouble() * samples
@@ -203,6 +234,9 @@ internal class ProactiveVadTracker(
         const val DEFAULT_SYNTHETIC_SPEECH_RMS = 0.05f      // Default synthetic speech level for timing-only tests
         const val DEFAULT_SILENCE_HANGOVER_SAMPLES = 16_000 // 1000 ms
         const val DEFAULT_MAX_SEGMENT_SAMPLES = 192_000     // 12 s
+        const val ONSET_RMS_MARGIN = 0.72f                  // Soft consonant margin below minSpeechRms
+        const val MAX_ACTIVE_RMS_STEP = 0.004f              // Smooth per-frame RMS threshold step while speaking
+        const val MAX_ACTIVE_PROB_STEP = 0.02f              // Smooth per-frame probability threshold step while speaking
 
         fun computeFrameRms(samples: ShortArray, count: Int = samples.size): Float {
             val n = count.coerceIn(0, samples.size)

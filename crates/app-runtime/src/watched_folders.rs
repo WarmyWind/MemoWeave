@@ -4,11 +4,11 @@ use crate::{
     desktop_root::DesktopRoot,
     folder_organizer::{
         DEFAULT_LARGE_FILE_THRESHOLD_MB, HISTORICAL_AGE_MS, ScannedFileRecord,
-        analyze_folder_readonly, compute_group_temporal_stats, effective_file_work_ms,
-        format_size_mb, importance_label_zh, is_native_batch_ext, shanghai_ymd_hm, short_hash,
-        upsert_idempotent_edge, upsert_idempotent_node,
+        analyze_folder_readonly, build_folder_edge, compute_group_temporal_stats,
+        effective_file_work_ms, format_size_mb, importance_label_zh, is_native_batch_ext,
+        merge_idempotent_node, shanghai_ymd_hm, short_hash,
     },
-    kb_store::{KbStore, StoredKbNode, now_ms},
+    kb_store::{ActiveKbNodeLookup, KbStore, StoredKbEdge, StoredKbNode, now_ms},
     native_batch::{
         BatchStaging, FrozenBatch, clean_display_path, validate_local_directory, verbatim_fs_path,
     },
@@ -215,20 +215,13 @@ fn sync_incremental_kg(
     let mut nodes_updated = 0u32;
     let mut edges_updated = 0u32;
 
-    // Soft-delete stale doc nodes for removed files (never touches user files or unrelated KG nodes).
-    for rel in removed_rel_paths {
-        let doc_node_id = format!(
-            "kb-folder-doc:{}",
-            short_hash(&format!("{root_path_key}::{rel}"))
-        );
-        if let Ok(Some(mut existing)) = kb.get_node(&doc_node_id)
-            && !existing.deleted
-        {
-            existing.deleted = true;
-            existing.updated_ms = ts;
-            let _ = kb.upsert_node(&existing);
-            nodes_updated += 1;
-        }
+    // Batch soft-delete stale doc nodes for removed files (never touches user files or unrelated KG nodes).
+    if !removed_rel_paths.is_empty() {
+        let removed_ids: Vec<String> = removed_rel_paths
+            .iter()
+            .map(|rel| format!("kb-folder-doc:{}", short_hash(&format!("{root_path_key}::{rel}"))))
+            .collect();
+        nodes_updated += kb.soft_delete_nodes_batch(&removed_ids, ts, true)?;
     }
 
     let supported_changed: Vec<&TrackedFileSnapshot> = changed_files
@@ -239,6 +232,18 @@ fn sync_incremental_kg(
     if supported_changed.is_empty() {
         return Ok((nodes_updated, edges_updated));
     }
+
+    let mut active_lookup = ActiveKbNodeLookup::load(kb);
+    let mut planned_nodes: BTreeMap<String, StoredKbNode> = BTreeMap::new();
+    let mut planned_edges: BTreeMap<String, StoredKbEdge> = BTreeMap::new();
+    let stage_node = |map: &mut BTreeMap<String, StoredKbNode>, node: StoredKbNode| {
+        let id = node.id.clone();
+        let merged = merge_idempotent_node(map.remove(&id), node);
+        map.insert(id, merged);
+    };
+    let stage_edge = |map: &mut BTreeMap<String, StoredKbEdge>, edge: StoredKbEdge| {
+        map.insert(edge.id.clone(), edge);
+    };
 
     let all_ts: Vec<i64> = supported_changed
         .iter()
@@ -260,8 +265,8 @@ fn sync_incremental_kg(
         root_tags.push(ym.clone());
     }
     let root_node_id = format!("kb-folder-root:{}", short_hash(root_path_key));
-    upsert_idempotent_node(
-        kb,
+    stage_node(
+        &mut planned_nodes,
         StoredKbNode {
             id: root_node_id.clone(),
             kind: "topic".into(),
@@ -279,7 +284,8 @@ fn sync_incremental_kg(
             updated_ms: root_work_ms,
             deleted: false,
         },
-    )?;
+    );
+    active_lookup.remember("topic", root_name, &root_node_id, "curated");
     nodes_updated += 1;
 
     let mut group_ts_map: BTreeMap<String, Vec<i64>> = BTreeMap::new();
@@ -335,18 +341,18 @@ fn sync_incremental_kg(
             base_tags.push(zh.clone());
         }
         let default_group_node_id = format!("{node_prefix}{}", short_hash(&f.group_key));
-        let group_node_id =
-            crate::folder_organizer::find_existing_active_kb_node_id(kb, node_kind, &f.project_title)
-                .filter(|id| id != &root_node_id)
-                .unwrap_or(default_group_node_id);
+        let group_node_id = active_lookup
+            .find(node_kind, &f.project_title)
+            .filter(|id| id != &root_node_id)
+            .unwrap_or(default_group_node_id);
         if ensured_groups.insert(group_node_id.clone()) {
             let period_note = match &g_stats.dominant_period {
                 Some(p) if g_stats.is_historical => format!("；主要工作时间：{p}（历史阶段）"),
                 Some(p) => format!("；主要工作时间：{p}"),
                 None => String::new(),
             };
-            upsert_idempotent_node(
-                kb,
+            stage_node(
+                &mut planned_nodes,
                 StoredKbNode {
                     id: group_node_id.clone(),
                     kind: node_kind.into(),
@@ -368,8 +374,12 @@ fn sync_incremental_kg(
                     updated_ms: g_work_ms,
                     deleted: false,
                 },
-            )?;
-            upsert_idempotent_edge(kb, &group_node_id, &root_node_id, "part_of", "隶属于", g_work_ms)?;
+            );
+            active_lookup.remember(node_kind, &f.project_title, &group_node_id, "curated");
+            stage_edge(
+                &mut planned_edges,
+                build_folder_edge(&group_node_id, &root_node_id, "part_of", "隶属于", g_work_ms),
+            );
             nodes_updated += 1;
             edges_updated += 1;
         }
@@ -411,8 +421,8 @@ fn sync_incremental_kg(
         } else {
             String::new()
         };
-        upsert_idempotent_node(
-            kb,
+        stage_node(
+            &mut planned_nodes,
             StoredKbNode {
                 id: doc_node_id.clone(),
                 kind: child_kind.into(),
@@ -434,18 +444,37 @@ fn sync_incremental_kg(
                 updated_ms: doc_work_ms,
                 deleted: false,
             },
-        )?;
-        upsert_idempotent_edge(
-            kb,
-            &doc_node_id,
-            &group_node_id,
-            child_rel,
-            child_rel_label,
-            doc_work_ms,
-        )?;
+        );
+        stage_edge(
+            &mut planned_edges,
+            build_folder_edge(
+                &doc_node_id,
+                &group_node_id,
+                child_rel,
+                child_rel_label,
+                doc_work_ms,
+            ),
+        );
         nodes_updated += 1;
         edges_updated += 1;
     }
+
+    let planned_ids: Vec<String> = planned_nodes.keys().cloned().collect();
+    let mut existing_by_id: BTreeMap<String, StoredKbNode> = kb
+        .get_nodes_by_ids(&planned_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| (n.id.clone(), n))
+        .collect();
+    let final_nodes: Vec<StoredKbNode> = planned_nodes
+        .into_values()
+        .map(|node| {
+            let existing = existing_by_id.remove(&node.id);
+            merge_idempotent_node(existing, node)
+        })
+        .collect();
+    let final_edges: Vec<StoredKbEdge> = planned_edges.into_values().collect();
+    kb.upsert_nodes_and_edges_batch(&final_nodes, &final_edges, "watched_folder_kg_sync", true)?;
 
     Ok((nodes_updated, edges_updated))
 }
@@ -868,7 +897,7 @@ impl DesktopRoot {
             let total_tracked =
                 (prev_files.len().saturating_sub(removed_paths.len()) + committed_added) as u32;
 
-            kb.commit_kbg(
+            kb.commit_kbg_background(
                 "watched_folder_scan",
                 &(&folder.id, added_count, modified_count, removed_count),
                 |tx| {

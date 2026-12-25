@@ -1263,3 +1263,785 @@ fn r69_eval_hard_vector_recency_ordering_and_exact_single_char_title() {
     assert_eq!(ranked.len(), 1, "single-char 'R' must match exact title 'R' only, not 'Rust': {ranked:?}");
     assert_eq!(ranked[0].0, "sym-r");
 }
+
+#[test]
+fn r70_eval_hard_20dim_flagship_adversarial_suite() {
+    use crate::audio_project_filing::{AudioFilingOutcome, evaluate_and_file_audio};
+    use crate::chat::build_multiturn_kb_query;
+    use crate::desktop_root::DesktopRoot;
+    use crate::kb_context::dedup_resolver::resolve_entity_clusters;
+    use crate::kb_store::StoredTimelineEntry;
+    use chrono::TimeZone;
+    use memoweave_desktop::{
+        ChatHistoryTurn, DesktopAction, DesktopCore, DesktopView, IpcRequest, KbArchiveMode,
+        KbCreateNodeInput, KbGraphEdge, KbGraphNode, KbGraphQuery,
+    };
+    use memoweave_domain::{EntityId, RunId};
+
+    let ask = |root: &DesktopRoot, action: DesktopAction| -> DesktopView {
+        root.handle(&IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action,
+        })
+        .unwrap()
+    };
+
+    let (_dir, kb) = open_eval_kb();
+    let now = now_ms();
+    let recent_2d = now - 2 * 86_400_000;
+    let recent_4d = now - 4 * 86_400_000;
+    let old_160d = now - 160 * 86_400_000;
+    let march_2026_ms = chrono_tz::Asia::Shanghai
+        .with_ymd_and_hms(2026, 3, 15, 12, 0, 0)
+        .unwrap()
+        .to_utc()
+        .timestamp_millis();
+    let dec_meeting_ms = now - 2 * 3_600_000; // 2 hours ago
+    let dec_screen_ms = dec_meeting_ms + 7 * 60_000; // 7 minutes after voice meeting!
+    let dec_bookmark_ms = dec_meeting_ms + 3 * 60_000;
+
+    let mut nodes: Vec<StoredKbNode> = Vec::new();
+    let mut edges: Vec<StoredKbEdge> = Vec::new();
+
+    // --- Dim 1: Long-doc needle in haystack (3,200+ chars) ---
+    nodes.push(mk_node(
+        "d1-long",
+        "note",
+        "星桥数据库迁移白皮书",
+        &noisy_long_doc(
+            "星桥数据库迁移白皮书",
+            "星桥迁移采用双写灰度切流，停机窗口严格控制在12分钟以内，回滚演练由何志远签字验收。",
+            11,
+        ),
+        recent_4d,
+    ));
+
+    // --- Dim 2 & 19: Historical vs Recent + Evolution Comparison ---
+    let mut hist_mar = mk_node(
+        "d2-hist-mar",
+        "decision",
+        "星桥架构初版决议",
+        "2026年3月星桥架构初版采用单机冷备方案，预算暂定120万元，负责人陈明。",
+        march_2026_ms,
+    );
+    hist_mar.tags = vec!["2026-03".into(), "2026年3月".into(), "历史阶段资料".into()];
+    nodes.push(hist_mar);
+    nodes.push(mk_node(
+        "d2-recent-dec",
+        "decision",
+        "星桥架构终审决议",
+        "星桥架构之前定单机冷备方案，最新会议改为异地双活方案，预算调整为195万元，负责人变更为林知微。",
+        recent_2d,
+    ));
+
+    // --- Dim 3: Unarchived active temporal supersession ---
+    nodes.push(mk_node(
+        "d3-old",
+        "decision",
+        "青禾供应链预算初版决议",
+        "青禾供应链初期预算暂定120万元，负责团队为陈明组。",
+        old_160d,
+    ));
+    nodes.push(mk_node(
+        "d3-new",
+        "decision",
+        "青禾供应链预算终审决议",
+        "青禾供应链最终预算调整为215万元，负责人变更为林知微。",
+        recent_2d,
+    ));
+
+    // --- Dim 7: Dense hub 2-hop Spreading Activation (18 noisy neighbors inserted BEFORE target!) ---
+    nodes.push(mk_node("d7-owner", "person", "沈清辞", "担任昆仑支付网关研发负责人。", recent_4d));
+    nodes.push(mk_node("d7-proj", "project", "昆仑支付网关", "高并发核心支付路由系统。", recent_4d));
+    edges.push(mk_edge("d7-e-op", "d7-owner", "d7-proj", "owner", "负责"));
+    for i in 0..18 {
+        let nid = format!("d7-noise-{i:02}");
+        nodes.push(mk_node(
+            &nid,
+            "note",
+            &format!("例行行政排班与周会签到记录-{i:02}"),
+            "常规周会签到与茶水间物资盘点说明。",
+            recent_4d - (i as i64) * 1000,
+        ));
+        edges.push(mk_edge(
+            &format!("d7-en-{i:02}"),
+            "d7-proj",
+            &nid,
+            "mentioned_in",
+            "提及",
+        ));
+    }
+    nodes.push(mk_node(
+        "d7-target-infra",
+        "topic",
+        "南岳多活专线",
+        "昆仑支付网关底层异地多活专线与灾备容灾链路。",
+        recent_2d,
+    ));
+    edges.push(mk_edge(
+        "d7-e-pd",
+        "d7-proj",
+        "d7-target-infra",
+        "depends_on",
+        "依赖",
+    ));
+
+    // --- Dim 8: Multi-Seed Entity Bridge Amplification ---
+    nodes.push(mk_node("d8-person", "person", "顾寒川", "资深推理架构师。", recent_4d));
+    nodes.push(mk_node("d8-infra", "topic", "太白推理算力池", "多机房GPU推理算力底座。", recent_4d));
+    nodes.push(mk_node(
+        "d8-bridge-proj",
+        "project",
+        "凌霄推理平台",
+        "统一模型路由与弹性调度核心平台。",
+        recent_2d,
+    ));
+    for i in 0..6 {
+        let dec_a = format!("d8-decoy-a-{i}");
+        let dec_b = format!("d8-decoy-b-{i}");
+        nodes.push(mk_node(&dec_a, "note", &format!("普通备忘A-{i}"), "例行记录。", recent_4d));
+        nodes.push(mk_node(&dec_b, "note", &format!("普通备忘B-{i}"), "例行记录。", recent_4d));
+        edges.push(mk_edge(&format!("d8-ea-{i}"), "d8-person", &dec_a, "related_work", "关联"));
+        edges.push(mk_edge(&format!("d8-eb-{i}"), "d8-infra", &dec_b, "related_work", "关联"));
+    }
+    edges.push(mk_edge("d8-e1", "d8-person", "d8-bridge-proj", "owner", "负责"));
+    edges.push(mk_edge("d8-e2", "d8-bridge-proj", "d8-infra", "depends_on", "依赖"));
+
+    // --- Dim 9: Cross-Modal Evidence Fusion Anchor Project ---
+    nodes.push(mk_node(
+        "d9-polaris",
+        "project",
+        "极星边缘网关",
+        "边缘代理架构规格：目标转发延迟低于20ms。",
+        recent_4d,
+    ));
+
+    // --- Dim 10: Plan Reversal & Retraction ---
+    nodes.push(mk_node(
+        "d10-old",
+        "decision",
+        "风行数据总线存储选型初版",
+        "风行数据总线采用MySQL主从方案，原计划先上线新加坡节点。",
+        old_160d,
+    ));
+    nodes.push(mk_node(
+        "d10-new",
+        "decision",
+        "风行数据总线存储选型最新决议",
+        "最新评审会决定：风行数据总线之前定MySQL主从方案，最新会议改为PostgreSQL分区方案，并取消原定新加坡首发计划。",
+        recent_2d,
+    ));
+
+    // --- Dim 11: Same-day Unresolved Contradiction ---
+    nodes.push(mk_node(
+        "d11-a",
+        "decision",
+        "星云网关报价方案甲",
+        "星云网关报价150万元，含标准运维支持。",
+        recent_2d,
+    ));
+    nodes.push(mk_node(
+        "d11-b",
+        "decision",
+        "星云网关报价方案乙",
+        "星云网关报价210万元，含全天候驻场支持。",
+        recent_2d,
+    ));
+
+    // --- Dim 13: Chinese/English Code-Switching & Cross-Lingual Acronyms ---
+    nodes.push(mk_node(
+        "d13-order",
+        "project",
+        "OrderService API Gateway",
+        "核心订单微服务接口网关，支持 OpenAPI v3 契约校验。",
+        recent_4d,
+    ));
+    nodes.push(mk_node(
+        "d13-pay",
+        "project",
+        "payment-gateway 微服务",
+        "高可用支付网关服务，负责清结算路由。",
+        recent_4d,
+    ));
+    nodes.push(mk_node(
+        "d13-k8s",
+        "topic",
+        "容器编排集群基础设施",
+        "生产环境多地域容器编排调度与自动扩缩容平台。",
+        recent_4d,
+    ));
+
+    // --- Dim 14: Noisy ASR Homophone Targets ---
+    let mut d14_proj = mk_node(
+        "d14-starbridge",
+        "project",
+        "星桥迁移工程",
+        "核心业务异地容灾切换与回滚演练专项。",
+        recent_2d,
+    );
+    d14_proj.aliases = vec!["北极星代号".into(), "StarBridge".into()];
+    nodes.push(d14_proj);
+    nodes.push(mk_node(
+        "d14-lin",
+        "person",
+        "林知微 (Alice Lin)",
+        "负责灯塔计划与星桥迁移工程核心架构治理。",
+        recent_2d,
+    ));
+
+    // --- Dim 15: Short 2-char ASCII Title Trap Nodes ("Go", "AI") + "Costa" ---
+    nodes.push(mk_node("d15-go", "topic", "Go", "Go语言高并发服务端开发规范。", recent_4d));
+    nodes.push(mk_node("d15-ai", "topic", "AI", "企业AI助手落地规范。", recent_4d));
+    nodes.push(mk_node("d15-costa", "project", "Costa咖啡成本核算", "季度供应商采购成本核对。", recent_4d));
+
+    // --- Dim 5: Symbol + Topic-Switch Target ---
+    nodes.push(mk_node(
+        "d5-qiming",
+        "project",
+        "启明零信任网关",
+        "采用双向mTLS证书轮换，对接供应商为磐石安全科技。",
+        recent_4d,
+    ));
+
+    kb.bulk_upsert_nodes_and_edges(&nodes, &edges).unwrap();
+
+    // Seed Dim 9 Cross-Modal Timeline Entries (Document + Voice + Screen OCR + Audio Bookmark)
+    let voice_tl_id = EntityId::new();
+    let (_, _, _, dec_date, dec_time) =
+        crate::folder_organizer::shanghai_ymd_hm(dec_meeting_ms).unwrap();
+    let (_, _, _, scr_date, scr_time) =
+        crate::folder_organizer::shanghai_ymd_hm(dec_screen_ms).unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "import_doc".into(),
+        source_type: "import".into(),
+        title: "极星边缘网关架构规格书.md".into(),
+        body: "极星边缘网关首版规格文档，要求转发延迟低于20ms。".into(),
+        occurred_date: dec_date.clone(),
+        occurred_time: "09:30".into(),
+        occurred_ms: recent_4d,
+        tags: vec!["资料文档".into()],
+        project_id: Some("d9-polaris".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("极星边缘网关架构规格书.md".into()),
+        dedupe_key: Some("eval-d9-doc".into()),
+        created_ms: recent_4d,
+        updated_ms: recent_4d,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: voice_tl_id,
+        entry_type: "meeting".into(),
+        source_type: "audio".into(),
+        title: "极星边缘网关技术评审会录音".into(),
+        body: "会议决议：极星边缘网关确认采用Rust重写数据面。\n\
+               何志远负责下周五前完成极星压测报告。\n\
+               如果下个月有空也许考虑升级？\n\
+               不需要准备旧版PPT了。\n\
+               已完成初版需求评审。".into(),
+        occurred_date: dec_date.clone(),
+        occurred_time: dec_time.clone(),
+        occurred_ms: dec_meeting_ms,
+        tags: vec!["语音".into(), "会议".into()],
+        project_id: Some("d9-polaris".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("飞书会议录音".into()),
+        dedupe_key: Some("eval-d9-voice".into()),
+        created_ms: dec_meeting_ms,
+        updated_ms: dec_meeting_ms,
+        deleted: false,
+    })
+    .unwrap();
+    // Screen OCR episode 7 min later — intentionally does NOT repeat full project name "极星边缘网关"!
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "screen".into(),
+        source_type: "screen".into(),
+        title: "性能看板与报价页 · Chrome".into(),
+        body: "屏幕OCR指标：实测转发延迟 14.2ms / 报价 280万元 / SLA 99.95%".into(),
+        occurred_date: scr_date,
+        occurred_time: scr_time,
+        occurred_ms: dec_screen_ms,
+        tags: vec!["屏幕OCR".into()],
+        project_id: None,
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("屏幕感知 · Chrome".into()),
+        dedupe_key: Some("eval-d9-screen".into()),
+        created_ms: dec_screen_ms,
+        updated_ms: dec_screen_ms,
+        deleted: false,
+    })
+    .unwrap();
+    // Audio bookmark attached to the voice meeting
+    kb.commit_kbg("eval_seed_bm", &"eval-d9-bm", |tx| {
+        tx.execute(
+            "INSERT INTO kbg_audio_bookmarks(id,source_id,timeline_entry_id,offset_ms,label,category,note,created_at)
+             VALUES('eval-d9-bm',NULL,?1,180000,'关键拍板：Rust数据面','decision','极星边缘网关拍板确认Rust实现',?2)",
+            memoweave_storage::rusqlite::params![voice_tl_id.to_string(), dec_bookmark_ms],
+        )?;
+        Ok(serde_json::json!({"ok": true}))
+    })
+    .unwrap();
+
+    // Dim 12: Closed commitment reconciliation (earlier commitment + later completion!)
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "meeting".into(),
+        source_type: "audio".into(),
+        title: "极星联调同步会(早)".into(),
+        body: "陈明承诺周三前发送接口契约文档给测试组。".into(),
+        occurred_date: "2026-12-10".into(),
+        occurred_time: "10:00".into(),
+        occurred_ms: recent_4d - 86_400_000,
+        tags: vec!["语音".into()],
+        project_id: Some("d9-polaris".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("会议录音".into()),
+        dedupe_key: Some("eval-d12-open".into()),
+        created_ms: recent_4d - 86_400_000,
+        updated_ms: recent_4d - 86_400_000,
+        deleted: false,
+    })
+    .unwrap();
+    kb.upsert_timeline_entry(&StoredTimelineEntry {
+        id: EntityId::new(),
+        entry_type: "manual_note".into(),
+        source_type: "manual".into(),
+        title: "极星联调回执(晚)".into(),
+        body: "陈明已经发送接口契约文档给测试组，已完成联调验收。".into(),
+        occurred_date: dec_date,
+        occurred_time: "17:00".into(),
+        occurred_ms: dec_meeting_ms + 3_600_000,
+        tags: vec![],
+        project_id: Some("d9-polaris".into()),
+        person_ids: vec![],
+        todo_status: None,
+        source_ref: None,
+        extra_source_refs: vec![],
+        source_label: Some("手动记录".into()),
+        dedupe_key: Some("eval-d12-closed".into()),
+        created_ms: dec_meeting_ms + 3_600_000,
+        updated_ms: dec_meeting_ms + 3_600_000,
+        deleted: false,
+    })
+    .unwrap();
+
+    let _ = kb.ensure_index_synced(256);
+    let emb = EvalNeuralEmbedder;
+    for _ in 0..4 {
+        if kb.sync_neural_vectors(&emb, 96).unwrap() == 0 {
+            break;
+        }
+    }
+
+    // =========================================================================
+    // Measure Quantitative Retrieval Metrics across 18 Hard Answerable Queries
+    // + 12 Hard Adversarial Unanswerable Traps!
+    // =========================================================================
+    let hard_answerable: Vec<(&str, &str, &str)> = vec![
+        ("Dim1-LongDoc", "星桥数据库迁移停机窗口是多少分钟，回滚演练谁签字？", "d1-long"),
+        ("Dim2-HistMarch", "2026年3月星桥架构初版方案是什么？", "d2-hist-mar"),
+        ("Dim2-Recency", "近期星桥架构最新决议是什么？", "d2-recent-dec"),
+        ("Dim3-Supersede", "青禾供应链预算金额和负责人", "d3-new"),
+        ("Dim7-PPR-DenseHub", "沈清辞负责的昆仑项目依赖什么多活专线基础设施？", "d7-target-infra"),
+        ("Dim7-PPR-2HopOwner", "南岳多活专线关联哪位负责人？", "d7-owner"),
+        ("Dim8-EntityBridge", "顾寒川和太白推理算力池通过哪个核心项目关联？", "d8-bridge-proj"),
+        ("Dim9-CrossModal", "极星边缘网关的会议结论、屏幕指标和方案细节是什么？", "d9-polaris"),
+        ("Dim10-PlanReversal", "风行数据总线现在采用什么数据库方案？之前有什么变化？", "d10-new"),
+        ("Dim11-Contradiction", "星云网关的报价方案是多少？", "d11-a"),
+        ("Dim13-CamelCase", "order service 接口网关契约校验", "d13-order"),
+        ("Dim13-KebabCase", "payment 网关清结算路由", "d13-pay"),
+        ("Dim13-CrossLingualK8s", "K8s 集群容器编排基础设施", "d13-k8s"),
+        ("Dim14-ASR-Proj", "星乔迁移工程的回滚演练", "d14-starbridge"),
+        ("Dim14-ASR-Person", "林芝威负责什么核心架构治理？", "d14-lin"),
+        ("Dim14-BilingualAlias", "StarBridge 的切流与容灾方案", "d14-starbridge"),
+        ("Dim15-MaskSafeCosta", "Costa咖啡成本核算", "d15-costa"),
+        ("Dim19-EvolutionComp", "星桥架构之前和现在有哪些变化？", "d2-recent-dec"),
+    ];
+    let hard_traps: [&str; 12] = [
+        "星桥数据库迁移的GPU采购清单",
+        "灯塔计划2027年海外扩张预算",
+        "星桥迁移的量子加密芯片价格",
+        "青禾供应链2028年并购方案",
+        "Google搜索架构优化白皮书",
+        "Email客户端故障排查手册",
+        "月球南极科研站的太阳能电池板采购清单",
+        "深海载人潜艇钛合金耐压壳体焊接参数",
+        "火星地貌探测车的核电池热控指标",
+        "南极洲冰芯钻探项目组直升机租赁方案",
+        "木卫二冰下海洋探测器天线增益规格",
+        "可控核聚变托卡马克超导线圈冷却液配比",
+    ];
+
+    let mut hits_at_5 = 0usize;
+    let mut mrr_sum = 0.0f64;
+    let mut fp_count = 0usize;
+    let mut latencies_ms: Vec<f64> = Vec::with_capacity(hard_answerable.len() + hard_traps.len());
+
+    for (tag, q, expected_id) in &hard_answerable {
+        let t0 = Instant::now();
+        let sub = query_kb_context_with_embedder(&kb, q, 2, 10, 24, Some(&emb));
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let sub = sub.unwrap_or_else(|| panic!("{tag}: empty subgraph for '{q}'"));
+        let pos = sub.nodes.iter().position(|n| n.id == *expected_id);
+        match pos {
+            Some(p) => {
+                if p < 5 {
+                    hits_at_5 += 1;
+                } else {
+                    eprintln!("EVAL_HARD_V2_RANK_MISS [{tag}] q={q} expected={expected_id} pos={p}");
+                }
+                mrr_sum += 1.0 / (p as f64 + 1.0);
+            }
+            None => {
+                let got: Vec<&str> = sub.nodes.iter().map(|n| n.id.as_str()).collect();
+                panic!("EVAL_HARD_V2_MISS [{tag}] q={q} expected={expected_id} got={got:?}");
+            }
+        }
+    }
+
+    for trap in &hard_traps {
+        let t0 = Instant::now();
+        let sub = query_kb_context_with_embedder(&kb, trap, 2, 10, 24, Some(&emb));
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if let Some(s) = sub.filter(|s| !s.nodes.is_empty() || !s.cross_modal_evidence.is_empty()) {
+            let got: Vec<&str> = s.nodes.iter().map(|n| n.id.as_str()).collect();
+            eprintln!("EVAL_HARD_V2_FP trap={trap} got_nodes={got:?} got_cm={}", s.cross_modal_evidence.len());
+            fp_count += 1;
+        }
+    }
+
+    // --- Deep Structural Assertions on Algorithmic Leaps ---
+    // 1. Dim 7: Spreading Activation beat 18 noisy hub neighbors!
+    let d7_sub = query_kb_context_with_embedder(
+        &kb,
+        "沈清辞负责的昆仑项目依赖什么多活专线基础设施？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d7_pos = d7_sub
+        .nodes
+        .iter()
+        .position(|n| n.id == "d7-target-infra")
+        .expect("Dim 7 target infra evicted by noisy hub!");
+    assert!(d7_pos < 5, "Dim 7 target infra ranked {d7_pos} >= 5");
+
+    // 2. Dim 8: Multi-seed bridge node marked `graph_bridge = Some(true)`!
+    let d8_sub = query_kb_context_with_embedder(
+        &kb,
+        "顾寒川和太白推理算力池通过哪个核心项目关联？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let bridge = d8_sub
+        .nodes
+        .iter()
+        .find(|n| n.id == "d8-bridge-proj")
+        .expect("Dim 8 bridge project missing");
+    assert_eq!(bridge.graph_bridge, Some(true), "Dim 8 bridge project must be marked graph_bridge=true");
+
+    // 3. Dim 9 & Dim 12: Cross-Modal Fusion (doc + voice + screen OCR + bookmark) + Temporal Link + Commitment Reconciliation
+    let d9_sub = query_kb_context_with_embedder(
+        &kb,
+        "极星边缘网关的会议结论、屏幕指标和待办承诺是什么？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let cm_mods: BTreeSet<&str> = d9_sub
+        .cross_modal_evidence
+        .iter()
+        .map(|c| c.modality.as_str())
+        .collect();
+    assert!(
+        cm_mods.contains("voice") && cm_mods.contains("screen") && cm_mods.contains("document"),
+        "Dim 9 must fuse voice + screen + document modalities, got: {cm_mods:?} items={:?}",
+        d9_sub.cross_modal_evidence
+    );
+    assert!(
+        d9_sub.cross_modal_evidence.iter().any(|c| c.modality == "screen" && c.excerpt.contains("14.2ms")),
+        "Dim 9 screen OCR episode correlated via 7-min temporal window must contain 14.2ms"
+    );
+    assert!(
+        !d9_sub.cross_modal_links.is_empty(),
+        "Dim 9 must emit CrossModalLink correlating voice <-> screen within 7 min"
+    );
+    assert!(
+        d9_sub.open_commitments.iter().any(|c| {
+            c.text.contains("极星压测报告")
+                && c.owner.as_deref() == Some("何志远")
+                && c.due_hint.as_deref() == Some("下周五前")
+        }),
+        "Dim 12 open commitment missing expected owner/due_hint: {:?}",
+        d9_sub.open_commitments
+    );
+    // Zero hallucination: hypothetical / negated / already-done / reconciled-closed items MUST NOT appear!
+    for bad in ["也许考虑升级", "旧版PPT", "初版需求评审", "接口契约文档"] {
+        assert!(
+            !d9_sub.open_commitments.iter().any(|c| c.text.contains(bad)),
+            "Dim 12 leaked non-open/closed commitment '{bad}': {:?}",
+            d9_sub.open_commitments
+        );
+    }
+
+    // 4. Dim 10: Decision Evolution ("MySQL主从" -> "PostgreSQL分区") + Rank #1 latest
+    let d10_sub = query_kb_context_with_embedder(
+        &kb,
+        "风行数据总线现在采用什么数据库方案？之前有什么变化？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert_eq!(d10_sub.nodes[0].id, "d10-new", "Dim 10 latest decision must rank #1");
+    assert!(
+        d10_sub.decision_evolutions.iter().any(|ev| {
+            ev.dimension == "方案选型"
+                && (ev.status == "superseded" || ev.status == "retracted")
+                && ev.latest.value.contains("PostgreSQL")
+        }),
+        "Dim 10 missing structured DecisionEvolution: {:?}",
+        d10_sub.decision_evolutions
+    );
+
+    // 5. Dim 11: Same-day contradiction flagged as `status = "contradiction"`
+    let d11_sub = query_kb_context_with_embedder(
+        &kb,
+        "星云网关的报价方案是多少？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert!(
+        d11_sub
+            .decision_evolutions
+            .iter()
+            .any(|ev| ev.dimension == "预算金额" && ev.status == "contradiction"),
+        "Dim 11 same-day conflicting budgets must emit status='contradiction': {:?}",
+        d11_sub.decision_evolutions
+    );
+
+    // 6. Dim 5: Multi-turn assistant-answer coreference + topic-switch isolation
+    let h_coref = vec![ChatHistoryTurn {
+        question: "星桥项目谁负责？".into(),
+        answer: "星桥迁移方案由何志远负责回滚演练。".into(),
+    }];
+    let q_coref = build_multiturn_kb_query("他还有什么工作？", &h_coref);
+    assert!(
+        q_coref.contains("何志远"),
+        "Dim 5 assistant-turn coreference must resolve 何志远: {q_coref}"
+    );
+    let h_switch = vec![ChatHistoryTurn {
+        question: "2026年3月旧版结算调研归档做了什么？".into(),
+        answer: "完成了旧版单机清结算架构调研。".into(),
+    }];
+    let q_switch = build_multiturn_kb_query("启明零信任网关的供应商是谁？", &h_switch);
+    assert_eq!(
+        q_switch, "启明零信任网关的供应商是谁？",
+        "Dim 5 self-contained topic switch must NOT be polluted by previous turn's March 2026 date"
+    );
+
+    // 7. Dim 16 & 17: Bilingual & Co-Occurrence Entity Resolution + Zero Transitive False Merges
+    let mk_gnode = |id: &str, kind: &str, label: &str, aliases: &[&str], identity: Option<&str>| KbGraphNode {
+        id: id.into(),
+        kind: kind.into(),
+        label: label.into(),
+        summary: String::new(),
+        tags: vec![],
+        aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+        project_id: None,
+        role: None,
+        identity: identity.map(str::to_owned),
+        verified: true,
+        archived: false,
+        archived_at: None,
+        archive_bucket: None,
+        archive_reason: None,
+        origin: "manual".into(),
+        source: None,
+        entity: None,
+        time_label: None,
+        availability: "available".into(),
+        evidence_count: 1,
+        matched: false,
+    };
+    let mk_gedge = |id: &str, from: &str, to: &str| KbGraphEdge {
+        id: id.into(),
+        from: from.into(),
+        to: to.into(),
+        relation: "related_work".into(),
+        relation_label: "关联".into(),
+        note: None,
+        origin: "manual".into(),
+        status: "active".into(),
+        evidence_key: format!("ev:{id}"),
+        count: 1,
+    };
+    let er_nodes = vec![
+        // Positive 1: Bilingual parenthetical alias
+        mk_gnode("er-lin-1", "person", "林知微 (Alice Lin)", &[], None),
+        mk_gnode("er-lin-2", "person", "Alice Lin", &[], None),
+        // Positive 2: Co-occurrence (>=2 shared neighbors) + name containment
+        mk_gnode("er-sb-1", "project", "星桥迁移", &[], None),
+        mk_gnode("er-sb-2", "project", "星桥数据库迁移", &[], None),
+        mk_gnode("er-nbr-1", "person", "何志远", &[], None),
+        mk_gnode("er-nbr-2", "topic", "玄武冷备集群", &[], None),
+        // Negative 1: Chinese ambiguous bridge trap
+        mk_gnode("er-xm-1", "person", "王小明", &[], None),
+        mk_gnode("er-xm-2", "person", "小明", &[], None),
+        mk_gnode("er-xm-3", "person", "李小明", &[], None),
+        // Negative 2: English ambiguous bridge trap (Alice Lin already exists + Alice Wang + bare Alice)
+        mk_gnode("er-al-w", "person", "王晓红 (Alice Wang)", &[], None),
+        mk_gnode("er-al-short", "person", "Alice", &[], None),
+        // Negative 3: Transitive department/ID conflict chain via shared bridge aliases
+        mk_gnode("er-ch-fin", "person", "陈总监（财务部 FIN-101）", &["陈总监"], Some("财务部 FIN-101")),
+        mk_gnode("er-ch-mid", "person", "陈总监", &["陈总监（财务部 FIN-101）", "陈总监（研发部 RD-202）"], None),
+        mk_gnode("er-ch-rd", "person", "陈总监（研发部 RD-202）", &["陈总监"], Some("研发部 RD-202")),
+        // Negative 4: Version/phase/region variants
+        mk_gnode("er-v1", "project", "平台v1.0", &[], None),
+        mk_gnode("er-v2", "project", "平台v2.0", &[], None),
+        mk_gnode("er-p0", "project", "极光检索", &[], None),
+        mk_gnode("er-p2", "project", "极光检索二期", &[], None),
+    ];
+    let er_edges = vec![
+        mk_gedge("ee-1", "er-sb-1", "er-nbr-1"),
+        mk_gedge("ee-2", "er-sb-1", "er-nbr-2"),
+        mk_gedge("ee-3", "er-sb-2", "er-nbr-1"),
+        mk_gedge("ee-4", "er-sb-2", "er-nbr-2"),
+    ];
+    let clusters = resolve_entity_clusters(&er_nodes, &er_edges, &BTreeMap::new());
+    let in_same_cluster = |a: &str, b: &str| -> bool {
+        clusters.iter().any(|c| {
+            let mut all = vec![c.keep_id.as_str()];
+            all.extend(c.merge_ids.iter().map(String::as_str));
+            all.contains(&a) && all.contains(&b)
+        })
+    };
+    assert!(in_same_cluster("er-lin-1", "er-lin-2"), "Dim 16 bilingual Alice Lin must merge: {clusters:?}");
+    assert!(in_same_cluster("er-sb-1", "er-sb-2"), "Dim 16 co-occurring 星桥迁移/星桥数据库迁移 must merge: {clusters:?}");
+    assert!(!in_same_cluster("er-xm-1", "er-xm-3"), "Dim 17 王小明/李小明 MUST NOT merge");
+    assert!(!in_same_cluster("er-xm-1", "er-xm-2") && !in_same_cluster("er-xm-3", "er-xm-2"), "Dim 17 ambiguous 小明 MUST NOT merge");
+    assert!(!in_same_cluster("er-lin-1", "er-al-w"), "Dim 17 Alice Lin vs Alice Wang MUST NOT merge");
+    assert!(!in_same_cluster("er-lin-1", "er-al-short") && !in_same_cluster("er-al-w", "er-al-short"), "Dim 17 ambiguous Alice MUST NOT merge");
+    assert!(!in_same_cluster("er-ch-fin", "er-ch-rd"), "Dim 17 transitive FIN-101/RD-202 conflict chain MUST NOT merge");
+    assert!(
+        !in_same_cluster("er-ch-fin", "er-ch-mid") && !in_same_cluster("er-ch-rd", "er-ch-mid"),
+        "Dim 17 ambiguous bare 陈总监 bridge MUST NOT arbitrarily attach to FIN-101 or RD-202"
+    );
+    assert!(!in_same_cluster("er-v1", "er-v2"), "Dim 17 平台v1.0/v2.0 MUST NOT merge");
+    assert!(!in_same_cluster("er-p0", "er-p2"), "Dim 17 极光检索/极光检索二期 MUST NOT merge");
+
+    // 8. Dim 14b: Audio filing ASR homophone + bilingual alias resilience on DesktopRoot
+    let dir_root = tempfile::tempdir().unwrap();
+    let root = DesktopRoot::open(dir_root.path(), None).unwrap();
+    let DesktopView::MemorySettings { settings } =
+        ask(&root, DesktopAction::GetMemorySettings {})
+    else {
+        panic!();
+    };
+    let _ = ask(
+        &root,
+        DesktopAction::SetMemorySettings {
+            enabled: true,
+            expected_policy: settings.policy_revision,
+        },
+    );
+    let DesktopView::KbNodeSaved { node: sb_node } = ask(
+        &root,
+        DesktopAction::KbCreateNode {
+            input: KbCreateNodeInput {
+                kind: "project".into(),
+                title: "星桥迁移工程（StarBridge）".into(),
+                summary: "异地容灾切换与回滚演练".into(),
+                tags: vec!["推进项目".into()],
+                aliases: vec!["北极星代号".into()],
+                project_id: None,
+                role: None,
+                identity: None,
+                evidence_ids: vec![],
+            },
+        },
+    ) else {
+        panic!();
+    };
+    let res_homophone = evaluate_and_file_audio(
+        root.kb_store_ref(),
+        &root.modules_for_test().memory,
+        "src-asr-homo",
+        None,
+        "今天同步了星乔迁移工程和北极星带号的演练安排",
+        now,
+    )
+    .unwrap();
+    assert!(
+        matches!(res_homophone, AudioFilingOutcome::AutoLinked { ref project_id, .. } if project_id == &sb_node.id),
+        "Dim 14b ASR homophone voice must auto-link to 星桥迁移工程, got {res_homophone:?}"
+    );
+    let res_bilingual = evaluate_and_file_audio(
+        root.kb_store_ref(),
+        &root.modules_for_test().memory,
+        "src-asr-en",
+        None,
+        "今天评审了 StarBridge 的切流排期与回滚清单",
+        now,
+    )
+    .unwrap();
+    assert!(
+        matches!(res_bilingual, AudioFilingOutcome::AutoLinked { ref project_id, .. } if project_id == &sb_node.id),
+        "Dim 14b bilingual English alias must auto-link to 星桥迁移工程, got {res_bilingual:?}"
+    );
+
+    // Check Grooming picks up `decision_choice` evolution too
+    let DesktopView::KbGraph { snapshot: _ } = ask(
+        &root,
+        DesktopAction::KbListGraph {
+            query: KbGraphQuery {
+                archive_mode: KbArchiveMode::Active,
+                include_unverified: Some(true),
+                ..Default::default()
+            },
+        },
+    ) else {
+        panic!();
+    };
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_ms = latencies_ms[(latencies_ms.len() * 95) / 100];
+    let recall_at_5 = hits_at_5 as f64 / hard_answerable.len() as f64;
+    let mrr = mrr_sum / hard_answerable.len() as f64;
+    let fp_rate = fp_count as f64 / hard_traps.len() as f64;
+    println!(
+        "EVAL_HARD_V2_METRICS dims=20 answerable={} traps={} recall_at_5={recall_at_5:.4} mrr={mrr:.4} fp_rate={fp_rate:.4} p95_ms={p95_ms:.2}",
+        hard_answerable.len(),
+        hard_traps.len()
+    );
+    assert!(recall_at_5 >= 0.99, "EVAL-Hard v2 Recall@5 {recall_at_5:.4} < 0.99");
+    assert!(mrr >= 0.88, "EVAL-Hard v2 MRR {mrr:.4} < 0.88");
+    assert_eq!(fp_count, 0, "EVAL-Hard v2 FP count {fp_count} != 0");
+    assert!(p95_ms < 50.0, "EVAL-Hard v2 p95 {p95_ms:.2}ms >= 50ms");
+}

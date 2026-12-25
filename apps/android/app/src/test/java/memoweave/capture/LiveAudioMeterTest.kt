@@ -92,7 +92,8 @@ class LiveAudioMeterTest {
         val clipped = resolveAudioHealthPresentation(
             LiveAudioMeterState(active = true, rms = 0.92f, dbFs = -0.7f, noiseFloorDb = -42f, vadSpeaking = true, clipping = true),
         )
-        assertEquals("输入削波 · 音量过大", clipped.pillText)
+        assertEquals("音量过高 · 建议稍远一点", clipped.pillText)
+        assertFalse("Must never expose engineering jargon 削波", clipped.pillText.contains("削波"))
         assertEquals(AudioHealthTone.WARNING, clipped.tone)
     }
 }

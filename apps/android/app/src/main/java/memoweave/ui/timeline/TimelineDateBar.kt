@@ -7,7 +7,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
@@ -63,14 +66,14 @@ fun TimelineDateBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 IconButton(
                     onClick = onPrevDay,
                     enabled = canPrev,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         MemoWeaveIcons.ChevronLeft,
@@ -85,11 +88,14 @@ fun TimelineDateBar(
                     shape = RoundedCornerShape(10.dp),
                     color = colors.surface,
                     border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier.semantics {
+                        contentDescription = "当前日期 $selected ${selected.dayOfWeek.zhLabel()}，点击打开日历选择日期"
+                    },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             "$selected ▾",
@@ -99,6 +105,7 @@ fun TimelineDateBar(
                                 fontFeatureSettings = "tnum",
                             ),
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             selected.dayOfWeek.zhLabel(),
@@ -111,7 +118,7 @@ fun TimelineDateBar(
                 IconButton(
                     onClick = onNextDay,
                     enabled = canNext,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         MemoWeaveIcons.ChevronRight,
@@ -127,6 +134,7 @@ fun TimelineDateBar(
                         shape = RoundedCornerShape(99.dp),
                         color = colors.brandSoft,
                         border = BorderStroke(1.dp, colors.brandBorder),
+                        modifier = Modifier.semantics { contentDescription = "回到今天" },
                     ) {
                         Text(
                             "今天",
@@ -134,7 +142,7 @@ fun TimelineDateBar(
                                 color = colors.brandDark,
                                 fontWeight = FontWeight.SemiBold,
                             ),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                             maxLines = 1,
                         )
                     }
@@ -145,7 +153,7 @@ fun TimelineDateBar(
                 if (onToggleSearch != null) {
                     IconButton(
                         onClick = onToggleSearch,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(34.dp),
                     ) {
                         Icon(
                             MemoWeaveIcons.Search,
@@ -159,7 +167,7 @@ fun TimelineDateBar(
                 IconButton(
                     onClick = onRefresh,
                     enabled = !syncing,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(34.dp),
                 ) {
                     if (syncing) {
                         CircularProgressIndicator(
@@ -181,7 +189,7 @@ fun TimelineDateBar(
                     Box {
                         IconButton(
                             onClick = { overflowOpen = true },
-                            modifier = Modifier.size(36.dp),
+                            modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
                                 MemoWeaveIcons.MoreHoriz,

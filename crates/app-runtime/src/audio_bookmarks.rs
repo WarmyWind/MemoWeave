@@ -32,6 +32,92 @@ const MOBILE_PENDING_ATTACH_START_WINDOW_MS: i64 = 30_000;
 const MOBILE_PENDING_SEARCH_WINDOW_MS: i64 = 12 * 3_600_000;
 const MOBILE_PENDING_ORPHAN_TTL_MS: i64 = 7 * 24 * 3_600_000;
 const MOBILE_PENDING_SOURCE_PREFIX: &str = "mobile-bm-pending:";
+const LIVE_CAPTURE_RECENT_FALLBACK_WINDOW_MS: i64 = 180_000;
+
+fn format_pending_mobile_source_id(created_at_ms: i64, recording_started_ms: Option<i64>) -> String {
+    match recording_started_ms.filter(|&ms| ms > 0) {
+        Some(start_ms) => format!("{MOBILE_PENDING_SOURCE_PREFIX}{created_at_ms}:start={start_ms}"),
+        None => format!("{MOBILE_PENDING_SOURCE_PREFIX}{created_at_ms}"),
+    }
+}
+
+fn parse_pending_mobile_source_id(raw: &str) -> Option<(i64, Option<i64>)> {
+    let rest = raw.strip_prefix(MOBILE_PENDING_SOURCE_PREFIX)?;
+    if let Some((ts_part, start_part)) = rest.split_once(":start=") {
+        let ts = ts_part.parse::<i64>().ok()?;
+        let start = start_part.parse::<i64>().ok().filter(|&ms| ms > 0);
+        Some((ts, start))
+    } else {
+        let ts = rest.parse::<i64>().ok()?;
+        Some((ts, None))
+    }
+}
+
+/// Correlates a voice bookmark to the nearest timestamped `[HH:MM:SS]` transcript line
+/// inside a coalesced multi-segment voice timeline body (handling midnight rollover cleanly).
+#[allow(dead_code)]
+pub(crate) fn correlate_bookmark_to_segment_line(
+    body: &str,
+    entry_start_ms: i64,
+    bookmark_created_ms: i64,
+    offset_ms: u64,
+) -> Option<String> {
+    let target_ms = if offset_ms > 0 {
+        entry_start_ms.saturating_add(offset_ms as i64)
+    } else {
+        bookmark_created_ms
+    };
+    let tz = &chrono::Local;
+    let start_local = chrono::DateTime::from_timestamp_millis(entry_start_ms)?.with_timezone(tz);
+    let base_date = start_local.date_naive();
+    let max_reasonable_ms = entry_start_ms.saturating_add(12 * 3_600_000);
+    let mut best: Option<(u64, String)> = None;
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        let bytes = line.as_bytes();
+        if bytes.len() < 10
+            || bytes[0] != b'['
+            || bytes[3] != b':'
+            || bytes[6] != b':'
+            || bytes[9] != b']'
+            || !bytes[1].is_ascii_digit()
+            || !bytes[2].is_ascii_digit()
+            || !bytes[4].is_ascii_digit()
+            || !bytes[5].is_ascii_digit()
+            || !bytes[7].is_ascii_digit()
+            || !bytes[8].is_ascii_digit()
+        {
+            continue;
+        }
+        let h: u32 = ((bytes[1] - b'0') * 10 + (bytes[2] - b'0')) as u32;
+        let m: u32 = ((bytes[4] - b'0') * 10 + (bytes[5] - b'0')) as u32;
+        let s: u32 = ((bytes[7] - b'0') * 10 + (bytes[8] - b'0')) as u32;
+        let Some(t) = NaiveTime::from_hms_opt(h, m, s) else {
+            continue;
+        };
+        let line_ms = resolve_hms_in_tz(tz, base_date, t, entry_start_ms, max_reasonable_ms)
+            .or_else(|| {
+                let sh = &chrono_tz::Asia::Shanghai;
+                let sh_date = chrono::DateTime::from_timestamp_millis(entry_start_ms)?
+                    .with_timezone(sh)
+                    .date_naive();
+                resolve_hms_in_tz(sh, sh_date, t, entry_start_ms, max_reasonable_ms)
+            });
+        let Some(line_ms) = line_ms else {
+            continue;
+        };
+        let text = line[10..].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let delta = target_ms.abs_diff(line_ms);
+        if best.as_ref().is_none_or(|(best_d, _)| delta < *best_d) {
+            best = Some((delta, text.to_owned()));
+        }
+    }
+    best.map(|(_, text)| text)
+}
 
 fn normalize_category(raw: Option<&str>) -> Result<String, UiError> {
     let cat = raw
@@ -196,7 +282,11 @@ fn find_matching_voice_entry_for_mobile_bookmark(
     offset_ms: u64,
     bm_start_ms: Option<i64>,
 ) -> Option<(String, Option<String>)> {
-    let entries = kb.list_timeline_entries(false).ok()?;
+    let range_start = created_at_ms.saturating_sub(MOBILE_PENDING_SEARCH_WINDOW_MS);
+    let range_end = created_at_ms.saturating_add(3_600_000);
+    let entries = kb
+        .list_timeline_entries_in_range(range_start, range_end, Some("mobile"))
+        .ok()?;
     let effective_start_ms = bm_start_ms
         .filter(|&ms| ms > 0)
         .or_else(|| (offset_ms > 0).then(|| created_at_ms.saturating_sub(offset_ms as i64)));
@@ -321,23 +411,41 @@ pub(crate) fn attach_pending_mobile_bookmarks(
         })
         .unwrap_or(0)
         != 0;
+    let entry_start_ms = kb
+        .get_timeline_entry(entry_id)
+        .ok()
+        .flatten()
+        .filter(|e| !e.deleted && e.occurred_ms > 0)
+        .map(|e| e.occurred_ms)
+        .unwrap_or(recorded_at_ms);
     let ts_min_ms = recorded_at_ms.saturating_sub(MOBILE_PENDING_ATTACH_BEFORE_MS);
     let ts_max_ms = recorded_at_ms.saturating_add(MOBILE_PENDING_ATTACH_AFTER_MS);
     let start_min_ms = recorded_at_ms.saturating_sub(MOBILE_PENDING_ATTACH_START_WINDOW_MS);
     let start_max_ms = recorded_at_ms.saturating_add(MOBILE_PENDING_ATTACH_START_WINDOW_MS);
+    let entry_start_min_ms = entry_start_ms.saturating_sub(MOBILE_PENDING_ATTACH_START_WINDOW_MS);
+    let entry_start_max_ms = entry_start_ms.saturating_add(MOBILE_PENDING_ATTACH_START_WINDOW_MS);
     let matched_ids: Vec<String> = pending
         .into_iter()
         .filter_map(|(id, src_id, created_at, offset_ms)| {
-            let pending_ts = src_id
+            let (pending_ts, explicit_start_ms) = src_id
                 .as_deref()
-                .and_then(|s| s.strip_prefix(MOBILE_PENDING_SOURCE_PREFIX))
-                .and_then(|raw| raw.parse::<i64>().ok())
-                .unwrap_or(created_at);
+                .and_then(parse_pending_mobile_source_id)
+                .unwrap_or((created_at, None));
+            let inferred_start_ms = explicit_start_ms
+                .or_else(|| (offset_ms > 0).then(|| pending_ts.saturating_sub(offset_ms)));
+            if let Some(exp_start) = explicit_start_ms {
+                let matches_segment_start = exp_start >= start_min_ms && exp_start <= start_max_ms;
+                let matches_entry_start =
+                    exp_start >= entry_start_min_ms && exp_start <= entry_start_max_ms;
+                return (matches_segment_start || matches_entry_start).then_some(id);
+            }
             let ts_in_window = pending_ts >= ts_min_ms && pending_ts <= ts_max_ms;
-            let bm_start_ms = pending_ts.saturating_sub(offset_ms);
-            let start_in_window =
-                offset_ms > 0 && bm_start_ms >= start_min_ms && bm_start_ms <= start_max_ms;
-            let starts_clearly_later = offset_ms > 0 && bm_start_ms > start_max_ms;
+            let start_in_window = inferred_start_ms.is_some_and(|bm_start| {
+                (bm_start >= start_min_ms && bm_start <= start_max_ms)
+                    || (bm_start >= entry_start_min_ms && bm_start <= entry_start_max_ms)
+            });
+            let starts_clearly_later = inferred_start_ms
+                .is_some_and(|bm_start| bm_start > start_max_ms.max(entry_start_max_ms));
             ((ts_in_window && !starts_clearly_later) || start_in_window).then_some(id)
         })
         .collect();
@@ -495,8 +603,10 @@ impl DesktopRoot {
 
         // If neither source_id nor timeline_entry_id was explicitly supplied,
         // auto-attach to the currently active audio capture session or most recent audio timeline entry.
+        let mut live_capture_active = false;
         if resolved_source_id.is_none() && resolved_timeline_id.is_none() {
             if let Some((active_res, elapsed_ms)) = self.audio_active_bookmark_context() {
+                live_capture_active = true;
                 resolved_source_id = Some(active_res);
                 if resolved_offset_ms.is_none() {
                     resolved_offset_ms = Some(elapsed_ms);
@@ -505,12 +615,16 @@ impl DesktopRoot {
                     resolved_timeline_id = Some(active_eid.to_string());
                 }
             }
+            let now = now_ms();
             if resolved_timeline_id.is_none()
                 && let Ok(entries) = kb.list_timeline_entries(false)
                 && let Some(recent_audio) = entries.into_iter().find(|e| {
                     !e.deleted
                         && (e.entry_type == "voice"
                             || matches!(e.source_type.as_str(), "audio" | "mobile"))
+                        && (!live_capture_active
+                            || now.saturating_sub(e.occurred_ms.max(e.updated_ms))
+                                <= LIVE_CAPTURE_RECENT_FALLBACK_WINDOW_MS)
                 })
             {
                 resolved_timeline_id = Some(recent_audio.id.to_string());
@@ -610,7 +724,13 @@ impl DesktopRoot {
             } else if let Some(prev) = existing.filter(|b| b.timeline_entry_id.is_some()) {
                 (prev.timeline_entry_id, prev.source_id)
             } else {
-                (None, Some(format!("{MOBILE_PENDING_SOURCE_PREFIX}{ts}")))
+                (
+                    None,
+                    Some(format_pending_mobile_source_id(
+                        ts,
+                        recording_started_ms.filter(|&ms| ms > 0),
+                    )),
+                )
             };
 
         let bookmark = VoiceBookmarkItem {
@@ -718,17 +838,26 @@ impl DesktopRoot {
             .map(|sr| format!("source:{}", sr.idempotency_key()));
         let source_key_opt = entry.source_ref.as_ref().map(|sr| sr.idempotency_key());
 
-        // Clear any existing `belongs_to` edges from this recording to previous projects.
-        let mut affected_edges = 0u32;
-        for edge in kb.list_edges(false).unwrap_or_default() {
-            if edge.relation == "belongs_to"
-                && (edge.from_id == from_timeline
-                    || from_source.as_deref() == Some(edge.from_id.as_str()))
-            {
-                let _ = kb.mark_edge_deleted(&edge.id);
-                affected_edges += 1;
-            }
+        // Clear any existing `belongs_to` edges from this recording to previous projects
+        // using indexed incident-edge lookup and a single batched delete transaction.
+        let mut lookup_ids = vec![from_timeline.clone()];
+        if let Some(ref fs) = from_source {
+            lookup_ids.push(fs.clone());
         }
+        let stale_edge_ids: Vec<String> = kb
+            .list_edges_for_nodes(&lookup_ids)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|edge| {
+                edge.relation == "belongs_to"
+                    && (edge.from_id == from_timeline
+                        || from_source.as_deref() == Some(edge.from_id.as_str()))
+            })
+            .map(|edge| edge.id)
+            .collect();
+        let mut affected_edges = kb
+            .mark_edges_deleted_batch(&stale_edge_ids)
+            .unwrap_or(0);
 
         let clean_new_title = new_project_title
             .map(str::trim)
@@ -1468,5 +1597,100 @@ mod tests {
             (129_000..=131_000).contains(&delta_ms),
             "system-local [HH:MM:SS] span must resolve accurately (~130s), got delta_ms={delta_ms}"
         );
+    }
+
+    #[test]
+    fn explicit_recording_started_ms_survives_pending_staging_and_attaches_on_multi_segment_entry() {
+        use memoweave_domain::{DeviceId, SourceRef, StreamId};
+
+        let (_dir, root) = open_enabled_root();
+        let kb = root.kb_store_for_test();
+        let device = DeviceId::new();
+
+        // A 12-minute mobile recording starts at 10:00:00; segment 2 lands at 10:11:30.
+        let t_start = chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(2026, 12, 23, 10, 0, 0)
+            .unwrap()
+            .to_utc()
+            .timestamp_millis();
+        let t_seg2 = t_start + 11 * 60_000 + 30_000;
+        let t_bm_late = t_start + 10 * 60_000 + 15_000;
+
+        // Bookmark arrives BEFORE transcription with offset_ms=0 but explicit recording_started_ms=t_start!
+        let bm_pending = root
+            .add_mobile_voice_bookmark_impl(
+                Some("bm-long-rec-explicit-start"),
+                t_bm_late,
+                0,
+                Some(t_start),
+                Some("decision"),
+                Some("十分钟后确认最终报价"),
+                Some("依赖 explicit recording_started_ms"),
+            )
+            .unwrap();
+        assert!(bm_pending.timeline_entry_id.is_none());
+        assert_eq!(
+            bm_pending.source_id.as_deref(),
+            Some(format!("mobile-bm-pending:{t_bm_late}:start={t_start}").as_str())
+        );
+
+        // Segment 1 creates the timeline entry anchored at t_start; segment 2 appends to the same entry.
+        let src1 = SourceRef {
+            device_id: device,
+            stream_id: StreamId::new(),
+            sequence: 1,
+        };
+        let entry_id = EntityId::new();
+        kb.upsert_timeline_entry(&StoredTimelineEntry {
+            id: entry_id,
+            entry_type: "voice".into(),
+            source_type: "mobile".into(),
+            title: "长会议移动录音".into(),
+            body: "[10:00:00] 开场议程讨论\n[10:10:12] 确认最终报价为 88 万元\n[10:11:30] 汇总待办".into(),
+            occurred_date: "2026-12-23".into(),
+            occurred_time: "10:00".into(),
+            occurred_ms: t_start,
+            tags: vec!["手机同步".into(), "语音".into()],
+            project_id: None,
+            person_ids: vec![],
+            todo_status: None,
+            source_ref: Some(src1.clone()),
+            extra_source_refs: vec![],
+            source_label: Some("手机麦克风".into()),
+            dedupe_key: None,
+            created_ms: t_start,
+            updated_ms: t_seg2,
+            deleted: false,
+        })
+        .unwrap();
+
+        // Attachment runs when segment 2 lands at t_seg2 (far from t_start, yet entry.occurred_ms == t_start!).
+        let attached = attach_pending_mobile_bookmarks(
+            kb,
+            entry_id,
+            &src1.idempotency_key(),
+            t_seg2,
+        )
+        .unwrap();
+        assert_eq!(
+            attached, 1,
+            "bookmark with explicit recording_started_ms must attach to multi-segment entry"
+        );
+
+        let updated = get_bookmark_by_id(kb, &bm_pending.id).unwrap().unwrap();
+        assert_eq!(
+            updated.timeline_entry_id.as_deref(),
+            Some(entry_id.to_string().as_str())
+        );
+
+        // Verify correlate_bookmark_to_segment_line resolves the exact closest Chinese transcript line!
+        let matched_line = correlate_bookmark_to_segment_line(
+            "[10:00:00] 开场议程讨论\n[10:10:12] 确认最终报价为 88 万元\n[10:11:30] 汇总待办",
+            t_start,
+            t_bm_late,
+            0,
+        )
+        .unwrap();
+        assert_eq!(matched_line, "确认最终报价为 88 万元");
     }
 }

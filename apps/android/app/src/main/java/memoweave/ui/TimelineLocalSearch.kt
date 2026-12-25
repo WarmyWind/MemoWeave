@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -20,12 +21,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import memoweave.syncwire.MobileKbNode
+import memoweave.ui.graph.canonicalGraphKind
+import memoweave.ui.graph.graphKindLabel
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
 import java.util.Locale
@@ -62,7 +69,7 @@ data class OfflineSearchEmptyCopy(
     val actionLabel: String,
 )
 
-private val SEARCH_SPLIT_WHITESPACE = Regex("\\s+")
+private val SEARCH_SPLIT_WHITESPACE = Regex("[\\s\\u3000,，、]+")
 
 fun tokenizeLocalSearchQuery(raw: String): List<String> {
     val trimmed = raw.trim()
@@ -73,6 +80,76 @@ fun tokenizeLocalSearchQuery(raw: String): List<String> {
         .filter { it.isNotEmpty() }
         .distinct()
         .take(16)
+}
+
+fun matchGraphNodeSearch(
+    node: MobileKbNode,
+    query: String,
+): LocalSearchMatch {
+    val tokens = tokenizeLocalSearchQuery(query)
+    if (tokens.isEmpty()) {
+        return LocalSearchMatch(true, emptyList(), null, null, 0)
+    }
+    val labelLower = node.label.lowercase(Locale.ROOT)
+    val summaryLower = node.summary.lowercase(Locale.ROOT)
+    val roleLower = node.role.orEmpty().lowercase(Locale.ROOT)
+    val aliasesJoined = node.aliases.joinToString(" ") { it.trim() }
+    val aliasesLower = aliasesJoined.lowercase(Locale.ROOT)
+    val tagsJoined = node.tags.joinToString(" ") { it.trim() }
+    val tagsLower = tagsJoined.lowercase(Locale.ROOT)
+    val kindLower = "${node.kind.lowercase(Locale.ROOT)} ${graphKindLabel(node.kind).lowercase(Locale.ROOT)}"
+
+    var score = 0
+    for (token in tokens) {
+        var hit = false
+        if (labelLower == token) { score += 10; hit = true }
+        else if (labelLower.startsWith(token)) { score += 7; hit = true }
+        else if (labelLower.contains(token)) { score += 5; hit = true }
+        if (aliasesLower.contains(token)) { score += 5; hit = true }
+        if (roleLower.contains(token)) { score += 4; hit = true }
+        if (tagsLower.contains(token)) { score += 3; hit = true }
+        if (summaryLower.contains(token)) { score += 2; hit = true }
+        if (kindLower.contains(token)) { score += 1; hit = true }
+        if (!hit) return LocalSearchMatch(false, tokens, null, null, 0)
+    }
+
+    val (fieldLabel, previewSource) = when {
+        tokens.any { aliasesLower.contains(it) } && aliasesJoined.isNotBlank() ->
+            "别名" to "别名：${node.aliases.joinToString(" / ")}"
+        tokens.any { roleLower.contains(it) } && !node.role.isNullOrBlank() ->
+            "角色" to "角色：${node.role}"
+        tokens.any { tagsLower.contains(it) } && tagsJoined.isNotBlank() ->
+            "标签" to node.tags.joinToString(" ") { "#${it.trim()}" }
+        tokens.any { summaryLower.contains(it) } && node.summary.isNotBlank() ->
+            "摘要" to node.summary
+        else -> "名称" to node.label
+    }
+    val preview = extractMatchPreview(previewSource, tokens)
+    return LocalSearchMatch(true, tokens, preview, fieldLabel, score)
+}
+
+fun rankGraphNodesForSearch(
+    nodes: List<MobileKbNode>,
+    kindFilter: String,
+    showArchived: Boolean,
+    query: String,
+): List<Pair<MobileKbNode, LocalSearchMatch>> {
+    val normalizedKind = kindFilter.trim().lowercase(Locale.ROOT)
+    val tokens = tokenizeLocalSearchQuery(query)
+    val matched = nodes.mapNotNull { node ->
+        if (node.archived != showArchived) return@mapNotNull null
+        if (normalizedKind != "all" && canonicalGraphKind(node.kind) != canonicalGraphKind(normalizedKind)) {
+            return@mapNotNull null
+        }
+        val m = matchGraphNodeSearch(node, query)
+        if (m.matched) node to m else null
+    }
+    if (tokens.isEmpty()) return matched
+    return matched.sortedWith(
+        compareByDescending<Pair<MobileKbNode, LocalSearchMatch>> { it.second.score }
+            .thenByDescending { it.first.relation_count }
+            .thenBy { it.first.label.lowercase(Locale.ROOT) },
+    )
 }
 
 fun matchLocalSearchDocument(
@@ -103,7 +180,9 @@ fun matchLocalSearchDocument(
     var score = 0
     for (token in tokens) {
         var hit = false
-        if (titleLower.contains(token)) { score += 4; hit = true }
+        if (titleLower == token) { score += 8; hit = true }
+        else if (titleLower.startsWith(token)) { score += 6; hit = true }
+        else if (titleLower.contains(token)) { score += 4; hit = true }
         if (speakerLower.contains(token)) { score += 4; hit = true }
         if (tagsLower.contains(token)) { score += 3; hit = true }
         if (transcriptLower.contains(token)) { score += 2; hit = true }
@@ -252,9 +331,12 @@ fun TimelineLocalSearchBar(
                         value = query,
                         onValueChange = onQueryChange,
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
                         cursorBrush = SolidColor(colors.brand),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "离线搜索时间线记录、转写、说话人或标签" },
                     )
                 }
                 if (searchActive) {

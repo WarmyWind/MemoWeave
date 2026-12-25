@@ -114,8 +114,8 @@ export function RuntimeDistributionCard({
             <span className="settings-pill" data-tone={status.updater_configured ? 'positive' : undefined}>
               <ShieldCheck size={12} aria-hidden="true" />
               {status.updater_configured
-                ? `签名更新配置已就绪 · ${status.update_channel}`
-                : `未配置在线更新 · ${status.update_channel}`}
+                ? `签名校验更新已就绪 · ${status.update_channel}`
+                : `官方更新渠道 · ${status.update_channel}`}
             </span>
           </div>
         )}
@@ -178,8 +178,8 @@ export function RuntimeDistributionCard({
                   disabled={!connected || hydrating}
                   onValueChange={v => onSelectComponent(v as RuntimeComponentId)}
                   options={[
-                    { value: 'local-runtime', label: 'local-runtime（本地识别与执行组件）' },
-                    { value: 'pi-runtime', label: 'pi-runtime（内置代理运行环境）' },
+                    { value: 'local-runtime', label: '离线语音与文字识别组件 (local-runtime)' },
+                    { value: 'pi-runtime', label: '内置助手运行环境 (pi-runtime)' },
                   ]}
                 />
               </label>

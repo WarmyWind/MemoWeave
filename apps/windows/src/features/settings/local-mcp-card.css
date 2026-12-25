@@ -31,6 +31,7 @@
 }
 
 .local-mcp-meta-value {
+  min-width: 0;
   font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 12px;
   color: var(--ink);
@@ -41,6 +42,40 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.local-mcp-meta-value-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.local-mcp-meta-value-wrap .local-mcp-meta-value {
+  flex: 1;
+}
+
+.local-mcp-mini-copy {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+  flex: none;
+}
+
+.local-mcp-mini-copy:hover {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+@media (max-width: 820px) {
+  .local-mcp-meta-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
 }
 
 .local-mcp-actions-row {

@@ -247,6 +247,14 @@ export function WatchedFoldersCard({
               type="text"
               value={manualPath}
               onChange={e => setManualPath(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (manualPath) setManualPath('');
+                  else setShowManualInput(false);
+                }
+              }}
               placeholder="输入本机文件夹绝对路径，例如 D:\Work\Projects"
               aria-label="监控目录绝对路径"
               disabled={adding}
@@ -293,7 +301,7 @@ export function WatchedFoldersCard({
                       disabled={!connected || Boolean(scanningId) || isRemoving}
                       onClick={() => void handleScan(folder.id)}
                     >
-                      <RefreshCw size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                      <RefreshCw size={12.5} strokeWidth={1.9} className={isScanning ? 'spin' : undefined} aria-hidden="true" />
                       <span>{isScanning ? '扫描中…' : '立即增量扫描'}</span>
                     </button>
                     <button

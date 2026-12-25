@@ -59,7 +59,8 @@ main {
   background: var(--chrome);
   border-bottom: 1px solid var(--line);
 }
-.top-title-group { display: flex; align-items: center; gap: 10px; }
+.top-title-group { display: flex; align-items: center; gap: 10px; position: relative; z-index: 2; }
+.top-drag-spacer { flex: 1 1 8px; min-width: 8px; height: 100%; -webkit-app-region: drag; }
 .top-back-btn {
   display: inline-flex;
   align-items: center;
@@ -142,6 +143,10 @@ main {
   align-items: center;
   gap: 15px;
   font-size: 13px;
+}
+main:not(:has(> .top)) > .error,
+main:not(:has(> .top)) > .mode-banner {
+  padding-right: 144px;
 }
 .error button { font-size: 18px; }
 

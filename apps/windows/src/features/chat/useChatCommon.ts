@@ -23,6 +23,7 @@ export function useChatGlobalShortcuts({
     if (!active) return;
     function onKey(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !e.isComposing && e.key.toLowerCase() === 'n') {
+        if (e.defaultPrevented) return;
         e.preventDefault();
         onNew();
         return;

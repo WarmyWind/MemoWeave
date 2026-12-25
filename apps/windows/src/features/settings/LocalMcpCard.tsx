@@ -59,9 +59,11 @@ export function LocalMcpCard({
   const [loading, setLoading] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
   const [error, setError] = useState('');
   const alive = useRef(true);
   const copiedTimer = useRef<number | undefined>(undefined);
+  const copiedPathTimer = useRef<number | undefined>(undefined);
 
   const load = useCallback(async () => {
     if (!connected) return;
@@ -84,6 +86,7 @@ export function LocalMcpCard({
       return () => {
         alive.current = false;
         window.clearTimeout(copiedTimer.current);
+        window.clearTimeout(copiedPathTimer.current);
       };
     }
     void load();
@@ -91,6 +94,7 @@ export function LocalMcpCard({
     return () => {
       alive.current = false;
       window.clearTimeout(copiedTimer.current);
+      window.clearTimeout(copiedPathTimer.current);
       unsub();
     };
   }, [connected, refreshRevision, load, initialStatus]);
@@ -128,6 +132,19 @@ export function LocalMcpCard({
       toast.success('已复制 MCP 接入配置（JSON）');
     } catch {
       toast.error('无法访问系统剪贴板，请展开下方预览手动复制。');
+    }
+  }
+
+  async function handleCopyDiscoveryPath() {
+    if (!status?.discovery_path) return;
+    try {
+      await navigator.clipboard.writeText(status.discovery_path);
+      setCopiedPath(true);
+      window.clearTimeout(copiedPathTimer.current);
+      copiedPathTimer.current = window.setTimeout(() => setCopiedPath(false), 2000);
+      toast.success('已复制发现文件路径');
+    } catch {
+      toast.warning('未能访问系统剪贴板，请手动选中路径复制');
     }
   }
 
@@ -194,9 +211,22 @@ export function LocalMcpCard({
               </div>
               <div className="local-mcp-meta-row">
                 <span className="local-mcp-meta-label">发现文件</span>
-                <code className="local-mcp-meta-value" title={status.discovery_path}>
-                  {status.discovery_path}
-                </code>
+                <div className="local-mcp-meta-value-wrap">
+                  <code className="local-mcp-meta-value" title={status.discovery_path}>
+                    {status.discovery_path}
+                  </code>
+                  {status.discovery_path && (
+                    <button
+                      type="button"
+                      className="btn-ghost local-mcp-mini-copy"
+                      aria-label="复制发现文件路径"
+                      title={copiedPath ? '已复制路径' : '复制发现文件路径'}
+                      onClick={() => void handleCopyDiscoveryPath()}
+                    >
+                      {copiedPath ? <Check size={12.5} strokeWidth={2.2} aria-hidden="true" /> : <Copy size={12.5} strokeWidth={1.85} aria-hidden="true" />}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="local-mcp-meta-row">
                 <span className="local-mcp-meta-label">令牌摘要</span>

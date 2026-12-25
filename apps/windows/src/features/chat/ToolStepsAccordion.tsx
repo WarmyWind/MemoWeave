@@ -1,10 +1,43 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, FileText, Loader2, Search, Terminal, Wrench } from 'lucide-react';
+import {
+  CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Compass,
+  Download,
+  FileText,
+  Loader2,
+  Radio,
+  Search,
+  Settings,
+  Smartphone,
+  Terminal,
+  Wrench,
+} from 'lucide-react';
 import type { CodexToolStep } from '../../bridge';
 import { formatToolStepSummary } from './toolStepFormat';
 
 function StepIcon({ kind, summary }: { kind: string; summary?: string }) {
   const k = `${kind || ''} ${summary || ''}`.toLowerCase();
+  if (k.includes('memoweave_export_knowledge') || k.includes('导出知识')) {
+    return <Download size={13} strokeWidth={1.8} aria-hidden="true" />;
+  }
+  if (k.includes('memoweave_capture_and_perception') || k.includes('感知与采集')) {
+    return <Radio size={13} strokeWidth={1.8} aria-hidden="true" />;
+  }
+  if (k.includes('memoweave_phone_sync') || k.includes('手机端同步')) {
+    return <Smartphone size={13} strokeWidth={1.8} aria-hidden="true" />;
+  }
+  if (k.includes('memoweave_tasks_and_notices') || k.includes('待办与通知')) {
+    return <CheckSquare size={13} strokeWidth={1.8} aria-hidden="true" />;
+  }
+  if (k.includes('memoweave_workspace_navigate') || k.includes('切换工作区')) {
+    return <Compass size={13} strokeWidth={1.8} aria-hidden="true" />;
+  }
+  if (k.includes('memoweave_app_settings') || k.includes('memoweave_ui_preferences') || k.includes('memoweave_agent_and_models')) {
+    return <Settings size={13} strokeWidth={1.8} aria-hidden="true" />;
+  }
   if (k.includes('memoweave_get_source_slice') || k.includes('get-source-slice') || k.includes('读取来源')) {
     return <FileText size={13} strokeWidth={1.8} aria-hidden="true" />;
   }
@@ -12,6 +45,7 @@ function StepIcon({ kind, summary }: { kind: string; summary?: string }) {
     k.includes('memoweave_search_memory') ||
     k.includes('memoweave_query_kg') ||
     k.includes('memoweave_kb_query') ||
+    k.includes('memoweave_kb_manage') ||
     k.includes('memoweave_filter_timeline') ||
     k.includes('search-memory') ||
     k.includes('query-kg') ||

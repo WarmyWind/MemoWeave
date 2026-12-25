@@ -168,7 +168,7 @@ export function AppControlCard({
             if (turnedOn.kind === 'memory_settings') policy = turnedOn.settings.policy_revision;
           }
           await request({ kind: 'set_proactive_audio', enabled, preferred_label: null, expected_policy: policy });
-          appliedText = enabled ? '主动感知（VAD 自动收音）已开启并进入监听' : '主动感知（VAD 自动收音）已关闭';
+          appliedText = enabled ? '主动感知（智能人声收音）已开启并进入监听' : '主动感知（智能人声收音）已关闭';
         } else if (card.actionKind === 'external_memory_enable' || card.actionKind === 'external_memory_disable') {
           const enabled = card.actionKind === 'external_memory_enable';
           if (enabled) {

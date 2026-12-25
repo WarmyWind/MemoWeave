@@ -1,16 +1,31 @@
-//! Indexed FTS5 + local semantic vector + RRF fusion + 2-hop BFS subgraph retrieval for KBG.
+//! Indexed FTS5 + local semantic vector + 3-channel RRF fusion + 2-hop Spreading Activation
+//! (Typed Personalized PageRank) + Cross-Modal Evidence Fusion + Decision-Evolution & Commitment
+//! Intelligence for KBG.
+#[path = "kb_retrieval_spreading.rs"]
+pub(crate) mod spreading;
+#[path = "kb_retrieval_cross_modal.rs"]
+pub(crate) mod cross_modal;
+#[path = "kb_retrieval_intel.rs"]
+pub(crate) mod intel;
+#[path = "kb_dedup_resolver.rs"]
+pub(crate) mod dedup_resolver;
+
+pub use cross_modal::{CrossModalEvidenceItem, CrossModalLink};
+pub use intel::{DecisionEvolution, OpenCommitment};
+
 use crate::{
     kb_index::{
         KbTextEmbedder, SYNONYM_GROUPS, build_query_fts_expr, compute_node_vector,
-        compute_query_vector, contains_ascii_word, cosine_similarity, extract_distinctive_terms,
-        extract_terms, l2_normalize_vec, match_synonym_groups,
+        compute_query_vector, contains_ascii_word, contains_exact_phrase, cosine_similarity,
+        count_matching_synonym_groups, extract_distinctive_terms, extract_terms, han_pinyin_runs,
+        l2_normalize_vec, match_synonym_groups, phonetic_title_match_score_with_runs,
     },
     kb_store::{KbStore, StoredArchive, StoredKbEdge, StoredKbNode, StoredNodeOverride, now_ms},
+    perception_policy::PerceptionStore,
 };
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const MIN_VALID_WORK_MS: i64 = crate::folder_organizer::MIN_VALID_WORK_MS;
 pub(crate) const RECENT_WINDOW_MS: i64 = 35 * 86_400_000;
@@ -38,6 +53,10 @@ pub struct KbContextNode {
     pub work_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recency_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_bridge: Option<bool>,
 }
 
 pub fn format_work_date(ts_ms: i64) -> Option<String> {
@@ -838,6 +857,14 @@ pub struct KbContextEdge {
 pub struct KbContextSubgraph {
     pub nodes: Vec<KbContextNode>,
     pub edges: Vec<KbContextEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_evidence: Vec<CrossModalEvidenceItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_links: Vec<CrossModalLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_evolutions: Vec<DecisionEvolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_commitments: Vec<OpenCommitment>,
 }
 
 #[derive(Clone)]
@@ -907,6 +934,11 @@ fn eval_candidates(
         .unwrap_or(0);
     let total_dist = dist_bg.len() + dist_asc.len();
     let total_terms = (bigrams.len() + ascii.len()).max(1);
+    let q_py_runs = if query.chars().filter(|&c| crate::kb_index::is_han(c)).take(3).count() >= 3 {
+        han_pinyin_runs(query)
+    } else {
+        Vec::new()
+    };
     let mut evals: Vec<CandidateEval> = Vec::new();
     for n in node_map.values() {
         let title_lc = n.title.trim().to_lowercase();
@@ -932,15 +964,28 @@ fn eval_candidates(
         }
         let exact_title = !title_lc.is_empty()
             && (title_lc == q_lc
-                || (title_lc.chars().count() >= 2 && q_lc.contains(&title_lc))
-                || (q_lc.chars().count() >= 2 && title_lc.contains(&q_lc)));
-        let exact_alias = n.aliases.iter().any(|a| {
+                || contains_exact_phrase(&q_lc, &title_lc)
+                || contains_exact_phrase(&title_lc, &q_lc));
+        let has_paren_alias = n.title.contains('(') || n.title.contains('（') || n.title.contains('即');
+        let bilingual_aliases = if has_paren_alias {
+            dedup_resolver::extract_bilingual_aliases(&n.title, &n.aliases)
+        } else {
+            Vec::new()
+        };
+        let alias_slice: &[String] = if has_paren_alias {
+            &bilingual_aliases
+        } else {
+            &n.aliases
+        };
+        let exact_alias = alias_slice.iter().any(|a| {
             let al = a.trim().to_lowercase();
-            !al.is_empty() && (al == q_lc || (al.chars().count() >= 2 && q_lc.contains(&al)))
+            !al.is_empty()
+                && al != title_lc
+                && (al == q_lc || contains_exact_phrase(&q_lc, &al))
         });
         let tag_hit = n.tags.iter().any(|t| {
             let tl = t.trim().to_lowercase();
-            tl.chars().count() >= 2 && q_lc.contains(&tl)
+            tl.chars().count() >= 2 && contains_exact_phrase(&q_lc, &tl)
         });
         let (mut lex, mut lit_head, mut lit_hits, mut dist_hits, mut dist_head, mut dist_asc_hits) =
             (0.0f64, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -975,13 +1020,7 @@ fn eval_candidates(
                 }
             }
         }
-        let syn_hits = if q_syns.is_empty() {
-            0
-        } else {
-            let combined = format!("{head} {sum_lc}");
-            let n_syns = match_synonym_groups(&combined);
-            q_syns.intersection(&n_syns).count()
-        };
+        let syn_hits = count_matching_synonym_groups(&head, &sum_lc, &q_syns);
         lex += (syn_hits as f64) * 2.2;
         if let Some(rank) = fts_ranks.and_then(|m| m.get(&n.id)) {
             lex += 6.0 / (1.0 + *rank as f64);
@@ -996,18 +1035,34 @@ fn eval_candidates(
         let cov = lit_hits as f64 / total_terms as f64;
         let dist_cov = if total_dist > 0 { dist_hits as f64 / total_dist as f64 } else { 0.0 };
         // Reject near-miss traps where query asks for a concrete technical ASCII token (e.g. "GPU")
-        // that never appears in the candidate node.
+        // that never appears in the candidate node, while permitting cross-lingual synonym matches
+        // (e.g. "K8s" -> "容器编排") and high-confidence neural semantic matches.
         let unmatched_concrete_ascii = !dist_asc.is_empty()
             && dist_asc_hits == 0
             && !exact_title
             && !exact_alias
-            && !neural_cosine.is_some_and(|nc| nc >= 0.78);
+            && !neural_cosine.is_some_and(|nc| nc >= 0.66);
         if unmatched_concrete_ascii {
             continue;
         }
         // Strict distinctive-entity & relevance floor to reject unrelated/unanswerable distractors.
         let neural_grounded = neural_cosine.is_some_and(|nc| nc >= 0.56);
-        let grounded = if exact_title || exact_alias || neural_grounded {
+        let phonetic_score = if !exact_title
+            && !exact_alias
+            && !neural_grounded
+            && dist_head == 0
+            && lit_head == 0
+            && !q_py_runs.is_empty()
+        {
+            phonetic_title_match_score_with_runs(&q_py_runs, &n.title, alias_slice)
+        } else {
+            0.0
+        };
+        let phonetic_grounded = phonetic_score >= 0.72;
+        if phonetic_grounded {
+            lex += phonetic_score * 8.5;
+        }
+        let grounded = if exact_title || exact_alias || neural_grounded || phonetic_grounded {
             true
         } else if total_dist >= 2 && dist_hits == 0 {
             false
@@ -1027,6 +1082,7 @@ fn eval_candidates(
             (lit_hits >= 2 && (lit_head >= 1 || cov >= 0.28 || cosine >= 0.22))
                 || (syn_hits >= 2 && cosine >= 0.28)
                 || (lit_hits >= 1 && syn_hits >= 1 && cosine >= 0.22)
+                || (syn_hits >= 1 && !q_syns.is_empty() && total_dist == 0 && (lit_head >= 1 || cosine >= 0.16))
         };
         if !grounded {
             continue;
@@ -1035,6 +1091,7 @@ fn eval_candidates(
         if exact_title { exact_bonus += 0.040; }
         if exact_alias { exact_bonus += 0.032; }
         if tag_hit { exact_bonus += 0.015; }
+        if phonetic_grounded { exact_bonus += 0.024 * phonetic_score; }
         exact_bonus += 0.018 * cov.min(1.0);
         if dist_hits > 0 && total_dist > 0 {
             exact_bonus += 0.016 * (dist_hits as f64 / total_dist as f64);
@@ -1044,13 +1101,13 @@ fn eval_candidates(
         {
             exact_bonus += 0.032 * ((nc - 0.50) as f64);
         }
-        // Mild bounded freshness tie-breaker for active unarchived temporal supersession on real dates.
+        // Calibrated freshness tie-breaker for active unarchived temporal supersession on real dates.
         if !has_explicit_period
             && max_valid_updated_ms >= MIN_VALID_WORK_MS
             && n.updated_ms >= MIN_VALID_WORK_MS
         {
             let age_days = (max_valid_updated_ms.saturating_sub(n.updated_ms) as f64) / 86_400_000.0;
-            exact_bonus += 0.008 * (-age_days / 120.0).exp();
+            exact_bonus += 0.014 * (-age_days / 120.0).exp();
         }
         evals.push(CandidateEval {
             id: n.id.clone(),
@@ -1374,7 +1431,14 @@ fn finalize_subgraph(
     overrides: &BTreeMap<String, StoredNodeOverride>,
     visited: &BTreeMap<String, usize>,
     rank_pos: &BTreeMap<String, usize>,
+    neighbor_order: &BTreeMap<String, usize>,
+    bridge_nodes: &BTreeSet<String>,
+    superseded_map: &BTreeMap<String, String>,
     picked_edges: Vec<StoredKbEdge>,
+    cross_modal_evidence: Vec<CrossModalEvidenceItem>,
+    cross_modal_links: Vec<CrossModalLink>,
+    decision_evolutions: Vec<DecisionEvolution>,
+    open_commitments: Vec<OpenCommitment>,
     query: &str,
     max_bytes: usize,
     ref_now_ms: i64,
@@ -1405,22 +1469,35 @@ fn finalize_subgraph(
                 hop,
                 work_date: format_work_date(n.updated_ms),
                 recency_status: compute_recency_status(&n.tags, n.updated_ms, ref_now_ms),
+                superseded_by: superseded_map.get(&n.id).cloned(),
+                graph_bridge: bridge_nodes.contains(&n.id).then_some(true),
             })
         })
         .collect();
     out_nodes.sort_by(|a, b| {
-        a.hop
-            .cmp(&b.hop)
+        let a_seed = a.hop == 0;
+        let b_seed = b.hop == 0;
+        b_seed
+            .cmp(&a_seed)
             .then_with(|| {
-                rank_pos
-                    .get(&a.id)
-                    .copied()
-                    .unwrap_or(usize::MAX)
-                    .cmp(&rank_pos.get(&b.id).copied().unwrap_or(usize::MAX))
+                if a_seed && b_seed {
+                    rank_pos
+                        .get(&a.id)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&rank_pos.get(&b.id).copied().unwrap_or(usize::MAX))
+                } else {
+                    neighbor_order
+                        .get(&a.id)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&neighbor_order.get(&b.id).copied().unwrap_or(usize::MAX))
+                        .then_with(|| a.hop.cmp(&b.hop))
+                }
             })
             .then(a.title.cmp(&b.title))
     });
-    let mut out_edges: Vec<KbContextEdge> = picked_edges
+    let out_edges: Vec<KbContextEdge> = picked_edges
         .into_iter()
         .map(|e| {
             let ft = title_of(&e.from_id);
@@ -1443,20 +1520,87 @@ fn finalize_subgraph(
             }
         })
         .collect();
+    let mut sub = KbContextSubgraph {
+        nodes: out_nodes,
+        edges: out_edges,
+        cross_modal_evidence,
+        cross_modal_links,
+        decision_evolutions,
+        open_commitments,
+    };
     while max_bytes > 0
-        && serde_json::to_vec(&json!({"nodes": &out_nodes, "edges": &out_edges}))
-            .is_ok_and(|b| b.len() > max_bytes)
+        && serde_json::to_vec(&sub).is_ok_and(|b| b.len() > max_bytes)
     {
-        if out_nodes.len() > 1 {
-            let dropped = out_nodes.pop().unwrap();
-            out_edges.retain(|e| e.from != dropped.id && e.to != dropped.id);
-        } else if !out_edges.is_empty() {
-            out_edges.pop();
+        if sub.cross_modal_links.len() > 2 {
+            sub.cross_modal_links.pop();
+        } else if sub.open_commitments.len() > 2 {
+            sub.open_commitments.pop();
+        } else if sub.cross_modal_evidence.len() > 2 {
+            sub.cross_modal_evidence.pop();
+        } else if sub.nodes.len() > 1 {
+            let dropped = sub.nodes.pop().unwrap();
+            sub.edges.retain(|e| e.from != dropped.id && e.to != dropped.id);
+        } else if !sub.edges.is_empty() {
+            sub.edges.pop();
+        } else if !sub.cross_modal_evidence.is_empty() {
+            sub.cross_modal_evidence.pop();
+        } else if !sub.open_commitments.is_empty() {
+            sub.open_commitments.pop();
+        } else if !sub.decision_evolutions.is_empty() {
+            sub.decision_evolutions.pop();
         } else {
             break;
         }
     }
-    KbContextSubgraph { nodes: out_nodes, edges: out_edges }
+    sub
+}
+
+fn resolve_supersession_boost(
+    node_map: &BTreeMap<String, ResolvedNode>,
+    query: &str,
+    ranked: &mut [(String, f64)],
+) -> BTreeMap<String, String> {
+    if ranked.len() < 2 {
+        return BTreeMap::new();
+    }
+    let recs: Vec<intel::IntelEvidenceRecord> = ranked
+        .iter()
+        .take(16)
+        .filter_map(|(id, _)| {
+            let n = node_map.get(id)?;
+            Some(intel::IntelEvidenceRecord {
+                id: n.id.clone(),
+                kind: n.kind.clone(),
+                modality: "document".into(),
+                title: n.title.clone(),
+                body: n.summary.chars().take(1200).collect(),
+                subject_hint: None,
+                occurred_date: format_work_date(n.updated_ms),
+                timestamp_ms: n.updated_ms,
+                source_label: if n.origin == "manual" { "手动图谱节点" } else { "图谱节点" }.into(),
+                tags: n.tags.clone(),
+                todo_status: None,
+            })
+        })
+        .collect();
+    let (_, superseded_map) = intel::detect_decision_evolutions(&recs);
+    if !superseded_map.is_empty() && extract_query_target_period(query).is_none() {
+        let mut score_by_id: BTreeMap<String, f64> = ranked.iter().cloned().collect();
+        for (old_id, new_id) in &superseded_map {
+            if let (Some(&old_sc), Some(&new_sc)) = (score_by_id.get(old_id), score_by_id.get(new_id)) {
+                let target_new = new_sc.max(old_sc + 0.015);
+                score_by_id.insert(new_id.clone(), target_new);
+                score_by_id.insert(old_id.clone(), (old_sc - 0.008).max(0.001));
+            }
+        }
+        for (id, sc) in ranked.iter_mut() {
+            if let Some(&updated) = score_by_id.get(id) {
+                *sc = updated;
+            }
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    superseded_map
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -1486,68 +1630,161 @@ pub fn select_kb_context_subgraph(
     }
     let ref_now_ms = now_ms();
     let base_ranked = eval_candidates(&node_map, query, None, None, None);
-    let (ranked, exclude_historical_in_bfs) =
+    let (mut ranked, mut exclude_historical_in_bfs) =
         apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
     if ranked.is_empty() {
         return KbContextSubgraph::default();
     }
+    let evolution_intent = intel::query_has_evolution_intent(query);
+    if evolution_intent && !is_broad_recency_work_query(query) {
+        // Evolution / comparison queries ("之前和现在有哪些变化？") should retain historical
+        // predecessor nodes in BFS & cross-modal fusion so decision transitions are visible.
+        exclude_historical_in_bfs = false;
+    }
+    let superseded_map = resolve_supersession_boost(&node_map, query, &mut ranked);
+    let live_edges: Vec<StoredKbEdge> = edges
+        .iter()
+        .filter(|e| !e.deleted && !deleted_edges.contains(&e.id))
+        .cloned()
+        .collect();
+
+    let seed_ids_vec = select_seed_ids(&ranked, max_nodes);
+    let seed_pairs: Vec<(String, f64)> = seed_ids_vec
+        .iter()
+        .filter_map(|id| {
+            ranked
+                .iter()
+                .find(|(rid, _)| rid == id)
+                .map(|(rid, sc)| (rid.clone(), *sc))
+        })
+        .collect();
+    let sp_nodes: BTreeMap<String, spreading::SpreadingNodeView<'_>> = node_map
+        .iter()
+        .map(|(id, n)| {
+            (
+                id.clone(),
+                spreading::SpreadingNodeView {
+                    kind: &n.kind,
+                    title: &n.title,
+                    summary: &n.summary,
+                    tags: &n.tags,
+                    aliases: &n.aliases,
+                    updated_ms: n.updated_ms,
+                },
+            )
+        })
+        .collect();
+    let sp_cfg = spreading::SpreadingConfig {
+        exclude_historical: exclude_historical_in_bfs,
+        ref_now_ms,
+        explicit_period: extract_query_target_period(query).is_some(),
+        ..Default::default()
+    };
+    let sp_out = spreading::compute_spreading_activation(
+        &seed_pairs,
+        &live_edges,
+        &sp_nodes,
+        query,
+        max_hops.min(2),
+        &sp_cfg,
+    );
+    if !is_broad_recency_work_query(query) && !is_period_focused_query(query) {
+        spreading::apply_graph_rrf_reinforcement(&mut ranked, &sp_out);
+    }
     let rank_pos: BTreeMap<String, usize> =
         ranked.iter().enumerate().map(|(i, (id, _))| (id.clone(), i)).collect();
-    let live_edges: Vec<&StoredKbEdge> =
-        edges.iter().filter(|e| !e.deleted && !deleted_edges.contains(&e.id)).collect();
+
     let mut visited: BTreeMap<String, usize> = BTreeMap::new();
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    for id in select_seed_ids(&ranked, max_nodes) {
-        if visited.insert(id.clone(), 0).is_none() {
-            queue.push_back((id, 0));
-        }
+    let mut seed_set: BTreeSet<String> = BTreeSet::new();
+    for id in seed_ids_vec {
+        visited.insert(id.clone(), 0);
+        seed_set.insert(id);
     }
-    let mut picked_ids: BTreeSet<String> = BTreeSet::new();
-    let mut picked_edges: Vec<StoredKbEdge> = Vec::new();
-    while let Some((cur, depth)) = queue.pop_front() {
-        for e in &live_edges {
-            let peer = if e.from_id == cur { &e.to_id } else if e.to_id == cur { &e.from_id } else { continue };
-            let peer_allowed = node_map.get(peer).is_some_and(|pn| {
-                !exclude_historical_in_bfs || !node_is_historical(&pn.tags, pn.updated_ms, ref_now_ms)
-            });
-            if depth < max_hops
-                && !visited.contains_key(peer)
-                && visited.len() < max_nodes
-                && peer_allowed
-            {
-                visited.insert(peer.clone(), depth + 1);
-                queue.push_back((peer.clone(), depth + 1));
-            }
-            if visited.contains_key(&e.from_id)
-                && visited.contains_key(&e.to_id)
-                && picked_edges.len() < max_edges
-                && picked_ids.insert(e.id.clone())
-            {
-                picked_edges.push((*e).clone());
-            }
-        }
+    let allowed_ids: BTreeSet<String> = node_map
+        .iter()
+        .filter(|(_, n)| !exclude_historical_in_bfs || !node_is_historical(&n.tags, n.updated_ms, ref_now_ms))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let neighbor_budget = max_nodes.saturating_sub(visited.len());
+    let picked_nbrs =
+        spreading::select_prioritized_neighbors(&sp_out, &seed_set, &allowed_ids, neighbor_budget);
+    let mut neighbor_order: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, (nid, hop, _)) in picked_nbrs.into_iter().enumerate() {
+        visited.insert(nid.clone(), hop);
+        neighbor_order.insert(nid, idx);
     }
+
+    let mut cand_edges: Vec<StoredKbEdge> = Vec::new();
+    let mut seen_eids: BTreeSet<String> = BTreeSet::new();
     for e in &live_edges {
-        if picked_edges.len() >= max_edges { break; }
-        let from_in = visited.get(&e.from_id).is_some_and(|&d| d < max_hops);
-        let to_in = visited.get(&e.to_id).is_some_and(|&d| d < max_hops);
-        if from_in ^ to_in {
-            let ext_id = if from_in { &e.to_id } else { &e.from_id };
-            let ext_blocked = exclude_historical_in_bfs
-                && node_map
-                    .get(ext_id)
-                    .is_some_and(|pn| node_is_historical(&pn.tags, pn.updated_ms, ref_now_ms));
-            if !ext_blocked && picked_ids.insert(e.id.clone()) {
-                picked_edges.push((*e).clone());
+        if visited.contains_key(&e.from_id)
+            && visited.contains_key(&e.to_id)
+            && seen_eids.insert(e.id.clone())
+        {
+            cand_edges.push(e.clone());
+        }
+    }
+    let mut picked_edges = spreading::prioritize_edges(cand_edges, &sp_out, max_edges);
+    if picked_edges.len() < max_edges {
+        for e in &live_edges {
+            if picked_edges.len() >= max_edges {
+                break;
+            }
+            let from_in = visited.get(&e.from_id).is_some_and(|&d| d < max_hops);
+            let to_in = visited.get(&e.to_id).is_some_and(|&d| d < max_hops);
+            if from_in ^ to_in {
+                let ext_id = if from_in { &e.to_id } else { &e.from_id };
+                let ext_blocked = exclude_historical_in_bfs
+                    && node_map
+                        .get(ext_id)
+                        .is_some_and(|pn| node_is_historical(&pn.tags, pn.updated_ms, ref_now_ms));
+                if !ext_blocked && seen_eids.insert(e.id.clone()) {
+                    picked_edges.push(e.clone());
+                }
             }
         }
     }
+
+    let intel_records: Vec<intel::IntelEvidenceRecord> = visited
+        .keys()
+        .filter_map(|id| {
+            let n = node_map.get(id)?;
+            Some(intel::IntelEvidenceRecord {
+                id: n.id.clone(),
+                kind: n.kind.clone(),
+                modality: "document".into(),
+                title: n.title.clone(),
+                body: n.summary.clone(),
+                subject_hint: None,
+                occurred_date: format_work_date(n.updated_ms),
+                timestamp_ms: n.updated_ms,
+                source_label: if n.origin == "manual" { "手动图谱节点" } else { "图谱节点" }.into(),
+                tags: n.tags.clone(),
+                todo_status: None,
+            })
+        })
+        .collect();
+    let (evolutions, evo_sup) = intel::detect_decision_evolutions(&intel_records);
+    let mut final_sup = superseded_map;
+    for (k, v) in evo_sup {
+        final_sup.entry(k).or_insert(v);
+    }
+    let open_commitments =
+        intel::extract_open_commitments(&intel_records, exclude_historical_in_bfs, ref_now_ms, 6);
+
     finalize_subgraph(
         &node_map,
         overrides,
         &visited,
         &rank_pos,
+        &neighbor_order,
+        &sp_out.bridge_nodes,
+        &final_sup,
         picked_edges,
+        Vec::new(),
+        Vec::new(),
+        evolutions,
+        open_commitments,
         query,
         max_bytes,
         ref_now_ms,
@@ -1562,7 +1799,7 @@ pub(crate) fn query_kb_context(
     max_edges: usize,
 ) -> Option<KbContextSubgraph> {
     let active = kb.active_embedder();
-    query_kb_context_with_embedder(kb, query, max_hops, max_nodes, max_edges, active.as_deref())
+    query_kb_context_enriched(kb, None, query, max_hops, max_nodes, max_edges, active.as_deref())
 }
 
 fn resolve_entity_override_node(
@@ -1610,8 +1847,42 @@ fn resolve_entity_override_node(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn query_kb_context_with_embedder(
     kb: &KbStore,
+    query: &str,
+    max_hops: usize,
+    max_nodes: usize,
+    max_edges: usize,
+    embedder: Option<&dyn KbTextEmbedder>,
+) -> Option<KbContextSubgraph> {
+    query_kb_context_enriched(kb, None, query, max_hops, max_nodes, max_edges, embedder)
+}
+
+/// Full flagship retrieval pipeline:
+/// 1. Hybrid FTS5/BM25 + dense neural/hash vector + corroborated phonetic ASR candidate recall
+/// 2. Temporal decay, recency-vs-historical intent routing & active supersession awareness
+/// 3. 1-2 hop hub-damped Typed Personalized PageRank (Spreading Activation) & entity-bridge boost
+/// 4. Cross-Modal Evidence Fusion (documents + voice transcripts + screen OCR + audio bookmarks)
+/// 5. Decision-Evolution / Contradiction detection & zero-hallucination Open Commitment intelligence
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_kb_context_enriched(
+    kb: &KbStore,
+    perception: Option<&PerceptionStore>,
+    query: &str,
+    max_hops: usize,
+    max_nodes: usize,
+    max_edges: usize,
+    embedder: Option<&dyn KbTextEmbedder>,
+) -> Option<KbContextSubgraph> {
+    query_kb_context_scoped(kb, perception, None, query, max_hops, max_nodes, max_edges, embedder)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_kb_context_scoped(
+    kb: &KbStore,
+    perception: Option<&PerceptionStore>,
+    cross_modal_scope: Option<&cross_modal::CrossModalScope<'_>>,
     query: &str,
     max_hops: usize,
     max_nodes: usize,
@@ -1672,6 +1943,7 @@ pub(crate) fn query_kb_context_with_embedder(
         cand_set.insert(canon);
     }
     cand_set.extend(neural_scores.keys().cloned());
+
     if broad_recency {
         let since_ms = ref_now_ms.saturating_sub(RECENT_WINDOW_MS).max(MIN_VALID_WORK_MS);
         let recent_ids = kb.list_recent_active_node_ids(since_ms, 64).unwrap_or_default();
@@ -1682,7 +1954,6 @@ pub(crate) fn query_kb_context_with_embedder(
                     .map(|id| KbStore::resolve_merge_target(&merges, &id)),
             );
         } else {
-            // Only fetch historical fallback candidates if there are zero recent active nodes.
             cand_set.extend(
                 kb.list_dated_active_node_ids(16)
                     .unwrap_or_default()
@@ -1698,56 +1969,199 @@ pub(crate) fn query_kb_context_with_embedder(
                 .map(|id| KbStore::resolve_merge_target(&merges, &id)),
         );
     }
-    if cand_set.is_empty() {
-        return None;
-    }
-    let cand_ids: Vec<String> = cand_set.into_iter().collect();
-    let nodes = kb.get_nodes_by_ids(&cand_ids).ok()?;
-    let mut overrides = kb.get_overrides_by_ids(&cand_ids).unwrap_or_default();
-    let archived = kb.list_archived_node_ids(&cand_ids).unwrap_or_default();
-    let vectors = kb.get_node_vectors_by_ids(&cand_ids).unwrap_or_default();
+
+    let mut overrides: BTreeMap<String, StoredNodeOverride> = BTreeMap::new();
     let mut node_map: BTreeMap<String, ResolvedNode> = BTreeMap::new();
-    for n in &nodes {
-        if archived.contains(&n.id) || KbStore::resolve_merge_target(&merges, &n.id) != n.id {
-            continue;
+    let mut ranked: Vec<(String, f64)> = Vec::new();
+    let mut exclude_historical_in_bfs = recency_intent;
+
+    if !cand_set.is_empty() {
+        let cand_ids: Vec<String> = cand_set.into_iter().collect();
+        let nodes = kb.get_nodes_by_ids(&cand_ids).unwrap_or_default();
+        overrides = kb.get_overrides_by_ids(&cand_ids).unwrap_or_default();
+        let archived = kb.list_archived_node_ids(&cand_ids).unwrap_or_default();
+        let vectors = kb.get_node_vectors_by_ids(&cand_ids).unwrap_or_default();
+        for n in &nodes {
+            if archived.contains(&n.id) || KbStore::resolve_merge_target(&merges, &n.id) != n.id {
+                continue;
+            }
+            if let Some(res) = resolve_node(n, overrides.get(&n.id)) {
+                node_map.insert(res.id.clone(), res);
+            }
         }
-        if let Some(res) = resolve_node(n, overrides.get(&n.id)) {
-            node_map.insert(res.id.clone(), res);
+        for id in &cand_ids {
+            if node_map.contains_key(id)
+                || archived.contains(id)
+                || KbStore::resolve_merge_target(&merges, id) != *id
+            {
+                continue;
+            }
+            if let Some(ov) = overrides.get(id)
+                && let Some(res) = resolve_entity_override_node(kb, id, ov)
+            {
+                node_map.insert(res.id.clone(), res);
+            }
+        }
+        let neural_ref = (!neural_scores.is_empty()).then_some(&neural_scores);
+        let base_ranked = eval_candidates(&node_map, query, Some(&fts_ranks), Some(&vectors), neural_ref);
+        let (r, excl) = apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
+        ranked = r;
+        exclude_historical_in_bfs = excl;
+    }
+
+    // Corroborated phonetic ASR fallback ONLY when exact FTS5 + neural evaluation returned 0
+    // grounded hits and query has >= 3 Han chars (e.g. "星乔迁移工程" / "林芝威"). Reads ONLY
+    // `(id, title, aliases_json)` (never full summaries) to stay sub-millisecond!
+    if ranked.is_empty()
+        && !broad_recency
+        && query.chars().filter(|&c| crate::kb_index::is_han(c)).count() >= 3
+    {
+        let title_rows: Vec<(String, String, Vec<String>)> = kb
+            .storage_reader()
+            .query(|db| {
+                db.query_map(
+                    "SELECT id, title, aliases_json FROM kbg_nodes WHERE deleted=0 ORDER BY updated_ms DESC LIMIT 256",
+                    [],
+                    |r| {
+                        let aliases: Vec<String> = r
+                            .get::<_, String>(2)
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, aliases))
+                    },
+                )
+            })
+            .unwrap_or_default();
+        let q_py_runs = han_pinyin_runs(query);
+        let mut ph_ids: Vec<String> = Vec::new();
+        for (id, title, aliases) in title_rows {
+            let has_paren = title.contains('(') || title.contains('（') || title.contains('即');
+            let bilingual = if has_paren {
+                dedup_resolver::extract_bilingual_aliases(&title, &aliases)
+            } else {
+                Vec::new()
+            };
+            let alias_slice: &[String] = if has_paren { &bilingual } else { &aliases };
+            if phonetic_title_match_score_with_runs(&q_py_runs, &title, alias_slice) >= 0.72 {
+                let canon = KbStore::resolve_merge_target(&merges, &id);
+                if !node_map.contains_key(&canon) && !ph_ids.contains(&canon) {
+                    ph_ids.push(canon);
+                }
+            }
+        }
+        if !ph_ids.is_empty() {
+            let ph_nodes = kb.get_nodes_by_ids(&ph_ids).unwrap_or_default();
+            let ph_ov = kb.get_overrides_by_ids(&ph_ids).unwrap_or_default();
+            let ph_arch = kb.list_archived_node_ids(&ph_ids).unwrap_or_default();
+            let ph_vecs = kb.get_node_vectors_by_ids(&ph_ids).unwrap_or_default();
+            for n in &ph_nodes {
+                if !ph_arch.contains(&n.id)
+                    && KbStore::resolve_merge_target(&merges, &n.id) == n.id
+                    && let Some(res) = resolve_node(n, ph_ov.get(&n.id))
+                {
+                    node_map.insert(res.id.clone(), res);
+                }
+            }
+            overrides.extend(ph_ov);
+            let neural_ref = (!neural_scores.is_empty()).then_some(&neural_scores);
+            let base_ranked =
+                eval_candidates(&node_map, query, Some(&fts_ranks), Some(&ph_vecs), neural_ref);
+            let (r, excl) = apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
+            ranked = r;
+            exclude_historical_in_bfs = excl;
         }
     }
-    for id in &cand_ids {
-        if node_map.contains_key(id)
-            || archived.contains(id)
-            || KbStore::resolve_merge_target(&merges, id) != *id
-        {
-            continue;
-        }
-        if let Some(ov) = overrides.get(id)
-            && let Some(res) = resolve_entity_override_node(kb, id, ov)
-        {
-            node_map.insert(res.id.clone(), res);
-        }
-    }
-    let neural_ref = (!neural_scores.is_empty()).then_some(&neural_scores);
-    let base_ranked = eval_candidates(&node_map, query, Some(&fts_ranks), Some(&vectors), neural_ref);
-    let (ranked, exclude_historical_in_bfs) =
-        apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
+
+    // Even when KG nodes have 0 hits, check strictly-grounded cross-modal evidence (voice + screen OCR)
+    // so standalone multimodal episodes still answer cleanly while unanswerable traps abstain (FP=0).
     if ranked.is_empty() {
-        return None;
-    }
-    let rank_pos: BTreeMap<String, usize> =
-        ranked.iter().enumerate().map(|(i, (id, _))| (id.clone(), i)).collect();
-    let mut visited: BTreeMap<String, usize> = BTreeMap::new();
-    let mut frontier: Vec<String> = Vec::new();
-    for id in select_seed_ids(&ranked, max_nodes) {
-        if visited.insert(id.clone(), 0).is_none() {
-            frontier.push(id);
+        let cm = cross_modal::fuse_cross_modal_evidence_scoped(
+            kb,
+            perception,
+            cross_modal_scope,
+            query,
+            &[],
+            &merges,
+            exclude_historical_in_bfs,
+            target_period,
+            ref_now_ms,
+            6,
+        );
+        if cm.items.is_empty() {
+            return None;
         }
+        let intel_recs: Vec<intel::IntelEvidenceRecord> = cm
+            .items
+            .iter()
+            .map(|c| {
+                let (kind, body, tags, todo_status) = if let Some(m) = cm.raw_intel_meta.get(&c.id)
+                {
+                    (
+                        m.kind.clone(),
+                        m.full_body.clone(),
+                        m.tags.clone(),
+                        m.todo_status.clone(),
+                    )
+                } else {
+                    (c.modality.clone(), c.excerpt.clone(), Vec::new(), None)
+                };
+                intel::IntelEvidenceRecord {
+                    id: c.id.clone(),
+                    kind,
+                    modality: c.modality.clone(),
+                    title: c.title.clone(),
+                    body,
+                    subject_hint: None,
+                    occurred_date: c.occurred_date.clone(),
+                    timestamp_ms: c.occurred_ms.unwrap_or(0),
+                    source_label: c.source_label.clone(),
+                    tags,
+                    todo_status,
+                }
+            })
+            .collect();
+        let (evolutions, _) = intel::detect_decision_evolutions(&intel_recs);
+        let open_commitments =
+            intel::extract_open_commitments(&intel_recs, exclude_historical_in_bfs, ref_now_ms, 6);
+        return Some(KbContextSubgraph {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            cross_modal_evidence: cm.items,
+            cross_modal_links: cm.links,
+            decision_evolutions: evolutions,
+            open_commitments,
+        });
     }
-    let mut picked_ids: BTreeSet<String> = BTreeSet::new();
-    let mut picked_edges: Vec<StoredKbEdge> = Vec::new();
+
+    let evolution_intent = intel::query_has_evolution_intent(query);
+    if evolution_intent && !broad_recency {
+        // Evolution / comparison queries ("之前和现在有哪些变化？") should retain historical
+        // predecessor nodes in BFS & cross-modal fusion so decision transitions are visible.
+        exclude_historical_in_bfs = false;
+    }
+    let superseded_map = resolve_supersession_boost(&node_map, query, &mut ranked);
+    let seed_ids_vec = select_seed_ids(&ranked, max_nodes);
+    let seed_pairs: Vec<(String, f64)> = seed_ids_vec
+        .iter()
+        .filter_map(|id| {
+            ranked
+                .iter()
+                .find(|(rid, _)| rid == id)
+                .map(|(rid, sc)| (rid.clone(), *sc))
+        })
+        .collect();
+
+    // Load 1-2 hop neighborhood topology into memory (bounded to 96 nodes per hop) BEFORE
+    // running Typed Personalized PageRank / Spreading Activation so dense hubs NEVER evict
+    // query-relevant or multi-seed bridge neighbors due to arbitrary SQL row order!
+    let mut all_hop_edges: Vec<StoredKbEdge> = Vec::new();
+    let mut seen_edge_ids: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: Vec<String> = seed_ids_vec.clone();
+    let mut expanded_frontier: BTreeSet<String> = seed_ids_vec.iter().cloned().collect();
     let mut external_edges: Vec<StoredKbEdge> = Vec::new();
-    for depth in 0..max_hops.min(2) {
+
+    for _depth in 0..max_hops.min(2) {
         if frontier.is_empty() {
             break;
         }
@@ -1762,15 +2176,19 @@ pub(crate) fn query_kb_context_with_embedder(
         }
         let mut peer_ids = BTreeSet::new();
         for e in &hop_edges {
-            if !visited.contains_key(&e.from_id) {
+            if !expanded_frontier.contains(&e.from_id) {
                 peer_ids.insert(e.from_id.clone());
             }
-            if !visited.contains_key(&e.to_id) {
+            if !expanded_frontier.contains(&e.to_id) {
                 peer_ids.insert(e.to_id.clone());
             }
         }
-        let missing: Vec<String> =
-            peer_ids.iter().filter(|id| !node_map.contains_key(*id)).cloned().collect();
+        let missing: Vec<String> = peer_ids
+            .iter()
+            .filter(|id| !node_map.contains_key(*id))
+            .take(48)
+            .cloned()
+            .collect();
         if !missing.is_empty() {
             let fetched = kb.get_nodes_by_ids(&missing).unwrap_or_default();
             let f_ov = kb.get_overrides_by_ids(&missing).unwrap_or_default();
@@ -1799,58 +2217,225 @@ pub(crate) fn query_kb_context_with_embedder(
             overrides.extend(f_ov);
         }
         let mut next_frontier = Vec::new();
-        for e in &hop_edges {
-            let cur_in = visited.get(&e.from_id).copied();
-            let peer_in = visited.get(&e.to_id).copied();
-            let cand_peer = match (cur_in, peer_in) {
-                (Some(d), None) if d == depth => Some(&e.to_id),
-                (None, Some(d)) if d == depth => Some(&e.from_id),
-                _ => None,
-            };
-            if let Some(peer) = cand_peer {
-                let peer_is_hist = exclude_historical_in_bfs
-                    && node_map
-                        .get(peer)
-                        .is_some_and(|pn| node_is_historical(&pn.tags, pn.updated_ms, ref_now_ms));
-                if peer_is_hist {
-                    continue;
-                }
-                if visited.len() < max_nodes && node_map.contains_key(peer) {
-                    visited.insert(peer.clone(), depth + 1);
-                    next_frontier.push(peer.clone());
-                } else if !node_map.contains_key(peer) {
-                    external_edges.push(e.clone());
-                }
-            }
-        }
         for e in hop_edges {
-            if visited.contains_key(&e.from_id)
-                && visited.contains_key(&e.to_id)
-                && picked_edges.len() < max_edges
-                && picked_ids.insert(e.id.clone())
-            {
-                picked_edges.push(e);
+            let from_known = node_map.contains_key(&e.from_id);
+            let to_known = node_map.contains_key(&e.to_id);
+            if from_known && to_known {
+                if seen_edge_ids.insert(e.id.clone()) {
+                    all_hop_edges.push(e.clone());
+                }
+                for peer in [&e.from_id, &e.to_id] {
+                    if expanded_frontier.insert(peer.clone()) && next_frontier.len() < 32 {
+                        let peer_hist = exclude_historical_in_bfs
+                            && node_map
+                                .get(peer)
+                                .is_some_and(|pn| node_is_historical(&pn.tags, pn.updated_ms, ref_now_ms));
+                        if !peer_hist {
+                            next_frontier.push(peer.clone());
+                        }
+                    }
+                }
+            } else if (from_known ^ to_known) && seen_edge_ids.insert(e.id.clone()) {
+                external_edges.push(e);
             }
         }
         frontier = next_frontier;
     }
-    for e in external_edges {
-        if picked_edges.len() >= max_edges { break; }
-        if picked_ids.insert(e.id.clone()) {
-            picked_edges.push(e);
+
+    let sp_nodes: BTreeMap<String, spreading::SpreadingNodeView<'_>> = node_map
+        .iter()
+        .map(|(id, n)| {
+            (
+                id.clone(),
+                spreading::SpreadingNodeView {
+                    kind: &n.kind,
+                    title: &n.title,
+                    summary: &n.summary,
+                    tags: &n.tags,
+                    aliases: &n.aliases,
+                    updated_ms: n.updated_ms,
+                },
+            )
+        })
+        .collect();
+    let sp_cfg = spreading::SpreadingConfig {
+        exclude_historical: exclude_historical_in_bfs,
+        ref_now_ms,
+        explicit_period: target_period.is_some(),
+        ..Default::default()
+    };
+    let sp_out = spreading::compute_spreading_activation(
+        &seed_pairs,
+        &all_hop_edges,
+        &sp_nodes,
+        query,
+        max_hops.min(2),
+        &sp_cfg,
+    );
+    if !broad_recency && !is_period_focused_query(query) {
+        spreading::apply_graph_rrf_reinforcement(&mut ranked, &sp_out);
+    }
+    let rank_pos: BTreeMap<String, usize> =
+        ranked.iter().enumerate().map(|(i, (id, _))| (id.clone(), i)).collect();
+
+    let mut visited: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seed_set: BTreeSet<String> = BTreeSet::new();
+    for id in seed_ids_vec {
+        visited.insert(id.clone(), 0);
+        seed_set.insert(id);
+    }
+    let allowed_ids: BTreeSet<String> = node_map
+        .iter()
+        .filter(|(_, n)| !exclude_historical_in_bfs || !node_is_historical(&n.tags, n.updated_ms, ref_now_ms))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let neighbor_budget = max_nodes.saturating_sub(visited.len());
+    let picked_nbrs =
+        spreading::select_prioritized_neighbors(&sp_out, &seed_set, &allowed_ids, neighbor_budget);
+    let mut neighbor_order: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, (nid, hop, _)) in picked_nbrs.into_iter().enumerate() {
+        visited.insert(nid.clone(), hop);
+        neighbor_order.insert(nid, idx);
+    }
+
+    let internal_edges: Vec<StoredKbEdge> = all_hop_edges
+        .into_iter()
+        .filter(|e| visited.contains_key(&e.from_id) && visited.contains_key(&e.to_id))
+        .collect();
+    let mut picked_edges = spreading::prioritize_edges(internal_edges, &sp_out, max_edges);
+    if picked_edges.len() < max_edges {
+        let mut picked_eids: BTreeSet<String> = picked_edges.iter().map(|e| e.id.clone()).collect();
+        for e in external_edges {
+            if picked_edges.len() >= max_edges {
+                break;
+            }
+            if (visited.contains_key(&e.from_id) || visited.contains_key(&e.to_id))
+                && picked_eids.insert(e.id.clone())
+            {
+                picked_edges.push(e);
+            }
         }
     }
+
+    // Cross-Modal Evidence Fusion (documents + voice transcripts + screen OCR + audio bookmarks)
+    let anchors: Vec<cross_modal::SubgraphAnchor<'_>> = visited
+        .keys()
+        .filter_map(|id| {
+            let n = node_map.get(id)?;
+            Some(cross_modal::SubgraphAnchor {
+                id: &n.id,
+                kind: &n.kind,
+                title: &n.title,
+                aliases: &n.aliases,
+            })
+        })
+        .collect();
+    let cm = cross_modal::fuse_cross_modal_evidence_scoped(
+        kb,
+        perception,
+        cross_modal_scope,
+        query,
+        &anchors,
+        &merges,
+        exclude_historical_in_bfs,
+        target_period,
+        ref_now_ms,
+        6,
+    );
+
+    // Decision-Evolution / Contradiction & Open Commitment Intelligence across nodes + cross-modal evidence
+    let mut intel_records: Vec<intel::IntelEvidenceRecord> = visited
+        .keys()
+        .filter_map(|id| {
+            let n = node_map.get(id)?;
+            Some(intel::IntelEvidenceRecord {
+                id: n.id.clone(),
+                kind: n.kind.clone(),
+                modality: "document".into(),
+                title: n.title.clone(),
+                body: n.summary.clone(),
+                subject_hint: None,
+                occurred_date: format_work_date(n.updated_ms),
+                timestamp_ms: n.updated_ms,
+                source_label: if n.origin == "manual" { "手动图谱节点" } else { "图谱节点" }.into(),
+                tags: n.tags.clone(),
+                todo_status: None,
+            })
+        })
+        .collect();
+    // Reuse full raw bodies already loaded by `fuse_cross_modal_evidence` (zero duplicate SQLite
+    // scans!) so commitment & evolution extraction sees full verbatim text.
+    let mut seen_intel_ids: BTreeSet<String> = intel_records.iter().map(|r| r.id.clone()).collect();
+    for item in &cm.items {
+        let subject_hint = item
+            .linked_node_ids
+            .first()
+            .and_then(|nid| node_map.get(nid))
+            .map(|n| n.title.clone());
+        let (kind, body, tags, todo_status) = if let Some(m) = cm.raw_intel_meta.get(&item.id) {
+            (
+                m.kind.clone(),
+                m.full_body.clone(),
+                m.tags.clone(),
+                m.todo_status.clone(),
+            )
+        } else {
+            (item.modality.clone(), item.excerpt.clone(), Vec::new(), None)
+        };
+        if seen_intel_ids.insert(item.id.clone()) {
+            intel_records.push(intel::IntelEvidenceRecord {
+                id: item.id.clone(),
+                kind,
+                modality: item.modality.clone(),
+                title: item.title.clone(),
+                body,
+                subject_hint,
+                occurred_date: item.occurred_date.clone(),
+                timestamp_ms: item.occurred_ms.unwrap_or(0),
+                source_label: item.source_label.clone(),
+                tags,
+                todo_status,
+            });
+        }
+    }
+
+    let (evolutions, evo_sup) = intel::detect_decision_evolutions(&intel_records);
+    let mut final_sup = superseded_map;
+    for (k, v) in evo_sup {
+        final_sup.entry(k).or_insert(v);
+    }
+    let commit_cap = if intel::query_has_commitment_intent(query) { 8 } else { 4 };
+    let open_commitments = intel::extract_open_commitments(
+        &intel_records,
+        exclude_historical_in_bfs,
+        ref_now_ms,
+        commit_cap,
+    );
+
+    let has_enriched = !cm.items.is_empty() || !evolutions.is_empty() || !open_commitments.is_empty();
+    let max_bytes = if has_enriched { 9600 } else { 6000 };
     let sub = finalize_subgraph(
         &node_map,
         &overrides,
         &visited,
         &rank_pos,
+        &neighbor_order,
+        &sp_out.bridge_nodes,
+        &final_sup,
         picked_edges,
+        cm.items,
+        cm.links,
+        evolutions,
+        open_commitments,
         query,
-        6000,
+        max_bytes,
         ref_now_ms,
     );
-    if sub.nodes.is_empty() { None } else { Some(sub) }
+    if sub.nodes.is_empty() && sub.cross_modal_evidence.is_empty() {
+        None
+    } else {
+        Some(sub)
+    }
 }
 
 #[cfg(test)]

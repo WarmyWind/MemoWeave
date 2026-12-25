@@ -6,7 +6,9 @@ use crate::timeline_view::{PhoneTimelineEvent, TIMELINE_VIEW_FEATURE, TimelineDa
 use crate::mobile_chat::{
     MOBILE_CHAT_FEATURE, MobileChatSessionSummary, MobileDraftItem, MobileTaskItem,
 };
-use crate::mobile_kb::{MOBILE_KB_FEATURE, MobileKbSnapshotData};
+use crate::mobile_kb::{
+    KbDeltaCache, KbDeltaScopeKey, MOBILE_KB_DELTA_FEATURE, MOBILE_KB_FEATURE, MobileKbSnapshotData,
+};
 use crate::mobile_hotwords::{
     MOBILE_HOTWORDS_FEATURE, MobileHotwordsMutation, MobileHotwordsSnapshotData,
 };
@@ -16,7 +18,15 @@ use crate::mobile_speaker_claim::{
 };
 use memoweave_domain::*;
 use memoweave_policy::{DesiredState, ObservedState};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::Instant,
+};
+
+fn kb_delta_cache() -> &'static Mutex<KbDeltaCache> {
+    static CACHE: OnceLock<Mutex<KbDeltaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(KbDeltaCache::default()))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrimarySessionError {
@@ -191,6 +201,9 @@ impl PrimarySession {
             }
             SyncBody::MobileKbSnapshot { .. } | SyncBody::MobileKbMutateAck { .. } => {
                 required_features.push(MOBILE_KB_FEATURE.into())
+            }
+            SyncBody::MobileKbDeltaSnapshot { .. } => {
+                required_features.push(MOBILE_KB_DELTA_FEATURE.into())
             }
             SyncBody::MobileScheduleSnapshot { .. } => {
                 required_features.push(MOBILE_SCHEDULE_FEATURE.into())
@@ -753,6 +766,17 @@ impl PrimarySession {
                         query.as_deref(),
                         archive_mode.as_deref(),
                     )?;
+                    if let Ok(mut cache) = kb_delta_cache().lock() {
+                        let scope_key = KbDeltaScopeKey {
+                            host_device_id: self.device_id,
+                            phone_device_id: device,
+                            month,
+                            date,
+                            query,
+                            archive_mode,
+                        };
+                        cache.record_snapshot(scope_key, snap.clone());
+                    }
                     self.send(
                         &mut channel,
                         session,
@@ -766,6 +790,67 @@ impl PrimarySession {
                             timeline_entries: snap.timeline_entries,
                             archived_count: snap.archived_count,
                             duplicate_suggestions_count: snap.duplicate_suggestions_count,
+                        },
+                    )?;
+                    return Ok(());
+                }
+                SyncBody::MobileKbDeltaQuery {
+                    request_id,
+                    month,
+                    date,
+                    query,
+                    archive_mode,
+                    known_etag,
+                    known_cursor: _,
+                } => {
+                    let provider = self
+                        .mobile_companion
+                        .as_ref()
+                        .ok_or(PrimarySessionError::Protocol)?;
+                    let snap = provider.kb_query(
+                        device,
+                        month.as_deref(),
+                        date.as_deref(),
+                        query.as_deref(),
+                        archive_mode.as_deref(),
+                    )?;
+                    let scope_key = KbDeltaScopeKey {
+                        host_device_id: self.device_id,
+                        phone_device_id: device,
+                        month,
+                        date,
+                        query,
+                        archive_mode,
+                    };
+                    let delta = match kb_delta_cache().lock() {
+                        Ok(mut cache) => {
+                            cache.negotiate_delta(scope_key, known_etag.as_deref(), snap)
+                        }
+                        Err(_) => {
+                            let etag = snap.canonical_etag();
+                            crate::mobile_kb::MobileKbDeltaPayload::full(snap, etag, 1)
+                        }
+                    };
+                    self.send(
+                        &mut channel,
+                        session,
+                        SyncBody::MobileKbDeltaSnapshot {
+                            request_id,
+                            profile_id: delta.profile_id,
+                            as_of: now(),
+                            mode: delta.mode,
+                            etag: delta.etag,
+                            base_etag: delta.base_etag,
+                            cursor: delta.cursor,
+                            active_dates: delta.active_dates,
+                            upserted_nodes: delta.upserted_nodes,
+                            removed_node_ids: delta.removed_node_ids,
+                            upserted_edges: delta.upserted_edges,
+                            removed_edge_ids: delta.removed_edge_ids,
+                            upserted_timeline: delta.upserted_timeline,
+                            removed_timeline_ids: delta.removed_timeline_ids,
+                            archived_count: delta.archived_count,
+                            duplicate_suggestions_count: delta.duplicate_suggestions_count,
                         },
                     )?;
                     return Ok(());

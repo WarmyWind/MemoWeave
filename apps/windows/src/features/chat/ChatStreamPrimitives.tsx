@@ -9,6 +9,61 @@ import {
 import { ArrowDown, Plus, Upload } from 'lucide-react';
 import { ChatStarterGrid, ChatWelcomeHero } from './ChatWelcomeHero';
 
+export function computeStickyScrollAtBottom(
+  scrollHeight: number,
+  scrollTop: number,
+  clientHeight: number,
+  threshold = 48,
+): boolean {
+  return scrollHeight - scrollTop - clientHeight <= threshold;
+}
+
+export interface StickyScrollTransition {
+  following: boolean;
+  atLatest: boolean;
+  smoothJumping: boolean;
+  ignoredDuringSmoothJump: boolean;
+}
+
+export function resolveStickyScrollState(input: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+  lastScrollTop: number;
+  smoothJumping: boolean;
+  threshold?: number;
+}): StickyScrollTransition {
+  const threshold = input.threshold ?? 48;
+  const remaining = Math.max(0, input.scrollHeight - input.scrollTop - input.clientHeight);
+  const at = remaining <= threshold;
+  const scrolledUp = input.scrollTop < input.lastScrollTop - 2;
+  // Only detach on an upward scrollTop delta when genuinely away from the bottom (> 4px).
+  // When content shrinks while pinned at the bottom (e.g., Scheme 2A trace auto-collapse or
+  // switching to a shorter thread), Chromium clamps scrollTop downward while remaining <= 2px.
+  if (scrolledUp && remaining > 4) {
+    return {
+      following: false,
+      atLatest: false,
+      smoothJumping: false,
+      ignoredDuringSmoothJump: false,
+    };
+  }
+  if (input.smoothJumping && !at) {
+    return {
+      following: true,
+      atLatest: true,
+      smoothJumping: true,
+      ignoredDuringSmoothJump: true,
+    };
+  }
+  return {
+    following: at,
+    atLatest: at,
+    smoothJumping: at ? false : input.smoothJumping,
+    ignoredDuringSmoothJump: false,
+  };
+}
+
 export function useStickyAutoScroll(
   active: boolean,
   session: string | undefined,
@@ -17,12 +72,45 @@ export function useStickyAutoScroll(
 ) {
   const ref = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const smoothJumpingRef = useRef(false);
+  const smoothTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
   const previous = useRef(`${session}:${turn}`);
   const [atLatest, setAtLatest] = useState(true);
 
   const hasSelection = () => window.getSelection()?.isCollapsed === false;
+
+  const pinToBottom = (smooth = false) => {
+    const el = ref.current;
+    if (!el) return;
+    if (smoothTimerRef.current !== null) {
+      window.clearTimeout(smoothTimerRef.current);
+      smoothTimerRef.current = null;
+    }
+    const reduced =
+      typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (smooth && !reduced && typeof el.scrollTo === 'function') {
+      smoothJumpingRef.current = true;
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      smoothTimerRef.current = window.setTimeout(() => {
+        smoothJumpingRef.current = false;
+        smoothTimerRef.current = null;
+      }, 650);
+    } else {
+      smoothJumpingRef.current = false;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  };
+
+  useEffect(
+    () => () => {
+      if (smoothTimerRef.current !== null) window.clearTimeout(smoothTimerRef.current);
+    },
+    [],
+  );
 
   function jump() {
     const el = ref.current;
@@ -31,14 +119,28 @@ export function useStickyAutoScroll(
     if (sel?.anchorNode && el.contains(sel.anchorNode)) sel.removeAllRanges();
     following.current = true;
     setAtLatest(true);
-    el.scrollTop = el.scrollHeight;
+    pinToBottom(true);
   }
 
   function onScroll(event: UIEvent<HTMLDivElement>) {
     const el = event.currentTarget;
-    const at = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
-    following.current = at;
-    setAtLatest(at);
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
+    const next = resolveStickyScrollState({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      lastScrollTop: prevTop,
+      smoothJumping: smoothJumpingRef.current,
+    });
+    if (!next.smoothJumping && smoothTimerRef.current !== null) {
+      window.clearTimeout(smoothTimerRef.current);
+      smoothTimerRef.current = null;
+    }
+    smoothJumpingRef.current = next.smoothJumping;
+    if (next.ignoredDuringSmoothJump) return;
+    following.current = next.following;
+    setAtLatest(next.atLatest);
   }
 
   useLayoutEffect(() => {
@@ -49,8 +151,7 @@ export function useStickyAutoScroll(
       setAtLatest(true);
     }
     if (active && following.current && !hasSelection()) {
-      const el = ref.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      pinToBottom(false);
     }
   }, [active, session, turn, change]);
 
@@ -61,7 +162,7 @@ export function useStickyAutoScroll(
     if (!el || !inner || typeof ResizeObserver === 'undefined') return undefined;
     const ro = new ResizeObserver(() => {
       if (activeRef.current && following.current && !hasSelection()) {
-        el.scrollTop = el.scrollHeight;
+        pinToBottom(false);
       }
     });
     ro.observe(inner);
@@ -85,17 +186,27 @@ export function useStickyAutoScroll(
 
 export function ScrollToBottomPill({
   visible,
+  streaming = false,
   onJump,
 }: {
   visible: boolean;
+  streaming?: boolean;
   onJump: () => void;
 }) {
   if (!visible) return null;
   return (
-    <div className="scroll-latest-wrap">
-      <button type="button" className="builtin-latest" onClick={onJump} aria-label="回到底部最新消息">
+    <div className="scroll-latest-wrap" data-streaming={streaming ? 'true' : undefined}>
+      <button
+        type="button"
+        className="builtin-latest"
+        data-testid="scroll-to-bottom-pill"
+        data-streaming={streaming ? 'true' : undefined}
+        onClick={onJump}
+        aria-label={streaming ? '正在生成回答，点击回到底部查看最新内容' : '回到底部最新消息'}
+      >
+        {streaming && <span className="scroll-latest-live-dot" aria-hidden="true" />}
         <ArrowDown size={13} strokeWidth={2} aria-hidden="true" />
-        <span>回到最新</span>
+        <span>{streaming ? '正在生成 · 回到底部' : '回到底部'}</span>
       </button>
     </div>
   );

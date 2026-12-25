@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -37,6 +38,27 @@ import memoweave_mcp
 import pi_rpc
 import process_job
 from codex_appserver import ProtocolFailure
+
+
+def _readline_with_timeout(stream, timeout=15.0):
+    """Read one line from a pipe with an explicit timeout so a stuck child can never hang CI."""
+    box = []
+    err = []
+
+    def _read():
+        try:
+            box.append(stream.readline())
+        except Exception as exc:
+            err.append(exc)
+
+    t = threading.Thread(target=_read, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive():
+        raise TimeoutError(f'subprocess stdout readline timed out after {timeout}s')
+    if err:
+        raise err[0]
+    return box[0] if box else b''
 
 
 FAKE_PI_JS = r'''
@@ -360,9 +382,18 @@ class PiRpcTests(unittest.TestCase):
             try:
                 srv.start_thread(str(self.tmp), mode='read_only')
                 srv.start_turn('slow')
-                threading.Timer(0.25, lambda: flag.__setitem__('alive', False)).start()
+                def _cancel_after_prompt():
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        if any(e.get('event') == 'cmd' and e.get('cmd', {}).get('type') == 'prompt' for e in self._events()):
+                            break
+                        time.sleep(0.025)
+                    flag['alive'] = False
+                t_cancel = threading.Thread(target=_cancel_after_prompt, daemon=True)
+                t_cancel.start()
                 with self.assertRaises(ProtocolFailure) as ctx:
                     srv.wait_turn(timeout=10, expect_json=False)
+                t_cancel.join(timeout=2.0)
                 self.assertEqual(ctx.exception.code, 'cancelled_ack_interrupted')
             finally:
                 srv.close()
@@ -485,9 +516,16 @@ class HermesCliTests(unittest.TestCase):
             try:
                 srv.start_thread(str(self.tmp), mode='read_only')
                 srv.start_turn('slow')
-                threading.Timer(0.4, lambda: flag.__setitem__('alive', False)).start()
+                def _cancel_after_session_id():
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline and not srv.session_id:
+                        time.sleep(0.025)
+                    flag['alive'] = False
+                t_cancel = threading.Thread(target=_cancel_after_session_id, daemon=True)
+                t_cancel.start()
                 with self.assertRaises(ProtocolFailure) as ctx:
                     srv.wait_turn(timeout=10, expect_json=False)
+                t_cancel.join(timeout=2.0)
                 self.assertEqual(ctx.exception.code, 'cancelled_ack_interrupted')
             finally:
                 srv.close()
@@ -723,7 +761,7 @@ class McpAndHarnessWiringTests(unittest.TestCase):
                 {'jsonrpc': '2.0', 'id': 8, 'method': 'tools/call', 'params': {'name': 'unknown_tool', 'arguments': {}}},
             ]
             proc = subprocess.run(
-                [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py')],
+                [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py')],
                 input=('\n'.join(json.dumps(r, ensure_ascii=False) for r in reqs) + '\n').encode('utf8'),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=10, check=True,
             )
@@ -877,7 +915,7 @@ if 'acp' in args:
             real_jp = hermes_cli.JobProcess
             def wrap_jp(args, cwd, env, **kw):
                 e = dict(env); e['FAKE_HERMES_ACP_LOG'] = str(log_file)
-                return real_jp([sys.executable, '-X', 'utf8', '-u', str(script)] + list(args[1:]), cwd, e, **kw)
+                return real_jp([sys.executable, '-B', '-X', 'utf8', '-u', str(script)] + list(args[1:]), cwd, e, **kw)
             acts, deltas, approvals = [], [], []
             def on_appr(rid, method, summary, details):
                 approvals.append((rid, method, summary))
@@ -1044,14 +1082,14 @@ class PhaseIXHarnessTests(unittest.TestCase):
             proc.stdin.flush()
             evts = []
             while True:
-                raw = proc.stdout.readline()
+                raw = _readline_with_timeout(proc.stdout, timeout=20.0)
                 self.assertTrue(raw, 'bridge exited prematurely')
                 ev = json.loads(raw.decode('utf8'))
                 evts.append(ev)
                 if ev.get('event') == 'result':
                     return evts
         proc = subprocess.Popen(
-            [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'bridge.py'), '--persistent', '--idle-ttl', '30'],
+            [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'bridge.py'), '--persistent', '--idle-ttl', '30'],
             cwd=str(EXEC_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         try:
@@ -1331,7 +1369,7 @@ class Round45BridgeAndControlTests(unittest.TestCase):
                 {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'boom'}}},
             ]
             proc = subprocess.run(
-                [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py')],
+                [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py')],
                 input=('\n'.join(json.dumps(r, ensure_ascii=False) for r in reqs) + '\n').encode('utf8'),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=10, check=True,
             )
@@ -1374,7 +1412,7 @@ class Round45BridgeAndControlTests(unittest.TestCase):
                 {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'memoweave_search_memory', 'arguments': {'query': '星桥'}}},
             ]
             proc = subprocess.run(
-                [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py')],
+                [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py')],
                 input=('\n'.join(json.dumps(r, ensure_ascii=False) for r in reqs) + '\n').encode('utf8'),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=10, check=True,
             )
@@ -1388,14 +1426,14 @@ class Round45BridgeAndControlTests(unittest.TestCase):
             disc_file = Path(td) / 'local-mcp-bridge.json'
             env = {k: v for k, v in os.environ.items() if k not in ('MEMOWEAVE_RETRIEVAL_URL', 'MEMOWEAVE_RETRIEVAL_TOKEN', 'MEMOWEAVE_LOCAL_MCP_FILE')}
             proc = subprocess.Popen(
-                [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py'), '--local-instance', '--discovery-file', str(disc_file)],
+                [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'memoweave_mcp.py'), '--local-instance', '--discovery-file', str(disc_file)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
             )
 
             def rpc(msg):
                 proc.stdin.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf8'))
                 proc.stdin.flush()
-                line = proc.stdout.readline()
+                line = _readline_with_timeout(proc.stdout, timeout=15.0)
                 self.assertTrue(line, 'memoweave_mcp.py exited unexpectedly')
                 return json.loads(line.decode('utf8'))
 
@@ -1668,8 +1706,8 @@ class Round45BridgeAndControlTests(unittest.TestCase):
         class _FakeAgyProc:
             def __init__(self, args, cwd, env, **_kw):
                 agy_spawned_args.append(list(args))
-                self.stdout = mock.Mock(readline=lambda *_a: b'')
-                self.stderr = mock.Mock(readline=lambda *_a: b'')
+                self.stdout = mock.Mock(readline=lambda *_a: b'', read=lambda *_a: b'')
+                self.stderr = mock.Mock(readline=lambda *_a: b'', read=lambda *_a: b'')
                 self.stdin = mock.Mock()
                 self.pid = 0
 
@@ -1859,7 +1897,7 @@ class Round45BridgeAndControlTests(unittest.TestCase):
             env_w['PYTHONUTF8'] = '1'
             env_w['MEMOWEAVE_NODE_EXE'] = pi_rpc._find_node_executable()
             proc_w = subprocess.Popen(
-                [sys.executable, '-X', 'utf8', '-u', str(EXEC_DIR / 'bridge.py'), '--persistent', '--idle-ttl', '30'],
+                [sys.executable, '-B', '-X', 'utf8', '-u', str(EXEC_DIR / 'bridge.py'), '--persistent', '--idle-ttl', '30'],
                 cwd=str(EXEC_DIR), env=env_w, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             try:
@@ -1876,7 +1914,7 @@ class Round45BridgeAndControlTests(unittest.TestCase):
                     proc_w.stdin.write((json.dumps(turn_req) + '\n').encode('utf8'))
                     proc_w.stdin.flush()
                     while True:
-                        raw_ev = proc_w.stdout.readline()
+                        raw_ev = _readline_with_timeout(proc_w.stdout, timeout=20.0)
                         self.assertTrue(raw_ev, 'persistent bridge exited early')
                         ev = json.loads(raw_ev.decode('utf8'))
                         if ev.get('event') == 'result':
@@ -2085,8 +2123,8 @@ class P2SecurityHardeningTests(unittest.TestCase):
         class _FakeProc:
             def __init__(self, args, cwd, env, **_kw):
                 codex_captured.append((list(args), dict(env)))
-                self.stdout = mock.Mock(readline=lambda *_a: b'')
-                self.stderr = mock.Mock(readline=lambda *_a: b'')
+                self.stdout = mock.Mock(readline=lambda *_a: b'', read=lambda *_a: b'')
+                self.stderr = mock.Mock(readline=lambda *_a: b'', read=lambda *_a: b'')
                 self.stdin = mock.Mock()
                 self.pid = 0
 
@@ -2192,6 +2230,8 @@ for raw in iter(sys.stdin.readline, ''):
         send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}})
     elif m == 'session/new':
         send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'ro-plan-fail-1'}})
+    elif m == 'session/set_config_option':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})
     elif m == 'session/set_mode':
         send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'plan mode unsupported'}})
 '''
@@ -2227,6 +2267,231 @@ for raw in iter(sys.stdin.readline, ''):
             mode_calls = [e['params']['modeId'] for e in evs if e.get('rpc') == 'session/set_mode']
             self.assertEqual(mode_calls, ['plan'], f'read_only must NEVER fall back to default: {mode_calls}')
             self.assertFalse(any(e.get('rpc') == 'session/prompt' for e in evs))
+
+
+class NextGenPlatformTests(unittest.TestCase):
+    def test_scheme2a_chinese_tool_summaries_across_all_four_harnesses(self):
+        # 1. Codex AppServer mcpToolCall summary covers all 10 domain tools & actions
+        s_codex = codex_appserver._summarize_tool_item(
+            {
+                'id': 'c1',
+                'type': 'mcpToolCall',
+                'tool': 'memoweave_kb_query',
+                'arguments': {'action': 'list_open_commitments', 'query': '星桥'},
+                'result': {'ok': True, 'result': {'commitments': [{'title': '提交评审稿'}, {'title': '核对接口'}]}},
+            },
+            'completed',
+        )
+        self.assertIn('查看未完成待办', s_codex['summary'])
+        self.assertIn('星桥', s_codex['summary'])
+        self.assertIn('命中 2 项待办', s_codex['summary'])
+
+        # 2. AGY ACP summary covers UI preferences, neighborhood, and preserves input head on update
+        s_agy_start = agy_acp._summarize_acp_tool_call(
+            {
+                'toolCallId': 'a1',
+                'name': 'memoweave_kb/memoweave_ui_preferences',
+                'rawInput': {'action': 'set', 'font_size_px': 18, 'mode': 'dark'},
+                'status': 'in_progress',
+            }
+        )
+        self.assertIn('界面偏好设置', s_agy_start['summary'])
+        self.assertIn('字体 18px', s_agy_start['summary'])
+        self.assertIn('深色模式', s_agy_start['summary'])
+        s_agy_done = agy_acp._summarize_acp_tool_call(
+            {
+                'toolCallId': 'a1',
+                'name': 'memoweave_kb/memoweave_ui_preferences',
+                'rawOutput': {'ok': True, 'result': {'current': {'font_size_px': 18}}},
+                'status': 'completed',
+            },
+            prev_summary=s_agy_start['summary'],
+        )
+        self.assertIn('字体 18px', s_agy_done['summary'])
+        self.assertIn('已生效（字体 18px）', s_agy_done['summary'])
+
+        # 3. Pi RPC & Hermes summaries cover quick_capture_note and approval_required cleanly
+        s_pi = pi_rpc._summarize_pi_tool('p1', 'memoweave_kb_manage', {'action': 'quick_capture_note', 'title': '决策纪要'}, 'running')
+        self.assertIn('快速记录笔记', s_pi['summary'])
+        self.assertIn('决策纪要', s_pi['summary'])
+        s_hm = hermes_cli._summarize_hermes_tool('h1', 'memoweave_export_knowledge', {'query_or_project': '玄武项目'}, 'completed')
+        self.assertIn('导出知识档案', s_hm['summary'])
+        self.assertIn('玄武项目', s_hm['summary'])
+
+        # 4. Secret redaction inside summaries
+        s_sec = codex_appserver.summarize_memoweave_tool_call(
+            'memoweave_kb_query',
+            {'action': 'search_memory', 'query': 'Bearer ya29.secretvalue123456'},
+            {'approval_required': True},
+        )
+        self.assertNotIn('ya29.', s_sec)
+        self.assertIn('[REDACTED]', s_sec)
+        self.assertIn('需在织记中确认', s_sec)
+
+    def test_mcp_resources_list_read_and_structured_rate_limit_scope_errors(self):
+        class _RichBridgeHandler(http.server.BaseHTTPRequestHandler):
+            token = 'c' * 64
+            mode = 'ok'
+
+            def log_message(self, *_args):
+                pass
+
+            def _reply(self, code, payload):
+                raw = json.dumps(payload, ensure_ascii=False).encode('utf8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == '/v1/health':
+                    if self.__class__.mode == 'no_health':
+                        self._reply(404, {'error': 'not_found'})
+                    else:
+                        self._reply(200, {'ok': True, 'tool_count': 10, 'calls_remaining': 7, 'memory_scope_authorized': True})
+                    return
+                if self.path == '/v1/tools/list':
+                    self._reply(200, {'schema_version': 1, 'tools': _R45_MOCK_TOOLS})
+                    return
+                self._reply(404, {'error': 'not_found'})
+
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length') or '0')
+                body = json.loads(self.rfile.read(n).decode('utf8')) if n > 0 else {}
+                if self.__class__.mode == 'rate_limited':
+                    self._reply(429, {'error': 'call_limit_exceeded', 'calls_remaining': 0})
+                    return
+                if self.__class__.mode == 'scope_denied':
+                    self._reply(403, {'error': 'memory_scope_not_authorized'})
+                    return
+                args = body.get('arguments') or {}
+                act = args.get('action')
+                if act == 'list_open_commitments':
+                    self._reply(200, {
+                        'ok': True,
+                        'result': {
+                            'current_date': '2026-12-25',
+                            'total_matched': 1,
+                            'overdue_count': 1,
+                            'commitments': [{'id': 'c1', 'title': '交付方案终稿', 'occurred_date': '2026-12-20', 'overdue': True, 'todo_status': 'open'}],
+                        },
+                        'error': None,
+                        'approval_required': False,
+                    })
+                    return
+                if act == 'get_daily_digest':
+                    self._reply(200, {
+                        'ok': True,
+                        'result': {
+                            'current_date': '2026-12-25',
+                            'date_from': '2026-12-25',
+                            'date_to': '2026-12-25',
+                            'stats': {'timeline_count': 3, 'active_node_count': 2, 'open_commitment_count': 1, 'voice_bookmark_count': 1},
+                        },
+                        'error': None,
+                        'approval_required': False,
+                    })
+                    return
+                self._reply(200, {'ok': True, 'result': {'tool': body.get('name'), 'action': act}, 'error': None, 'approval_required': False})
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _RichBridgeHandler)
+        srv.daemon_threads = True
+        url = f'http://127.0.0.1:{srv.server_address[1]}'
+        t = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        t.start()
+        try:
+            with mock.patch.dict(os.environ, {'MEMOWEAVE_RETRIEVAL_URL': url, 'MEMOWEAVE_RETRIEVAL_TOKEN': _RichBridgeHandler.token}):
+                # 1. initialize advertises resources capability & resources/list exposes 4 URIs
+                init_r = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05'}})
+                self.assertIn('resources', init_r['result']['capabilities'])
+                r_list = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 2, 'method': 'resources/list'})
+                uris = [r['uri'] for r in r_list['result']['resources']]
+                self.assertEqual(uris, [
+                    'memoweave://status/bridge',
+                    'memoweave://kb/health',
+                    'memoweave://kb/open-commitments',
+                    'memoweave://kb/daily-digest',
+                ])
+
+                # 2. resources/read bridge health & open commitments & daily digest
+                r_health = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 3, 'method': 'resources/read', 'params': {'uri': 'memoweave://status/bridge'}})
+                h_body = json.loads(r_health['result']['contents'][0]['text'])
+                self.assertTrue(h_body['ok'])
+                self.assertEqual(h_body['calls_remaining'], 7)
+
+                r_comm = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 4, 'method': 'resources/read', 'params': {'uri': 'memoweave://kb/open-commitments'}})
+                c_body = json.loads(r_comm['result']['contents'][0]['text'])
+                self.assertEqual(c_body['result']['overdue_count'], 1)
+
+                r_unknown = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 5, 'method': 'resources/read', 'params': {'uri': 'memoweave://unknown/x'}})
+                self.assertEqual(r_unknown['error']['code'], -32002)
+
+                # 3. Temporal text block enriches commitments & daily digest
+                r_call_comm = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 6, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'list_open_commitments'}}})
+                self.assertEqual(len(r_call_comm['result']['content']), 2)
+                self.assertIn('交付方案终稿', r_call_comm['result']['content'][1]['text'])
+                self.assertIn('已逾期', r_call_comm['result']['content'][1]['text'])
+
+                r_call_dig = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'get_daily_digest'}}})
+                self.assertIn('工作摘要（2026-12-25~2026-12-25）', r_call_dig['result']['content'][1]['text'])
+
+                # 4. Graceful /v1/health 404 fallback
+                _RichBridgeHandler.mode = 'no_health'
+                r_h_fb = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 8, 'method': 'resources/read', 'params': {'uri': 'memoweave://status/bridge'}})
+                fb_body = json.loads(r_h_fb['result']['contents'][0]['text'])
+                self.assertEqual(fb_body['result']['action'], 'get_local_mcp_status')
+
+                # 5. Structured 429 rate-limit & 403 scope diagnostics
+                _RichBridgeHandler.mode = 'rate_limited'
+                r_429 = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'health_report'}}})
+                self.assertTrue(r_429['result']['isError'])
+                b_429 = json.loads(r_429['result']['content'][0]['text'])
+                self.assertFalse(b_429['retryable'])
+                self.assertEqual(b_429['error']['code'], 'call_limit_exceeded')
+                self.assertIn('上限', b_429['error']['message'])
+
+                _RichBridgeHandler.mode = 'scope_denied'
+                r_403 = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call', 'params': {'name': 'memoweave_kb_query', 'arguments': {'action': 'health_report'}}})
+                self.assertTrue(r_403['result']['isError'])
+                b_403 = json.loads(r_403['result']['content'][0]['text'])
+                self.assertFalse(b_403['retryable'])
+                self.assertEqual(b_403['error']['code'], 'memory_scope_not_authorized')
+                self.assertIn('未授权', b_403['error']['message'])
+
+                # 6. memoweave_kb_cli strict loopback guard + new Second Brain subcommands
+                self.assertFalse(memoweave_kb_cli._is_valid_loopback_url('http://127.0.0.1:80@evil.example'))
+                self.assertTrue(memoweave_kb_cli._is_valid_loopback_url('http://127.0.0.1:41234'))
+                _RichBridgeHandler.mode = 'ok'
+                cli_out, cli_code = memoweave_kb_cli._post('/v1/tools/call', {'name': 'memoweave_kb_query', 'arguments': {'action': 'list_open_commitments'}})
+                self.assertEqual(cli_code, 0)
+                self.assertEqual(cli_out['result']['overdue_count'], 1)
+
+                # 7. pi_memoweave_ext.mjs formats 429 & 403 structured Chinese guidance under Node 22
+                node_exe = pi_rpc._find_node_executable()
+                ext_uri = (EXEC_DIR / 'pi_memoweave_ext.mjs').resolve().as_uri()
+                _RichBridgeHandler.mode = 'rate_limited'
+                env_n = dict(os.environ)
+                env_n['MEMOWEAVE_RETRIEVAL_URL'] = url
+                env_n['MEMOWEAVE_RETRIEVAL_TOKEN'] = _RichBridgeHandler.token
+                script_429 = (
+                    f"import ext from {json.dumps(ext_uri)};"
+                    "const tools=[]; const hooks={};"
+                    "const pi={registerTool:(t)=>tools.push(t), on:(e,fn)=>{hooks[e]=fn;}, getActiveTools:()=>[], setActiveTools:()=>{}};"
+                    "await ext(pi); await hooks.session_start();"
+                    "const kb = tools.find(t => t.name === 'memoweave_kb_query');"
+                    "const res = await kb.execute('tc429', {action:'health_report'}, new AbortController().signal);"
+                    "console.log(JSON.stringify({isError: !!res.isError, body: JSON.parse(res.content[0].text)}));"
+                )
+                p_node = subprocess.run([node_exe, '--input-type=module', '-e', script_429], capture_output=True, text=True, encoding='utf8', env=env_n, timeout=15, check=True)
+                d_429 = json.loads(p_node.stdout.strip())
+                self.assertTrue(d_429['isError'])
+                self.assertFalse(d_429['body']['retryable'])
+                self.assertEqual(d_429['body']['error']['code'], 'call_limit_exceeded')
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == '__main__':

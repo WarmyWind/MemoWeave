@@ -85,6 +85,53 @@ impl KbStore {
             .map_err(|_| kb_err())
     }
 
+    /// Indexed time-range query for active non-tombstone timeline entries in `[start_ms, end_ms)`.
+    pub fn list_timeline_entries_in_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        source_type: Option<&str>,
+    ) -> Result<Vec<StoredTimelineEntry>, UiError> {
+        self.reader
+            .query(|db| match source_type {
+                Some(st) => db.query_map(
+                    "SELECT id,entry_type,source_type,title,body,occurred_date,occurred_time,occurred_ms,tags_json,project_id,person_ids_json,todo_status,source_ref_json,source_label,dedupe_key,created_ms,updated_ms,deleted
+                     FROM kbg_timeline_entries
+                     WHERE deleted=0 AND source_type=?1 AND occurred_ms>=?2 AND occurred_ms<?3 AND entry_type!='tombstone'
+                     ORDER BY occurred_ms DESC",
+                    rusqlite::params![st, start_ms, end_ms],
+                    Self::map_timeline_row,
+                ),
+                None => db.query_map(
+                    "SELECT id,entry_type,source_type,title,body,occurred_date,occurred_time,occurred_ms,tags_json,project_id,person_ids_json,todo_status,source_ref_json,source_label,dedupe_key,created_ms,updated_ms,deleted
+                     FROM kbg_timeline_entries
+                     WHERE deleted=0 AND occurred_ms>=?1 AND occurred_ms<?2 AND entry_type!='tombstone'
+                     ORDER BY occurred_ms DESC",
+                    rusqlite::params![start_ms, end_ms],
+                    Self::map_timeline_row,
+                ),
+            })
+            .map_err(|_| kb_err())
+    }
+
+    pub fn list_deleted_timeline_ids(&self) -> Result<BTreeSet<EntityId>, UiError> {
+        let raw = self
+            .reader
+            .query(|db| {
+                db.query_map(
+                    "SELECT id FROM kbg_timeline_entries WHERE deleted=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .map_err(|_| kb_err())?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|s| uuid::Uuid::parse_str(&s).ok())
+            .filter_map(|u| EntityId::try_from(u).ok())
+            .collect())
+    }
+
     fn map_timeline_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTimelineEntry> {
         let raw_id: String = r.get(0)?;
         let id = uuid::Uuid::parse_str(&raw_id)
@@ -421,12 +468,7 @@ impl NativeTimelineSource for CompositeNativeTimelineSource {
     ) -> Result<Vec<WorkTimelineItem>, TimelineError> {
         let mut items = self.imports.range(range, state)?;
         let archives = self.kb.list_archives().unwrap_or_default();
-        let all_kb = self.kb.list_timeline_entries(true).unwrap_or_default();
-        let hidden_ids: BTreeSet<EntityId> = all_kb
-            .iter()
-            .filter(|e| e.deleted)
-            .map(|e| e.id)
-            .collect();
+        let hidden_ids = self.kb.list_deleted_timeline_ids().unwrap_or_default();
         items.retain(|it| {
             !hidden_ids.contains(&it.id)
                 && !archives
@@ -435,20 +477,19 @@ impl NativeTimelineSource for CompositeNativeTimelineSource {
         });
         let start_ms = range.start.utc.timestamp_millis();
         let end_ms = range.end.utc.timestamp_millis();
-        for entry in all_kb {
-            if entry.deleted || entry.entry_type == "tombstone" {
-                continue;
-            }
+        let in_range = self
+            .kb
+            .list_timeline_entries_in_range(start_ms, end_ms, None)
+            .unwrap_or_default();
+        for entry in in_range {
             if archives
                 .get(&("timeline".into(), entry.id.to_string()))
                 .is_some_and(|a| a.archived)
             {
                 continue;
             }
-            if entry.occurred_ms >= start_ms && entry.occurred_ms < end_ms {
-                if let Some(proj) = KbStore::timeline_projection(&entry) {
-                    items.push(proj);
-                }
+            if let Some(proj) = KbStore::timeline_projection(&entry) {
+                items.push(proj);
             }
         }
         Ok(items)

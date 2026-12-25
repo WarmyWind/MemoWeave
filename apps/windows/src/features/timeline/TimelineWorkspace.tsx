@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  Archive, ArchiveRestore, Calendar, CheckSquare, ChevronDown, Clock, Edit3, FileText, Flag,
+  Archive, ArchiveRestore, Calendar, CheckCircle2, CheckSquare, ChevronDown, Clock, Edit3, FileText, Flag,
   FolderKanban, FolderPlus, Image as ImageIcon, MessageSquareQuote, Mic, Monitor, Plus, Scale,
   Search, Share2, SlidersHorizontal, Smartphone, Sparkles, Square, StickyNote, Trash2, Users, X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   kbArchiveItems,
+  kbCreateTimelineEntry,
   kbDeleteTimelineEntry,
   kbQueryTimeline,
   kbRestoreTimelineEntry,
@@ -25,8 +26,25 @@ import { AudioAttributionBanner } from '../chat/AudioAttributionCard';
 import { EventDataControl } from '../events/EventDataControl';
 import { EventReader } from '../events/EventReader';
 import { stripLegacyVisualSummary, stripMarkdownToPlain } from '../events/visualText';
+import { formatLocalIsoDate } from '../search/commandPaletteHelpers';
 import { KbTimelineEntryModal } from './KbTimelineEntryModal';
+import { DailyPulseStrip } from './DailyPulseStrip';
+import {
+  computeDesktopDailyPulse,
+  filterEntriesByPulseFocus,
+  MODALITY_LABEL_BY_KIND,
+  type DailyPulseModalityKind,
+} from './dailyPulseHelpers';
 import { PostMeetingSummariesBanner } from './PostMeetingSummariesBanner';
+import {
+  buildOptimisticTimelineEntry,
+  parseQuickCaptureDraft,
+  QUICK_CAPTURE_KINDS,
+  reconcileOptimisticEntry,
+  stepTimelineSelection,
+  toggleEntryTodoOptimistically,
+  type QuickCaptureKind,
+} from './timelineQuickCaptureHelpers';
 import { WorkBriefingsBanner } from './WorkBriefingsBanner';
 import './timeline-kb.css';
 
@@ -80,7 +98,7 @@ function isKbManagedNativeSource(sourceLabel: string): boolean {
 }
 
 function toSyntheticItem(entry: KbTimelineEntry): Item {
-  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(entry.occurred_date) ? entry.occurred_date : new Date().toISOString().slice(0, 10);
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(entry.occurred_date) ? entry.occurred_date : formatLocalIsoDate();
   const safeTime = /^\d{2}:\d{2}/.test(entry.occurred_time) ? entry.occurred_time.slice(0, 5) : '09:00';
   return {
     id: entry.id,
@@ -223,6 +241,15 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   const [queryText, setQueryText] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [allDatesMode, setAllDatesMode] = useState(false);
+  const [todoFocusOnly, setTodoFocusOnly] = useState(false);
+  const [modalityFocus, setModalityFocus] = useState<DailyPulseModalityKind | null>(null);
+  const [pulseCollapsed, setPulseCollapsed] = useState(() => {
+    try {
+      return window.sessionStorage.getItem('mw.dailyPulseCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [selectedId, setSelectedId] = useState<string | null>(targetEventId);
   const [localRev, setLocalRev] = useState(0);
 
@@ -233,9 +260,14 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [suppressedNativeIds, setSuppressedNativeIds] = useState<Set<string>>(() => new Set());
+  const [optimisticEntries, setOptimisticEntries] = useState<KbTimelineEntry[]>([]);
+  const [quickKind, setQuickKind] = useState<QuickCaptureKind>('note');
+  const [quickText, setQuickText] = useState('');
+  const [quickBusy, setQuickBusy] = useState(false);
 
   const gen = useRef(0);
   const eventListRef = useRef<HTMLDivElement>(null);
+  const quickInputRef = useRef<HTMLInputElement>(null);
   const triggerReload = useCallback(() => setLocalRev(n => n + 1), []);
 
   useEffect(() => {
@@ -250,6 +282,23 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   useEffect(() => {
     setDeleteDialogEntry(null);
   }, [selectedId, date]);
+
+  useEffect(() => {
+    setModalityFocus(null);
+  }, [date]);
+
+  useEffect(() => {
+    if (!deleteDialogEntry) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDeleteDialogEntry(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [deleteDialogEntry, busy]);
 
   const effectiveAllDates =
     allDatesMode || archiveMode !== 'active' || debouncedQuery.length > 0 || Boolean(projectFilter) || Boolean(personFilter);
@@ -307,6 +356,16 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
         : rawKb;
     const seen = new Set(kbList.map(i => i.id));
     const merged = [...kbList];
+    // Include pending optimistic quick-capture entries for instant 0ms feedback
+    if (archiveMode !== 'archived' && !projectFilter && !personFilter) {
+      for (const opt of optimisticEntries) {
+        if (seen.has(opt.id)) continue;
+        if (!effectiveAllDates && date && opt.occurred_date !== date) continue;
+        if (sourceFilter !== 'all' && sourceFilter !== 'manual') continue;
+        merged.push(opt);
+        seen.add(opt.id);
+      }
+    }
     // Include live native items for the selected date when in active & unfiltered/matching mode
     if (!effectiveAllDates && archiveMode === 'active' && !projectFilter && !personFilter && !debouncedQuery) {
       for (const item of nativeItems) {
@@ -326,21 +385,97 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     return merged.sort((a, b) =>
       b.occurred_date.localeCompare(a.occurred_date) || b.occurred_time.localeCompare(a.occurred_time),
     );
-  }, [snapshot, nativeItems, suppressedNativeIds, effectiveAllDates, archiveMode, projectFilter, personFilter, debouncedQuery, sourceFilter, date]);
+  }, [snapshot, optimisticEntries, nativeItems, suppressedNativeIds, effectiveAllDates, archiveMode, projectFilter, personFilter, debouncedQuery, sourceFilter, date]);
+
+  const personLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of snapshot?.people ?? []) {
+      if (p.label && !p.label.startsWith('entity:') && !p.label.startsWith('person-mention:')) {
+        map.set(p.id, p.label);
+      }
+    }
+    return map;
+  }, [snapshot?.people]);
+
+  const dailyPulse = useMemo(
+    () =>
+      computeDesktopDailyPulse({
+        entries,
+        date,
+        today,
+        allDatesMode: effectiveAllDates,
+        archiveMode,
+        personLabelById,
+      }),
+    [entries, date, today, effectiveAllDates, archiveMode, personLabelById],
+  );
 
   useEffect(() => {
-    if (!entries.length) {
+    if (!loading && modalityFocus && entries.length > 0 && !dailyPulse.modalities.some(m => m.kind === modalityFocus)) {
+      setModalityFocus(null);
+    }
+  }, [loading, modalityFocus, entries.length, dailyPulse.modalities]);
+
+  const visibleEntries = useMemo(
+    () => filterEntriesByPulseFocus(entries, { todoFocusOnly, modalityFocus }),
+    [entries, todoFocusOnly, modalityFocus],
+  );
+
+  const handleTogglePulseCollapse = useCallback(() => {
+    setPulseCollapsed(prev => {
+      const next = !prev;
+      try {
+        window.sessionStorage.setItem('mw.dailyPulseCollapsed', next ? '1' : '0');
+      } catch {
+        // non-fatal
+      }
+      return next;
+    });
+  }, []);
+
+  // Smooth keyboard browsing in Timeline: ArrowUp/Down (or J/K) steps records, N focuses quick-capture
+  useEffect(() => {
+    if (!memoryReady || entryModalOpen || deleteDialogEntry) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      const lower = e.key.toLowerCase();
+      if (lower === 'n') {
+        e.preventDefault();
+        quickInputRef.current?.focus();
+        return;
+      }
+      if (!visibleEntries.length) return;
+      if (e.key === 'ArrowDown' || lower === 'j') {
+        e.preventDefault();
+        setSelectedId(cur => stepTimelineSelection(visibleEntries, cur, 'next'));
+      } else if (e.key === 'ArrowUp' || lower === 'k') {
+        e.preventDefault();
+        setSelectedId(cur => stepTimelineSelection(visibleEntries, cur, 'prev'));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [memoryReady, entryModalOpen, deleteDialogEntry, visibleEntries]);
+
+  useEffect(() => {
+    if (!visibleEntries.length) {
       setSelectedId(null);
       return;
     }
     setSelectedId(prev => {
-      if (targetEventId && entries.some(e => e.id === targetEventId)) return targetEventId;
-      if (prev && entries.some(e => e.id === prev)) return prev;
-      return entries[0].id;
+      if (targetEventId && visibleEntries.some(e => e.id === targetEventId)) return targetEventId;
+      if (prev && visibleEntries.some(e => e.id === prev)) return prev;
+      return visibleEntries[0].id;
     });
-  }, [entries, targetEventId]);
+  }, [visibleEntries, targetEventId]);
 
-  const selectedEntry = useMemo(() => entries.find(e => e.id === selectedId) ?? null, [entries, selectedId]);
+  const selectedEntry = useMemo(
+    () => visibleEntries.find(e => e.id === selectedId) ?? null,
+    [visibleEntries, selectedId],
+  );
   // Always keep clean selectedEntry.title & selectedEntry.body (never letting truncated nativeItems overwrite title!)
   const selectedItem = useMemo(() => {
     if (!selectedEntry) return null;
@@ -357,16 +492,6 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     } : synth;
   }, [selectedEntry, nativeItems]);
 
-  const personLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of snapshot?.people ?? []) {
-      if (p.label && !p.label.startsWith('entity:') && !p.label.startsWith('person-mention:')) {
-        map.set(p.id, p.label);
-      }
-    }
-    return map;
-  }, [snapshot?.people]);
-
   const recentActiveDate = useMemo(() => {
     const dates = (snapshot?.active_dates ?? []).filter(d => d !== date && (!today || d <= today)).sort((a, b) => b.localeCompare(a));
     return dates[0] ?? null;
@@ -380,6 +505,8 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
       toast.success(res.summary || `已智能梳理生成摘要「${res.digest_entry.title}」`);
       setArchiveMode('active');
       setSourceFilter('all');
+      setTodoFocusOnly(false);
+      setModalityFocus(null);
       triggerReload();
       setSelectedId(res.digest_entry.id);
       if (res.digest_entry.occurred_date && res.digest_entry.occurred_date !== date && !effectiveAllDates) {
@@ -392,15 +519,75 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     }
   }
 
+  async function handleQuickCaptureSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!memoryReady || quickBusy) return;
+    const draft = parseQuickCaptureDraft(quickText, quickKind);
+    if (!draft) return;
+    const now = new Date();
+    const occurredDate = date || today || formatLocalIsoDate(now);
+    const occurredTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const optimistic = buildOptimisticTimelineEntry(draft, occurredDate, occurredTime);
+    if (sourceFilter !== 'all' && sourceFilter !== 'manual') {
+      setSourceFilter('all');
+    }
+    if (modalityFocus && modalityFocus !== 'note') {
+      setModalityFocus(null);
+    }
+    if (todoFocusOnly && draft.entryType !== 'todo') {
+      setTodoFocusOnly(false);
+    }
+    setQuickBusy(true);
+    setQuickText('');
+    setOptimisticEntries(prev => [optimistic, ...prev]);
+    setSelectedId(optimistic.id);
+    try {
+      const saved = await kbCreateTimelineEntry({
+        entry_type: draft.entryType,
+        title: draft.title,
+        body: '',
+        occurred_date: occurredDate,
+        occurred_time: occurredTime,
+        tags: draft.tags,
+        project_id: null,
+        person_ids: [],
+        todo_status: draft.entryType === 'todo' ? 'open' : null,
+      });
+      setOptimisticEntries(prev => reconcileOptimisticEntry(prev, optimistic.id, null));
+      setSnapshot(prev => (prev ? { ...prev, items: [saved, ...prev.items.filter(i => i.id !== saved.id)] } : prev));
+      setSelectedId(saved.id);
+      toast.success(`已记录「${saved.title}」`);
+      triggerReload();
+    } catch (err) {
+      setOptimisticEntries(prev => reconcileOptimisticEntry(prev, optimistic.id, null));
+      setQuickText(quickText);
+      toast.error(err instanceof Error ? err.message : '快速记录保存失败');
+    } finally {
+      setQuickBusy(false);
+    }
+  }
+
   async function handleToggleTodo(entry: KbTimelineEntry) {
-    if (busy) return;
-    const nextStatus = entry.todo_status === 'done' ? 'open' : 'done';
+    if (busy || entry.id.startsWith('optimistic:')) return;
+    const previousStatus = entry.todo_status;
+    const nextStatus = previousStatus === 'done' ? 'open' : 'done';
     setBusy(true);
+    setSnapshot(prev => {
+      if (!prev) return prev;
+      return { ...prev, items: toggleEntryTodoOptimistically(prev.items, entry.id).next };
+    });
     try {
       await kbUpdateTimelineEntry({ entry_id: entry.id, todo_status: nextStatus });
       toast.success(nextStatus === 'done' ? '待办已标记完成' : '待办已重新打开');
       triggerReload();
     } catch (err) {
+      setSnapshot(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          items: prev.items.map(i => (i.id === entry.id ? { ...i, todo_status: previousStatus } : i)),
+        };
+      });
       toast.error(err instanceof Error ? err.message : '更新待办状态失败');
     } finally {
       setBusy(false);
@@ -504,7 +691,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   }
 
   const hasFilters =
-    sourceFilter !== 'all' || archiveMode !== 'active' || Boolean(projectFilter) || Boolean(personFilter) || debouncedQuery.length > 0;
+    todoFocusOnly || Boolean(modalityFocus) || sourceFilter !== 'all' || archiveMode !== 'active' || Boolean(projectFilter) || Boolean(personFilter) || debouncedQuery.length > 0;
 
   if (!memoryReady) {
     return (
@@ -539,7 +726,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
         <div className="tl-subbar-row">
           <div className="tl-source-chips" role="group" aria-label="来源筛选">
             {SOURCE_FILTERS.map(sf => (
-              <button key={sf.id} type="button" className="tl-chip-btn" aria-pressed={sourceFilter === sf.id} onClick={() => setSourceFilter(sf.id)}>
+              <button key={sf.id} type="button" className="tl-chip-btn" aria-pressed={sourceFilter === sf.id} onClick={() => { setSourceFilter(sf.id); setModalityFocus(null); }}>
                 {sf.label}
               </button>
             ))}
@@ -554,6 +741,13 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
                 placeholder="筛选标题或标签…"
                 value={queryText}
                 onChange={e => setQueryText(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Escape' && queryText && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setQueryText('');
+                  }
+                }}
               />
               {queryText && <button type="button" aria-label="清空筛选" onClick={() => setQueryText('')}>×</button>}
             </div>
@@ -594,7 +788,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
                       type="button"
                       aria-pressed={archiveMode === 'archived'}
                       title={snapshot && isScoped && snapshot.total_archived !== archivedTabCount ? `当前筛选 ${archivedTabCount} 条（全部日期共 ${snapshot.total_archived} 条）` : undefined}
-                      onClick={() => setArchiveMode('archived')}
+                      onClick={() => { setArchiveMode('archived'); setTodoFocusOnly(false); setModalityFocus(null); }}
                     >
                       已归档{archivedTabCount !== null ? ` (${archivedTabCount})` : ''}
                     </button>
@@ -688,29 +882,131 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
         onMaterialized={triggerReload}
       />
 
-      {entries.length === 0 ? (
+      <DailyPulseStrip
+        pulse={dailyPulse}
+        collapsed={pulseCollapsed}
+        todoFocusOnly={todoFocusOnly}
+        modalityFocus={modalityFocus}
+        busy={busy}
+        onToggleCollapse={handleTogglePulseCollapse}
+        onToggleTodoFocus={() => {
+          setModalityFocus(null);
+          setTodoFocusOnly(prev => !prev);
+        }}
+        onSelectModalityFocus={nextModality => {
+          setTodoFocusOnly(false);
+          setModalityFocus(nextModality);
+        }}
+        onToggleTodo={entry => void handleToggleTodo(entry)}
+        onSelectEntry={entryId => {
+          setSelectedId(entryId);
+        }}
+        onOpenGraphNode={onOpenGraphNode}
+      />
+
+      {visibleEntries.length === 0 ? (
+        loading || nativePending ? (
+          <div className="timeline-body" data-testid="tl-loading-skeleton" aria-busy="true" aria-label="正在加载工作记录">
+            <div className="event-list">
+              <div className="tl-skeleton-list">
+                <div className="tl-skeleton-card" />
+                <div className="tl-skeleton-card is-mid" />
+                <div className="tl-skeleton-card" />
+                <div className="tl-skeleton-card is-short" />
+              </div>
+            </div>
+            <article className="reading">
+              <div className="reading-inner">
+                <div className="tl-skeleton-detail">
+                  <div className="tl-skeleton-line is-title" />
+                  <div className="tl-skeleton-line" />
+                  <div className="tl-skeleton-line is-med" />
+                  <div className="tl-skeleton-line is-short" />
+                </div>
+              </div>
+            </article>
+          </div>
+        ) : todoFocusOnly ? (
+        <div className="tl-empty-hero">
+          <div className="tl-empty-hero-card is-celebrate" data-testid="tl-todo-cleared-hero">
+            <div className="tl-empty-hero-icon is-positive" aria-hidden="true"><CheckCircle2 size={24} strokeWidth={1.75} /></div>
+            <h2>{dailyPulse.doneTodoCount > 0 ? '今日待办已全部清空' : '当前范围暂无未完成待办'}</h2>
+            <p>
+              {dailyPulse.doneTodoCount > 0
+                ? `已完成 ${dailyPulse.doneTodoCount} 项待办事项，可以返回查看完整时间线，或随时补录新的跟进任务。`
+                : '可以返回查看全部工作脉络，或使用下方快速记录新增一条待办。'}
+            </p>
+            <div className="tl-empty-hero-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setTodoFocusOnly(false)}
+              >
+                返回全部记录
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  setTodoFocusOnly(false);
+                  setQuickKind('todo');
+                  requestAnimationFrame(() => quickInputRef.current?.focus());
+                }}
+              >
+                <Plus size={14} strokeWidth={2} aria-hidden="true" /><span>记一条新待办</span>
+              </button>
+            </div>
+          </div>
+        </div>
+        ) : (
         <div className="tl-empty-hero">
           <div className="tl-empty-hero-card">
             <div className="tl-empty-hero-icon" aria-hidden="true"><Calendar size={24} strokeWidth={1.65} /></div>
-            <h2>{loading || nativePending ? '正在读取工作记录…' : hasFilters ? '当前筛选下暂无记录' : `${date} 暂无工作记录`}</h2>
+            <h2>{hasFilters ? '当前筛选下暂无记录' : `${date} 暂无工作记录`}</h2>
             <p>
               {hasFilters
                 ? '可清空筛选条件或切换至「全部日期 / 全部归档状态」查找历史工作沉淀。'
                 : '可以随时补录今天的工作手记、会议结论与待办，或导入本地资料自动按业务日期归档。'}
             </p>
+            {!hasFilters && (
+              <form className="tl-quick-capture is-hero" data-testid="tl-quick-capture" onSubmit={e => void handleQuickCaptureSubmit(e)}>
+                <div className="tl-quick-capture-kinds" role="group" aria-label="快速记录类型">
+                  {QUICK_CAPTURE_KINDS.map(k => (
+                    <button key={k.value} type="button" aria-pressed={quickKind === k.value} onClick={() => setQuickKind(k.value)}>
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="tl-quick-capture-row">
+                  <input
+                    ref={quickInputRef}
+                    type="text"
+                    maxLength={160}
+                    aria-label="快速记录工作进展"
+                    placeholder={QUICK_CAPTURE_KINDS.find(k => k.value === quickKind)?.placeholder}
+                    value={quickText}
+                    disabled={quickBusy}
+                    onChange={e => setQuickText(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary tl-quick-capture-submit" disabled={quickBusy || !quickText.trim()}>
+                    {quickBusy ? '保存中' : '速记'}
+                  </button>
+                </div>
+              </form>
+            )}
             <div className="tl-empty-hero-actions">
               {hasFilters ? (
                 <button
                   type="button"
                   className="btn-primary"
-                  onClick={() => { setSourceFilter('all'); setArchiveMode('active'); setProjectFilter(''); setPersonFilter(''); setQueryText(''); setAllDatesMode(false); }}
+                  onClick={() => { setTodoFocusOnly(false); setModalityFocus(null); setSourceFilter('all'); setArchiveMode('active'); setProjectFilter(''); setPersonFilter(''); setQueryText(''); setAllDatesMode(false); }}
                 >
                   清空筛选
                 </button>
               ) : (
                 <>
                   <button type="button" className="btn-primary" onClick={() => { setEditingEntry(null); setEntryModalOpen(true); }}>
-                    <Plus size={14} strokeWidth={2.1} aria-hidden="true" /><span>新建工作记录</span>
+                    <Plus size={14} strokeWidth={2.1} aria-hidden="true" /><span>完整新建</span>
                   </button>
                   {recentActiveDate && (
                     <button type="button" className="btn-secondary" onClick={() => onCommitDate(recentActiveDate)}>
@@ -724,20 +1020,56 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
             </div>
           </div>
         </div>
+        )
       ) : (
         <div className="timeline-body">
           <div className="event-list" ref={eventListRef}>
+            {archiveMode !== 'archived' && (
+              <form className="tl-quick-capture" data-testid="tl-quick-capture" onSubmit={e => void handleQuickCaptureSubmit(e)}>
+                <div className="tl-quick-capture-kinds" role="group" aria-label="快速记录类型">
+                  {QUICK_CAPTURE_KINDS.map(k => (
+                    <button key={k.value} type="button" aria-pressed={quickKind === k.value} onClick={() => setQuickKind(k.value)}>
+                      {k.label}
+                    </button>
+                  ))}
+                  <span className="tl-quick-capture-hint" aria-hidden="true">N 速记 · ↑↓ 浏览</span>
+                </div>
+                <div className="tl-quick-capture-row">
+                  <input
+                    ref={quickInputRef}
+                    type="text"
+                    maxLength={160}
+                    aria-label="快速记录工作进展"
+                    placeholder={QUICK_CAPTURE_KINDS.find(k => k.value === quickKind)?.placeholder}
+                    value={quickText}
+                    disabled={quickBusy}
+                    onChange={e => setQuickText(e.target.value)}
+                  />
+                  <button type="submit" className="tl-quick-capture-submit" disabled={quickBusy || !quickText.trim()}>
+                    {quickBusy ? '…' : '保存'}
+                  </button>
+                </div>
+              </form>
+            )}
             <div className="event-list-meta">
-              <span>{effectiveAllDates ? '全部日期记录' : `${date} 工作记录`} · {entries.length} 条</span>
+              <span>
+                {todoFocusOnly
+                  ? '仅看待办'
+                  : modalityFocus
+                    ? `仅看${MODALITY_LABEL_BY_KIND[modalityFocus]}`
+                    : effectiveAllDates
+                      ? '全部日期记录'
+                      : `${date} 工作记录`} · {visibleEntries.length} 条
+              </span>
               {hasFilters && (
-                <button type="button" className="tl-chip-btn" onClick={() => { setSourceFilter('all'); setArchiveMode('active'); setProjectFilter(''); setPersonFilter(''); setQueryText(''); setAllDatesMode(false); }}>
+                <button type="button" className="tl-chip-btn" onClick={() => { setTodoFocusOnly(false); setModalityFocus(null); setSourceFilter('all'); setArchiveMode('active'); setProjectFilter(''); setPersonFilter(''); setQueryText(''); setAllDatesMode(false); }}>
                   重置筛选
                 </button>
               )}
             </div>
             <VirtualList
               className="tl-stream-track"
-              items={entries}
+              items={visibleEntries}
               scrollContainerRef={eventListRef}
               estimatedItemHeight={108}
               gap={6}
@@ -849,6 +1181,36 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
                       </button>
                     </div>
                   </div>
+
+                  {(() => {
+                    const selBadge = entryBadgeInfo(selectedEntry);
+                    const isTodo = selectedEntry.entry_type === 'todo';
+                    const isDone = selectedEntry.todo_status === 'done';
+                    const isDecision = selectedEntry.entry_type === 'decision';
+                    return (
+                      <div className="tl-reading-evidence-strip" data-testid="tl-reading-evidence-strip">
+                        <span className="tl-card-type" data-kind={selBadge.kind}>{selBadge.icon}{selBadge.label}</span>
+                        <span className="tl-reading-time-pill">
+                          <Clock size={11} strokeWidth={1.9} aria-hidden="true" />
+                          <span>{[selectedEntry.occurred_date, selectedEntry.occurred_time].filter(Boolean).join(' ')}</span>
+                        </span>
+                        {isDecision && (
+                          <span className="tl-reading-status-pill is-decision">决策脉络节点</span>
+                        )}
+                        {isTodo && (
+                          <button
+                            type="button"
+                            className={`tl-reading-status-pill${isDone ? ' is-done' : ' is-open-todo'}`}
+                            disabled={busy || selectedEntry.id.startsWith('optimistic:')}
+                            onClick={() => void handleToggleTodo(selectedEntry)}
+                          >
+                            {isDone ? <CheckSquare size={11.5} aria-hidden="true" /> : <Square size={11.5} aria-hidden="true" />}
+                            <span>{isDone ? '已完成 · 点击重开' : '待跟进 · 点击完成'}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {(selectedEntry.project_id || selectedEntry.person_ids.length > 0 || selectedEntry.tags.length > 0 || selectedEntry.archived) && (
                     <div className="tl-kb-meta-bar">

@@ -1208,9 +1208,10 @@ export function ChatPane({
             id="chat-input"
             value={input}
             active={active}
+            memoryReady={memoryReady}
             composingRef={composing}
             maxLength={5400}
-            placeholder={codexMode === 'read_only' ? '说说你想了解什么，或直接控制织记设置…' : `说说你想了解什么、控制织记设置，或让 ${harnessName} 处理工作…`}
+            placeholder={codexMode === 'read_only' ? '说说你想了解什么，输入 / 唤出模板或 @ 引用图谱实体…' : `说说你想了解什么、输入 / 唤出模板、@ 引用实体，或让 ${harnessName} 处理工作…`}
             onChange={setInput}
             onSubmit={() => void submitPrompt()}
             getLastQuestion={() => [...itemsRef.current].reverse().map(it => (it.kind === 'llm' ? it.entry.question : it.turn.question))[0]}
@@ -1312,6 +1313,7 @@ export function ChatPane({
                       );
                     }
 
+                    const isLastItem = items[items.length - 1]?.id === item.entry.id;
                     return (
                       <ChatLlmTurnArticle
                         key={item.entry.id}
@@ -1323,11 +1325,13 @@ export function ChatPane({
                         hasPending={hasPending}
                         approvingId={approvingId}
                         drawerMessageId={drawer?.messageId ?? null}
+                        isLatestTurn={isLastItem}
                         onRegenerate={regenerateTurn}
                         onDelete={deleteTurnById}
                         onDecideApproval={handleDecideApproval}
                         onToggleSources={toggleSources}
                         onAdjust={setAdjust}
+                        onSelectFollowup={q => void submitPrompt(q)}
                         onModelSettings={handleModelSettings}
                       />
                     );
@@ -1347,7 +1351,7 @@ export function ChatPane({
                   {submitting && !hasPending && <TurnFeedback label="正在思考…" active />}
                 </div>
               </div>
-              <ScrollToBottomPill visible={!follow.atLatest} onJump={follow.jump} />
+              <ScrollToBottomPill visible={!follow.atLatest} streaming={Boolean(activePending || submitting)} onJump={follow.jump} />
               {adjust && llmEntries.find(e => e.id === adjust && e.message.can_adjust) && (
                 <ScopeAdjust
                   message={llmEntries.find(e => e.id === adjust)!.message}
@@ -1393,7 +1397,14 @@ export function ChatPane({
             </>
           )}
         </div>
-        {drawer && <SourcesDrawer citations={drawer.citations} activeCitationId={drawer.activeId} onClose={() => setDrawer(null)} />}
+        {drawer && (
+          <SourcesDrawer
+            citations={drawer.citations}
+            activeCitationId={drawer.activeId}
+            crossModalLinks={llmEntries.find(e => e.id === drawer.messageId)?.message.cross_modal_links}
+            onClose={() => setDrawer(null)}
+          />
+        )}
       </div>
     </section>
   );

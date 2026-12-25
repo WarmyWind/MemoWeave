@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, FileText, FolderOpen, Loader2, RotateCw, SlidersHorizontal, X } from 'lucide-react';
-import { openLocalSourceFile, type ChatCitation } from '../../bridge';
+import { Check, Clock, Copy, ExternalLink, FileText, FolderOpen, Layers, Loader2, RotateCw, SlidersHorizontal, X } from 'lucide-react';
+import { toast } from 'sonner';
+import { openLocalSourceFile, type ChatCitation, type CrossModalLink } from '../../bridge';
 import { splitSourcePath } from '../../lib/formatPath';
+import {
+  formatModalityLabel,
+  resolveCitationEvidenceMeta,
+  summarizeCrossModalCitations,
+  type EvidenceModality,
+} from './chatEvidenceInsights';
 import {
   isEvidenceCitation,
   isGraphContextCitation,
@@ -111,9 +118,10 @@ export function MessageActionBar({
     try {
       await navigator.clipboard.writeText(copyText);
       setCopied(true);
+      toast.success('已复制回答内容');
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // clipboard unavailable
+      toast.warning('未能访问系统剪贴板，请手动选中复制');
     }
   }
 
@@ -123,9 +131,10 @@ export function MessageActionBar({
         <button
           type="button"
           className="chat-action-btn"
+          data-copied={copied ? 'true' : undefined}
           onClick={() => void copy()}
           aria-label={copied ? '已复制回答' : '复制回答'}
-          title={copied ? '已复制' : '复制'}
+          title={copied ? '已复制' : '复制 Markdown 回答'}
         >
           {copied ? <Check size={13} strokeWidth={2} aria-hidden="true" /> : <Copy size={13} strokeWidth={1.75} aria-hidden="true" />}
           <span>{copied ? '已复制' : '复制'}</span>
@@ -175,6 +184,7 @@ function SourceCard({ citation, highlighted }: { citation: ChatCitation; highlig
   const ref = useRef<HTMLElement>(null);
   const { folder, name } = splitSourcePath(citation.label);
   const badge = fileBadge(citation.label, citation.source_kind, citation.id);
+  const evidenceMeta = useMemo(() => resolveCitationEvidenceMeta(citation), [citation]);
   const text = useMemo(() => cleanSnippetText(citation.text || ''), [citation.text]);
   const long = text.length > 180 || text.split('\n').length > 4;
   const canOpenFile = useMemo(() => isOpenableLocalSource(citation), [citation]);
@@ -224,6 +234,22 @@ function SourceCard({ citation, highlighted }: { citation: ChatCitation; highlig
         <span className="source-id-chip">{citation.id}</span>
       </div>
       {folder && <p className="source-card-path" title={folder}>{folder}</p>}
+      {(evidenceMeta.timestampLabel || evidenceMeta.correlationReasons.length > 0 || evidenceMeta.modality === 'bookmark') && (
+        <div className="source-card-evidence-tags">
+          {evidenceMeta.modality === 'bookmark' && (
+            <span className="source-evidence-pill is-modality">{evidenceMeta.modalityLabel}</span>
+          )}
+          {evidenceMeta.timestampLabel && (
+            <span className="source-evidence-pill is-time">
+              <Clock size={10.5} strokeWidth={1.9} aria-hidden="true" />
+              <span>{evidenceMeta.timestampLabel}</span>
+            </span>
+          )}
+          {evidenceMeta.correlationReasons.map(reason => (
+            <span key={reason} className="source-evidence-pill is-reason">{reason}</span>
+          ))}
+        </div>
+      )}
       {text ? (
         <div className="source-card-body">
           <p className={expanded ? '' : 'is-clamped'}>{text}</p>
@@ -281,19 +307,41 @@ function SourceCard({ citation, highlighted }: { citation: ChatCitation; highlig
 export function SourcesDrawer({
   citations,
   activeCitationId,
+  crossModalLinks,
   onClose,
 }: {
   citations: ChatCitation[];
   activeCitationId?: string | null;
+  crossModalLinks?: CrossModalLink[];
   onClose: () => void;
 }) {
+  const [modalityFilter, setModalityFilter] = useState<'all' | EvidenceModality>('all');
   const summary = useMemo(() => summarizeCitationCounts(citations), [citations]);
+  const crossSummary = useMemo(
+    () => summarizeCrossModalCitations(citations, crossModalLinks),
+    [citations, crossModalLinks],
+  );
+
+  useEffect(() => {
+    setModalityFilter('all');
+  }, [activeCitationId, citations]);
+
+  const filteredCitations = useMemo(() => {
+    if (modalityFilter === 'all') return citations;
+    return citations.filter(c => resolveCitationEvidenceMeta(c).modality === modalityFilter);
+  }, [citations, modalityFilter]);
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+        if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
   return (
@@ -307,8 +355,39 @@ export function SourcesDrawer({
           <X size={16} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </header>
+      {(crossSummary.summaryLabel || crossSummary.modalities.length >= 2) && (
+        <div className="sources-cross-modal-bar" data-testid="sources-cross-modal-bar">
+          {crossSummary.summaryLabel && (
+            <span className="sources-cross-modal-pill">
+              <Layers size={11.5} strokeWidth={1.9} aria-hidden="true" />
+              <span>{crossSummary.summaryLabel}</span>
+            </span>
+          )}
+          {crossSummary.modalities.length >= 2 && (
+            <div className="sources-modality-filters" role="group" aria-label="按来源模态筛选">
+              <button
+                type="button"
+                aria-pressed={modalityFilter === 'all'}
+                onClick={() => setModalityFilter('all')}
+              >
+                全部 ({citations.length})
+              </button>
+              {crossSummary.modalities.map(mod => (
+                <button
+                  key={mod}
+                  type="button"
+                  aria-pressed={modalityFilter === mod}
+                  onClick={() => setModalityFilter(mod)}
+                >
+                  {formatModalityLabel(mod)} ({crossSummary.counts[mod] ?? 0})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="sources-drawer-list">
-        {citations.map(c => (
+        {filteredCitations.map(c => (
           <SourceCard key={c.id} citation={c} highlighted={activeCitationId === c.id} />
         ))}
       </div>

@@ -565,11 +565,12 @@ pub(super) fn extract_claims_from_text(
     subjects: &SubjectIndex,
     out: &mut Vec<FieldClaim>,
 ) {
-    let specs: [(&'static str, &[&str]); 4] = [
+    let specs: [(&'static str, &[&str]); 5] = [
         ("budget", &["预算", "经费", "报价", "费用", "成本", "金额"]),
         ("owner", &["对接人", "负责人", "牵头人", "主责人", "联络人", "owner"]),
         ("deadline", &["延期至", "推迟至", "顺延至", "上线评审", "上线日期", "交付时间", "交付日期", "截止", "到期", "有效期"]),
         ("status", &["状态", "当前进展"]),
+        ("decision_choice", &["改为采用", "改为使用", "改用", "切换为", "选型为", "方案定为", "采用", "改为"]),
     ];
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -594,6 +595,21 @@ pub(super) fn extract_claims_from_text(
                     "owner" => extract_owner_claim(tail),
                     "deadline" => extract_deadline_claim(line, pos, kw.len()),
                     "status" => extract_status_val(tail).map(|v| (v, None)),
+                    "decision_choice" => {
+                        // Avoid duplicating budget/owner/deadline transitions into decision_choice
+                        if ["预算", "经费", "报价", "负责人", "对接人", "延期至", "截止", "202"]
+                            .iter()
+                            .any(|k| line.contains(k))
+                            && !line.contains("方案")
+                            && !line.contains("选型")
+                            && !line.contains("架构")
+                            && !line.contains("数据库")
+                        {
+                            None
+                        } else {
+                            crate::kb_context::intel::extract_decision_choice_claim(line)
+                        }
+                    }
                     _ => None,
                 };
                 let Some(((raw_value, norm_value), inline_old)) = parsed else {

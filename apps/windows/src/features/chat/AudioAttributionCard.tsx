@@ -56,7 +56,7 @@ export function AudioAttributionBannerView({
   onOpenChat: () => void;
   onLater: () => void;
 }) {
-  if (pendingCount <= 0) return null;
+  if (!Number.isFinite(pendingCount) || pendingCount <= 0) return null;
   return (
     <div className="audio-attr-banner" role="region" aria-label="待确认语音项目归属" data-testid="audio-attribution-banner">
       <div className="audio-attr-banner-main">
@@ -107,8 +107,11 @@ export function AudioAttributionBanner({
     try {
       const res = await getPendingAudioAttributions();
       if (!alive.current) return;
-      setPendingCount(res.pending_count);
-      if (res.pending_count === 0) {
+      const safeCount = typeof res.pending_count === 'number' && Number.isFinite(res.pending_count)
+        ? res.pending_count
+        : (Array.isArray(res.items) ? res.items.length : 0);
+      setPendingCount(safeCount);
+      if (safeCount === 0) {
         setDismissedCount(null);
       }
     } catch {

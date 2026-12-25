@@ -25,6 +25,7 @@ interface Props {
   allEdges: KbGraphEdge[];
   epochKey: string;
   isActiveEgoRoot?: boolean;
+  externalEditNonce?: number;
   onClose: () => void;
   onFocusNode: (node: KbGraphNode) => void;
   onSelectPeer: (nodeId: string) => void;
@@ -40,6 +41,7 @@ export function GraphInspectorDrawer({
   allEdges,
   epochKey,
   isActiveEgoRoot = false,
+  externalEditNonce = 0,
   onClose,
   onFocusNode,
   onSelectPeer,
@@ -68,9 +70,12 @@ export function GraphInspectorDrawer({
 
   // Add edge fields
   const [targetId, setTargetId] = useState('');
+  const [relTargetFilter, setRelTargetFilter] = useState('');
   const [relPreset, setRelPreset] = useState<string>(RELATION_PRESETS[0].relation);
   const [customRelLabel, setCustomRelLabel] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
+  const editTitleInputRef = useRef<HTMLInputElement>(null);
+  const lastEditNonceRef = useRef(externalEditNonce);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -78,9 +83,13 @@ export function GraphInspectorDrawer({
     }
   }, [node.id]);
 
+  const tagsKey = node.tags.join('\0');
+  const aliasesKey = node.aliases.join('\0');
+
   useEffect(() => {
     setEditing(false);
     setAddingRel(false);
+    setRelTargetFilter('');
     setCustomRelLabel('');
     setConfirmDelete(false);
     setError('');
@@ -94,23 +103,44 @@ export function GraphInspectorDrawer({
     setEditProjectId(node.project_id ?? '');
     setEditRole(node.role ?? '');
     setEditIdentity(node.identity ?? '');
-  }, [node.id, node.label, node.summary, node.kind, node.project_id, node.role, node.identity]);
+  }, [node.id, node.label, node.summary, node.kind, node.project_id, node.role, node.identity, tagsKey, aliasesKey]);
+
+  useEffect(() => {
+    if (externalEditNonce > 0 && externalEditNonce !== lastEditNonceRef.current) {
+      lastEditNonceRef.current = externalEditNonce;
+      setEditing(true);
+      requestAnimationFrame(() => editTitleInputRef.current?.focus());
+    }
+  }, [externalEditNonce]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
+        if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
         if (editing) setEditing(false);
         else if (addingRel) setAddingRel(false);
+        else if (confirmDelete) setConfirmDelete(false);
         else onClose();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [editing, addingRel, onClose]);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [editing, addingRel, confirmDelete, onClose]);
 
   const nodeById = useMemo(() => new Map(allNodes.map(n => [n.id, n])), [allNodes]);
   const projects = useMemo(() => allNodes.filter(n => n.kind === 'project' && !n.archived && n.id !== node.id), [allNodes, node.id]);
   const otherNodes = useMemo(() => allNodes.filter(n => n.id !== node.id && !n.archived), [allNodes, node.id]);
+  const filteredTargetNodes = useMemo(() => {
+    const q = relTargetFilter.trim().toLowerCase();
+    if (!q) return otherNodes;
+    return otherNodes.filter(n =>
+      n.label.toLowerCase().includes(q) ||
+      kindVisual(n.kind).label.toLowerCase().includes(q) ||
+      n.aliases.some(a => a.toLowerCase().includes(q)),
+    );
+  }, [otherNodes, relTargetFilter]);
 
   // Deduplicated direct relations grouped by (peerId, relationLabel)
   const directRelations = useMemo(() => {
@@ -169,7 +199,9 @@ export function GraphInspectorDrawer({
 
   async function addRelation(e: React.FormEvent) {
     e.preventDefault();
-    const chosenTarget = targetId || otherNodes[0]?.id;
+    const chosenTarget = filteredTargetNodes.some(n => n.id === targetId)
+      ? targetId
+      : filteredTargetNodes[0]?.id;
     if (!chosenTarget || busy) return;
     setBusy(true);
     setError('');
@@ -192,6 +224,7 @@ export function GraphInspectorDrawer({
       toast.success(`已添加关系「${label}」`);
       setAddingRel(false);
       setTargetId('');
+      setRelTargetFilter('');
       setCustomRelLabel('');
       onMutated();
     } catch (err) {
@@ -326,10 +359,19 @@ export function GraphInspectorDrawer({
         {error && <p className="detail-error" role="alert">{error}</p>}
 
         {editing ? (
-          <form className="graph-inline-form" onSubmit={e => void saveEdit(e)}>
+          <form
+            className="graph-inline-form"
+            onSubmit={e => void saveEdit(e)}
+            onKeyDown={e => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !busy && editTitle.trim()) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+          >
             <div className="kb-field">
               <label htmlFor="kb-edit-title">名称 / 标题</label>
-              <input id="kb-edit-title" value={editTitle} onChange={e => setEditTitle(e.target.value)} required />
+              <input ref={editTitleInputRef} id="kb-edit-title" value={editTitle} onChange={e => setEditTitle(e.target.value)} required />
             </div>
             <div className="kb-field">
               <label htmlFor="kb-edit-kind">类型</label>
@@ -426,9 +468,28 @@ export function GraphInspectorDrawer({
           {addingRel && (
             <form className="graph-inline-form is-compact" onSubmit={e => void addRelation(e)}>
               <div className="kb-field">
-                <label htmlFor="kb-edge-target">目标节点</label>
-                <select id="kb-edge-target" value={targetId || otherNodes[0]?.id || ''} onChange={e => setTargetId(e.target.value)}>
-                  {otherNodes.map(n => <option key={n.id} value={n.id}>[{kindVisual(n.kind).label}] {n.label}</option>)}
+                <label htmlFor="kb-edge-target-search">目标节点</label>
+                {otherNodes.length > 6 && (
+                  <input
+                    id="kb-edge-target-search"
+                    type="search"
+                    value={relTargetFilter}
+                    onChange={e => setRelTargetFilter(e.target.value)}
+                    placeholder="输入名称或别名快速筛选目标节点…"
+                    style={{ marginBottom: 4 }}
+                  />
+                )}
+                <select
+                  id="kb-edge-target"
+                  aria-label="选择目标节点"
+                  value={filteredTargetNodes.some(n => n.id === targetId) ? targetId : (filteredTargetNodes[0]?.id || '')}
+                  onChange={e => setTargetId(e.target.value)}
+                >
+                  {filteredTargetNodes.length === 0 ? (
+                    <option value="">无匹配目标节点</option>
+                  ) : (
+                    filteredTargetNodes.map(n => <option key={n.id} value={n.id}>[{kindVisual(n.kind).label}] {n.label}</option>)
+                  )}
                 </select>
               </div>
               <div className="kb-field">
@@ -448,8 +509,8 @@ export function GraphInspectorDrawer({
                 />
               </div>
               <div className="graph-inline-form-actions">
-                <button type="button" className="btn-secondary" disabled={busy} onClick={() => { setAddingRel(false); setCustomRelLabel(''); }}>取消</button>
-                <button type="submit" className="btn-primary" disabled={busy || !otherNodes.length || (customRelLabel.length > 0 && !customRelLabel.trim())}><Link2 size={13} /><span>创建关系</span></button>
+                <button type="button" className="btn-secondary" disabled={busy} onClick={() => { setAddingRel(false); setRelTargetFilter(''); setCustomRelLabel(''); }}>取消</button>
+                <button type="submit" className="btn-primary" disabled={busy || !filteredTargetNodes.length || (customRelLabel.length > 0 && !customRelLabel.trim())}><Link2 size={13} /><span>创建关系</span></button>
               </div>
             </form>
           )}

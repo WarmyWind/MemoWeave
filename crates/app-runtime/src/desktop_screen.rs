@@ -90,6 +90,7 @@ pub(crate) struct DesktopScreen {
     perception: std::sync::OnceLock<Arc<crate::perception_policy::PerceptionStore>>,
     llm: std::sync::OnceLock<Arc<crate::desktop_llm::DesktopLlm>>,
     coalescer: std::sync::OnceLock<Arc<crate::perception_coalescer::PerceptionCoalescer>>,
+    episode_tracker: Arc<Mutex<memoweave_capture_screen_windows::episode::ScreenEpisodeTracker>>,
 }
 impl DesktopScreen {
     pub fn new(
@@ -154,6 +155,9 @@ impl DesktopScreen {
             perception: std::sync::OnceLock::new(),
             llm: std::sync::OnceLock::new(),
             coalescer: std::sync::OnceLock::new(),
+            episode_tracker: Arc::new(Mutex::new(
+                memoweave_capture_screen_windows::episode::ScreenEpisodeTracker::default(),
+            )),
         }))
     }
     pub fn configure(&self, path: &Path) -> Result<(), UiError> {
@@ -279,12 +283,34 @@ impl DesktopScreen {
             .is_some_and(|r| r.as_ref().is_some_and(|x| x.paused.load(Ordering::Acquire)))
     }
     pub(crate) fn stop_auto(&self) -> bool {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let policy_blocked = !self.schedule_allowed.load(Ordering::Acquire)
+            || !self.admission.capture_allowed();
+        let keep_warm = !policy_blocked
+            && self
+                .episode_tracker
+                .lock()
+                .ok()
+                .is_some_and(|t| t.has_warm_episode(now_ms));
+        self.stop_auto_inner(!keep_warm, !keep_warm)
+    }
+    fn stop_auto_inner(&self, flush_coalescer: bool, flush_tracker: bool) -> bool {
         let was_auto = self
             .running
             .lock()
             .ok()
             .is_some_and(|r| r.as_ref().is_some_and(|x| x.is_auto));
         if !was_auto {
+            if flush_tracker
+                && let Ok(mut tracker) = self.episode_tracker.lock()
+            {
+                let _ = tracker.flush();
+            }
+            if flush_coalescer
+                && let Some(c) = self.coalescer.get()
+            {
+                c.flush_screen();
+            }
             return false;
         }
         let _ = self.stop();
@@ -314,7 +340,14 @@ impl DesktopScreen {
                 stale.push(res);
             }
         }
-        if let Some(c) = self.coalescer.get() {
+        if flush_tracker
+            && let Ok(mut tracker) = self.episode_tracker.lock()
+        {
+            let _ = tracker.flush();
+        }
+        if flush_coalescer
+            && let Some(c) = self.coalescer.get()
+        {
             c.flush_screen();
         }
         true
@@ -327,7 +360,11 @@ impl DesktopScreen {
         if !self.schedule_allowed.load(Ordering::Acquire) || self.is_manual_running() {
             return Err(failed());
         }
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         if self.is_auto_running_hwnd(hwnd) {
+            if let Ok(mut tracker) = self.episode_tracker.lock() {
+                let _ = tracker.on_window_focus(&ctx.process_name, &ctx.window_title, now_ms);
+            }
             return Ok(());
         }
         if self.worker.lock().map_err(|_| failed())?.is_none()
@@ -335,7 +372,18 @@ impl DesktopScreen {
         {
             return Err(failed());
         }
-        let _ = self.stop_auto();
+        let flush_prev = self.episode_tracker.lock().ok().is_none_or(|mut tracker| {
+            matches!(
+                tracker.on_window_focus(&ctx.process_name, &ctx.window_title, now_ms),
+                memoweave_capture_screen_windows::episode::EpisodeDecision::Transition {
+                    closed: Some(_),
+                    ..
+                }
+            )
+        });
+        // Flush only the coalescer for the closed previous episode; NEVER wipe the freshly
+        // created episode in `episode_tracker` for the newly focused window!
+        let _ = self.stop_auto_inner(flush_prev, false);
         let window = WindowChoice::snapshot(hwnd).map_err(|_| failed())?;
         let label = format!("{}（{}）", ctx.window_title, window.process_id);
         let choice = Choice {
@@ -360,6 +408,9 @@ impl DesktopScreen {
         let was_active = self.is_manual_running();
         if was_active {
             let _ = self.pause();
+            if let Ok(mut tracker) = self.episode_tracker.lock() {
+                let _ = tracker.flush();
+            }
             if let Some(c) = self.coalescer.get() {
                 c.flush_screen();
             }
@@ -611,6 +662,7 @@ impl DesktopScreen {
             vlm_cancel: stop.clone(),
         };
         let worker_stop = stop.clone();
+        let worker_tracker = self.episode_tracker.clone();
         let thread = std::thread::Builder::new()
             .name("visible-window-capture-ocr".into())
             .spawn(move || {
@@ -625,6 +677,7 @@ impl DesktopScreen {
                         capture: authority,
                         processing,
                     },
+                    &worker_tracker,
                 );
                 if let Ok(mut state) = sink.progress.state.lock() {
                     *state = match result {
@@ -1004,6 +1057,7 @@ fn run(
     sink: &ScreenSink,
     stop: &AtomicBool,
     gates: ScreenGates,
+    episode_tracker: &Mutex<memoweave_capture_screen_windows::episode::ScreenEpisodeTracker>,
 ) -> Result<(), UiError> {
     let ScreenGates {
         capture: authority,
@@ -1018,7 +1072,7 @@ fn run(
     let mut sequence = 0u64;
     let mut watch: Option<NativeWindowWatch> = None;
     let mut permit = None;
-    let mut last_dhash: Option<u64> = None;
+    let mut dedup = perceptual::PerceptualDeduplicator::default();
     while !stop.load(Ordering::Acquire) && authority() {
         if window.check_identity().is_err() {
             return if identity.auto_context.is_some() {
@@ -1100,20 +1154,28 @@ fn run(
                         Err(_) => return Err(failed()),
                     };
                     if offered && let Some(frame) = slot.take(&admission) {
-                        let cur_dhash = visual_utils::dhash_png(&image.png).ok();
-                        let dist = last_dhash
-                            .zip(cur_dhash)
-                            .map(|(a, b)| visual_utils::hamming_distance(a, b));
-                        if dist.is_some_and(|d| d <= 3) {
-                            let _ = slot.parsed(&admission, &frame);
-                            continue;
+                        let sig_opt = perceptual::FrameSignature::from_png(&image.png).ok();
+                        let wall_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        let transition = sig_opt.as_ref().map(|sig| dedup.evaluate(sig, now));
+                        if let Some(tr) = transition {
+                            if let Ok(mut tracker) = episode_tracker.try_lock() {
+                                tracker.note_frame(tr, wall_ms);
+                            }
+                            if tr.should_skip() {
+                                coalescer.note_static_frame();
+                                let _ = slot.parsed(&admission, &frame);
+                                continue;
+                            }
                         }
-                        let visual_delta = dist.is_none_or(|d| d > 8);
-                        last_dhash = cur_dhash;
+                        let visual_delta = transition.is_none_or(|tr| tr.is_visual_delta());
                         sequence = sequence.checked_add(1).ok_or_else(failed)?;
                         *sink.progress.state.lock().map_err(|_| failed())? = "processing";
                         match sink.process(&identity, sequence, &image, processing.clone(), visual_delta) {
                             Ok(_) => {
+                                if let Some(sig) = sig_opt {
+                                    dedup.commit_accepted(sig, now);
+                                }
+                                coalescer.note_changed_frame();
                                 let _ = slot.parsed(&admission, &frame);
                             }
                             Err(error) => {
@@ -1310,5 +1372,73 @@ mod tests {
             "restrict() must clear paused=false via atomic stop_signals"
         );
         drop(guard);
+    }
+
+    #[test]
+    fn screen_episode_transition_preserves_new_window_episode_while_flushing_coalescer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let screen = root.screen_for_test().clone();
+
+        let t0 = 1_760_000_000_000u64;
+        let t1 = t0 + 5_000;
+        let t2 = t1 + 20_000;
+        {
+            let mut tracker = screen.episode_tracker.lock().unwrap();
+            let _ = tracker.on_window_focus("Code.exe", "app.rs - MemoWeave", t0);
+            tracker.note_frame(
+                memoweave_capture_screen_windows::perceptual::FrameTransition::MajorVisualShift(
+                    memoweave_capture_screen_windows::perceptual::FrameDiff {
+                        resolution_changed: false,
+                        full_dhash_dist: 32,
+                        body_dhash_dist: 32,
+                        changed_tiles: 24,
+                        body_changed_tiles: 16,
+                        max_body_delta: 80,
+                    },
+                ),
+                t0 + 1_000,
+            );
+            // Initial switch enters brief-glance hold; staying >15s commits genuine transition.
+            let hold = tracker.on_window_focus("WINWORD.EXE", "Q4汇报方案.docx", t1);
+            assert!(matches!(
+                hold,
+                memoweave_capture_screen_windows::episode::EpisodeDecision::HoldDuringGlance { .. }
+            ));
+            let decision = tracker.on_window_focus("WINWORD.EXE", "Q4汇报方案.docx", t2);
+            assert!(
+                matches!(
+                    decision,
+                    memoweave_capture_screen_windows::episode::EpisodeDecision::Transition {
+                        closed: Some(_),
+                        ..
+                    }
+                ),
+                "sustained switch after 20s must close Window A and open Window B"
+            );
+        }
+
+        // Transition stop flushes coalescer (flush_prev=true) without clearing the newly opened episode.
+        let _ = screen.stop_auto_inner(true, false);
+        {
+            let tracker = screen.episode_tracker.lock().unwrap();
+            let active = tracker
+                .active_episode()
+                .expect("Window B episode must stay active immediately after transition stop");
+            assert_eq!(active.context.process_norm, "winword");
+            assert!(active.context.topic_stem.contains("Q4汇报方案"));
+            assert!(tracker.has_warm_episode(t2 + 5_000));
+        }
+
+        // Explicit full stop (flush_tracker=true) cleanly closes the tracker episode.
+        let _ = screen.stop_auto_inner(true, true);
+        assert!(
+            screen
+                .episode_tracker
+                .lock()
+                .unwrap()
+                .active_episode()
+                .is_none()
+        );
     }
 }

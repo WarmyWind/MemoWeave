@@ -10,12 +10,14 @@ internal data class UnifiedSyncReport(
     val flushedMutations: Int,
     val receiptsPending: Boolean,
     val lastError: Throwable? = null,
+    val failedMutations: Int = 0,
 )
 
 internal interface UnifiedSyncGateway {
     fun isPaired(): Boolean
     fun pendingKbMutations(): List<QueuedKbMutation>
     fun flushKbMutation(mutation: QueuedKbMutation)
+    fun isMutationStillPending(mutationId: String): Boolean = false
     fun uploadAudioAndSyncDrafts()
     fun pullKbSnapshot(day: TimelineDay)
     fun pullTimelineDay(day: TimelineDay)
@@ -37,7 +39,7 @@ internal interface UnifiedSyncGateway {
  * 2. Upload pending audio chunks + pull storage/processed receipts + sync chat drafts
  *    (BEFORE flushing `add_voice_bookmark` so offline audio reaches Desktop first for accurate correlation!),
  * 3. Flush queued `add_voice_bookmark` mutations (carrying `recording_started_ms`),
- * 4. Pull fresh Desktop KB snapshot (`MobileKbSnapshot` -> Timeline + Graph + active dates),
+ * 4. Pull fresh Desktop KB snapshot (`MobileKbDeltaSnapshot` with v1 fallback -> Timeline + Graph + active dates),
  * 5. Pull selected-day Timeline events + pending receipts,
  * 6. Pull Desktop Todos + optional schedule/hotwords/speaker claims,
  * 7. Emit fresh reactive local receipt & remote-control StateFlow updates.
@@ -53,11 +55,13 @@ internal object UnifiedSyncOrchestrator {
                 hostUnreachable = false,
                 flushedMutations = 0,
                 receiptsPending = false,
+                failedMutations = 0,
             )
         }
         var anyOk = false
         var hostUnreachable = false
         var flushedMutations = 0
+        var failedMutations = 0
         var lastError: Throwable? = null
 
         val (voiceBookmarkMutations, nonBookmarkMutations) = gateway.pendingKbMutations()
@@ -68,13 +72,19 @@ internal object UnifiedSyncOrchestrator {
             val res = runCatching { gateway.flushKbMutation(mutation) }
             if (res.isSuccess) {
                 anyOk = true
-                flushedMutations++
+                if (gateway.isMutationStillPending(mutation.id)) {
+                    failedMutations++
+                } else {
+                    flushedMutations++
+                }
             } else {
                 val err = res.exceptionOrNull()
                 lastError = err
                 if (err is IOException) {
                     hostUnreachable = true
                     break
+                } else {
+                    failedMutations++
                 }
             }
         }
@@ -95,19 +105,25 @@ internal object UnifiedSyncOrchestrator {
                 val res = runCatching { gateway.flushKbMutation(mutation) }
                 if (res.isSuccess) {
                     anyOk = true
-                    flushedMutations++
+                    if (gateway.isMutationStillPending(mutation.id)) {
+                        failedMutations++
+                    } else {
+                        flushedMutations++
+                    }
                 } else {
                     val err = res.exceptionOrNull()
                     if (lastError == null) lastError = err
                     if (err is IOException) {
                         hostUnreachable = true
                         break
+                    } else {
+                        failedMutations++
                     }
                 }
             }
         }
 
-        // 4. Pull fresh Desktop KB snapshot (Timeline cards + Graph + active dates)
+        // 4. Pull fresh Desktop KB snapshot (delta/ETag negotiated with v1 fallback)
         if (!hostUnreachable) {
             runCatching { gateway.pullKbSnapshot(day) }
                 .onSuccess { anyOk = true }
@@ -149,12 +165,13 @@ internal object UnifiedSyncOrchestrator {
 
         val pendingReceipts = runCatching { gateway.hasPendingReceipts() }.getOrDefault(false)
         return UnifiedSyncReport(
-            succeeded = anyOk && !hostUnreachable,
+            succeeded = anyOk && !hostUnreachable && failedMutations == 0,
             anyOk = anyOk,
             hostUnreachable = hostUnreachable,
             flushedMutations = flushedMutations,
             receiptsPending = pendingReceipts,
             lastError = lastError,
+            failedMutations = failedMutations,
         )
     }
 }

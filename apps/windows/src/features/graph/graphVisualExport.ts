@@ -1,4 +1,5 @@
 import type { GraphNode } from '../../bridge';
+import { formatLocalIsoDate } from '../search/commandPaletteHelpers';
 import type { GraphClusterHull } from './graphClusterHulls';
 import { canonicalEdgeKey, type ShortestGraphPath } from './graphPathFinder';
 import { kindVisual } from './kbTaxonomy';
@@ -74,7 +75,7 @@ function truncateChars(value: string, maxChars: number): string {
 export function buildGraphExportSvg(input: GraphVisualExportInput): BuiltGraphSvg {
   const dark = Boolean(input.dark);
   const title = (input.title || '织记 MemoWeave · 知识图谱').trim();
-  const dateStamp = new Date().toISOString().slice(0, 10);
+  const dateStamp = formatLocalIsoDate();
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -116,14 +117,15 @@ export function buildGraphExportSvg(input: GraphVisualExportInput): BuiltGraphSv
   const offsetX = padX - minX;
   const offsetY = headerH + padY - minY;
 
-  const bg = dark ? '#14161A' : '#FAF9F6';
-  const gridDot = dark ? '#2A2E37' : '#E5E2DC';
-  const cardBg = dark ? '#1E2128' : '#FFFFFF';
-  const cardBorder = dark ? '#333844' : '#E2DDD5';
-  const ink = dark ? '#F3F4F6' : '#18181B';
-  const muted = dark ? '#9CA3AF' : '#6B7280';
-  const edgeColor = dark ? '#64748B' : '#94A3B8';
+  const bg = dark ? '#0F1422' : '#FAF9F6';
+  const gridDot = dark ? '#222B42' : '#E5E2DC';
+  const cardBg = dark ? '#182034' : '#FFFFFF';
+  const cardBorder = dark ? '#334155' : '#E2DDD5';
+  const ink = dark ? '#F8FAFC' : '#18181B';
+  const muted = dark ? '#CBD5E1' : '#6B7280';
+  const edgeColor = dark ? '#94A3B8' : '#94A3B8';
   const pathAccent = dark ? '#34D399' : '#059669';
+  const labelPillBg = dark ? '#132A27' : '#ECFDF5';
   const pathNodeIds = input.activePath ? new Set(input.activePath.nodeIds) : null;
 
   const parts: string[] = [];
@@ -184,9 +186,13 @@ export function buildGraphExportSvg(input: GraphVisualExportInput): BuiltGraphSv
     const cx = mx - (dy / len) * bend;
     const cy = my + (dx / len) * bend;
 
-    const stroke = isOnPath ? pathAccent : edge.pending ? '#D97706' : edgeColor;
-    const opacity = input.activePath ? (isOnPath ? '0.96' : '0.14') : edge.pending ? '0.58' : '0.52';
-    const sw = isOnPath ? '2.6' : '1.4';
+    const stroke = isOnPath ? pathAccent : edge.pending ? (dark ? '#FBBF24' : '#D97706') : edgeColor;
+    const opacity = input.activePath
+      ? (isOnPath ? '0.98' : dark ? '0.20' : '0.14')
+      : edge.pending
+        ? (dark ? '0.76' : '0.62')
+        : (dark ? '0.74' : '0.56');
+    const sw = isOnPath ? '2.8' : '1.5';
     const dash = edge.pending && !isOnPath ? ' stroke-dasharray="5 4"' : '';
     const marker = isOnPath ? ' marker-end="url(#mw-export-arrow-path)"' : ' marker-end="url(#mw-export-arrow)"';
 
@@ -195,10 +201,13 @@ export function buildGraphExportSvg(input: GraphVisualExportInput): BuiltGraphSv
     );
 
     if (isOnPath && edge.label) {
-      const lx = (0.25 * p1.x + 0.5 * cx + 0.25 * p2.x).toFixed(1);
-      const ly = (0.25 * p1.y + 0.5 * cy + 0.25 * p2.y).toFixed(1);
+      const lx = 0.25 * p1.x + 0.5 * cx + 0.25 * p2.x;
+      const ly = 0.25 * p1.y + 0.5 * cy + 0.25 * p2.y;
+      const cleanLabel = truncateChars(edge.label, 14);
+      const pillW = Math.max(44, Array.from(cleanLabel).length * 12 + 16);
       parts.push(
-        `<text x="${lx}" y="${ly}" text-anchor="middle" fill="${pathAccent}" font-size="11" font-weight="600">${escapeXml(truncateChars(edge.label, 14))}</text>`,
+        `<rect x="${(lx - pillW / 2).toFixed(1)}" y="${(ly - 13).toFixed(1)}" width="${pillW}" height="20" rx="10" fill="${labelPillBg}" stroke="${pathAccent}" stroke-opacity="0.65" stroke-width="1" />` +
+          `<text x="${lx.toFixed(1)}" y="${(ly + 1).toFixed(1)}" text-anchor="middle" fill="${pathAccent}" font-size="11" font-weight="650">${escapeXml(cleanLabel)}</text>`,
       );
     }
   }
@@ -245,7 +254,7 @@ export function buildGraphExportSvg(input: GraphVisualExportInput): BuiltGraphSv
   return { svg: parts.join('\n'), width, height };
 }
 
-export function downloadGraphSvg(svg: string, filename = `memoweave-graph-${new Date().toISOString().slice(0, 10)}.svg`): void {
+export function downloadGraphSvg(svg: string, filename = `memoweave-graph-${formatLocalIsoDate()}.svg`): void {
   const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -262,7 +271,7 @@ export async function exportGraphPng(
   width: number,
   height: number,
   scale = 2,
-  filename = `memoweave-graph-${new Date().toISOString().slice(0, 10)}@${scale}x.png`,
+  filename = `memoweave-graph-${formatLocalIsoDate()}@${scale}x.png`,
 ): Promise<void> {
   const maxDim = 8192;
   const safeScale = Math.min(scale, maxDim / Math.max(1, width), maxDim / Math.max(1, height));

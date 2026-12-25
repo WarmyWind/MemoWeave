@@ -34,6 +34,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -116,22 +119,46 @@ fun PhoneWorkspace(
             status.pendingAudioUploads > 0 ||
             status.storedOnPrimary > status.processedOnPrimary
         )
-    // Polite foreground pending-sync watcher: when there are unsynced offline notes, bookmarks,
-    // drafts, or audio receipts awaiting Desktop transcription, auto-sync cleanly every 6s until done.
+    // Polite foreground pending-sync watcher with exponential backoff (6s -> 12s -> 24s -> 45s)
+    // and automatic deferral on metered cellular / critical low battery to preserve battery life.
     LaunchedEffect(hasUnsyncedWork, sync.paired, date) {
         if (!hasUnsyncedWork) return@LaunchedEffect
+        var consecutiveFailures = 0
         while (true) {
-            delay(6_000L)
+            val powerDecision = withContext(Dispatchers.IO) {
+                memoweave.sync.SyncPowerAndNetworkPolicy.evaluateAutoSync(
+                    env = memoweave.sync.SyncPowerAndNetworkPolicy.inspect(context),
+                    isUrgentFlush = true,
+                )
+            }
+            val waitMs = memoweave.sync.SyncPowerAndNetworkPolicy.nextForegroundPollDelayMs(
+                consecutiveFailures = consecutiveFailures,
+                baseDelayMs = powerDecision.foregroundPollIntervalMs,
+                maxDelayMs = 45_000L,
+            )
+            delay(waitMs)
             val stillHasPending = kbStore.state.value.pendingMutations.isNotEmpty() ||
                 chatStore.pendingCount.value > 0 ||
                 withContext(Dispatchers.IO) { runCatching { ReceiptLedger(context.applicationContext).pending() }.getOrDefault(false) }
             if (!stillHasPending) break
+            if (!powerDecision.shouldRunAutoSync) {
+                consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(4)
+                continue
+            }
             if (!PhoneSyncView.state.value.busy) {
+                val beforeSuccess = PhoneSyncView.state.value.lastSuccessElapsedMs
                 SyncCoordinator.syncAllWithDesktop(
                     context = context,
                     day = TimelineDay(date = date.toString(), timezone = ZoneId.systemDefault().id),
                     silent = true,
                 )
+                delay(1_200L)
+                val after = PhoneSyncView.state.value
+                consecutiveFailures = if (after.lastSuccessElapsedMs != beforeSuccess && !after.lastSyncFailed) {
+                    0
+                } else {
+                    (consecutiveFailures + 1).coerceAtMost(4)
+                }
             }
         }
     }
@@ -354,12 +381,15 @@ fun PhoneWorkspace(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         "织记",
                         style = MaterialTheme.typography.headlineMedium.copy(color = colors.textPrimary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     val showCompactHeaderPill = tab == 0 &&
                         status.proactiveEnabled &&
@@ -390,6 +420,9 @@ fun PhoneWorkspace(
                     shape = RoundedCornerShape(99.dp),
                     color = colors.surface,
                     border = BorderStroke(1.dp, pillBorder),
+                    modifier = Modifier.semantics {
+                        contentDescription = "${pillState.label}，点击打开收音与连接设置"
+                    },
                 ) {
                     Row(
                         Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -405,6 +438,7 @@ fun PhoneWorkspace(
                         Text(
                             "收音与连接",
                             style = MaterialTheme.typography.labelLarge.copy(color = colors.textPrimary),
+                            maxLines = 1,
                         )
                     }
                 }

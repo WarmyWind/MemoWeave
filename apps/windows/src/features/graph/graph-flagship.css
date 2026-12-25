@@ -491,6 +491,10 @@
 }
 .graph-focus-controls {
   bottom: 54px !important;
+  transition: bottom 180ms var(--mw-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.graph-focus-controls.has-selection-bar {
+  bottom: 102px !important;
 }
 
 /* Color-Coded Grouped Node List (GTUI-R16-06) + Drawer-Aware Clearance */
@@ -1323,6 +1327,11 @@
   overflow-x: auto;
   scrollbar-width: none;
 }
+:root[data-appearance-mode="dark"] .graph-path-pill {
+  background: color-mix(in srgb, var(--paper) 94%, #0B1220);
+  border-color: rgba(52, 211, 153, 0.48);
+  box-shadow: var(--aero-rim-inset), 0 12px 30px rgba(0, 0, 0, 0.54);
+}
 .graph-path-pill::-webkit-scrollbar {
   display: none;
 }
@@ -1894,4 +1903,102 @@
   max-height: 264px;
   border-radius: 6px;
   object-fit: contain;
+}
+
+/* ============================================================
+   Precision Aero 2.0: Single-Node Floating Action Bar,
+   Hover Neighborhood Spotlighting & 1024px Drawer Ergonomics
+   ============================================================ */
+.graph-single-node-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  z-index: 19;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-default, var(--control-border));
+  background: var(--aero-glass-strong, color-mix(in srgb, var(--paper) 96%, transparent));
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--aero-rim-inset), 0 12px 32px rgba(15, 23, 42, 0.15);
+  animation: mw-pop-in 180ms var(--mw-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.graph-single-node-bar::-webkit-scrollbar {
+  display: none;
+}
+:root[data-appearance-mode="dark"] .graph-single-node-bar {
+  box-shadow: var(--aero-rim-inset), 0 14px 36px rgba(0, 0, 0, 0.52);
+}
+.graph-single-node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 2px;
+  max-width: 176px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.graph-single-node-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Hover neighborhood 1-hop illumination — crisply spotlights connected peers without jank */
+.graph-node.graph-related-node:not(.chosen):not(.graph-dimmed) {
+  border-color: color-mix(in srgb, var(--accent-fill) 52%, var(--border-default)) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-fill) 16%, transparent), var(--aero-card-hover-shadow) !important;
+  z-index: 6;
+}
+:root[data-appearance-mode="dark"] .graph-node.graph-related-node:not(.chosen):not(.graph-dimmed) {
+  border-color: color-mix(in srgb, var(--accent-fill) 62%, rgba(255, 255, 255, 0.16)) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-fill) 24%, transparent), 0 8px 24px rgba(0, 0, 0, 0.44) !important;
+}
+
+/* 1024x720 responsiveness when GraphInspectorDrawer is docked open */
+@media (max-width: 1160px) {
+  .graph-detail-drawer {
+    flex: 0 0 308px;
+    width: 308px;
+  }
+  .graph-single-node-pill {
+    max-width: 124px;
+  }
+  .graph-single-node-bar .graph-kind-badge {
+    display: none;
+  }
+}
+@media (max-width: 1060px) {
+  .graph-heading {
+    padding: 0 132px 0 12px;
+    gap: 5px;
+  }
+  .graph-heading .graph-seg-pill button {
+    padding: 3px 7px !important;
+    font-size: 11.5px;
+  }
+  .graph-heading .graph-kb-btn {
+    padding: 3px 8px !important;
+    font-size: 11.5px;
+  }
+  .graph-heading .graph-btn-label-full {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .graph-single-node-bar {
+    animation: none !important;
+  }
 }

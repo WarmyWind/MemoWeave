@@ -8,14 +8,15 @@
 //! Compile-time coverage across every `DesktopAction` variant is enforced by
 //! `app_control_coverage_tests.rs`.
 use crate::{
-    app_control_tools_kb::kb_domain_tools,
+    app_control_tools_kb::{exec_kb_query_with_cfg, kb_domain_tools},
     app_control_tools_ops::{ops_domain_tools, risk_capture_and_perception_with_root},
     app_control_tools_ui::{risk_export_knowledge_with_root, ui_domain_tools},
     desktop_root::DesktopRoot,
+    kb_retrieval_bridge::RetrievalBridgeConfig,
 };
 use memoweave_agent_host::{ParameterKind, ToolError, ToolImpactResolver, ToolRegistration};
 use memoweave_desktop::UiError;
-use memoweave_policy::{Channel, Resource, session_permissions::ToolImpact};
+use memoweave_policy::{Channel, Resource, UseScope, session_permissions::ToolImpact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
@@ -133,6 +134,15 @@ impl AppControlRegistry {
         Self::tool_spec(tool_name).map(|spec| (spec.risk_classifier)(args))
     }
 
+    /// Returns true if a tool reads, mutates, or exports long-term MemoWeave memory/KB data
+    /// and therefore MUST require `UseScope::LongTerm` on bridge requests.
+    pub fn is_memory_scoped_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "memoweave_kb_query" | "memoweave_kb_manage" | "memoweave_export_knowledge"
+        )
+    }
+
     /// Generates the canonical JSON payload for `GET /v1/tools/list`.
     pub fn list_mcp_tools() -> Value {
         let tools: Vec<Value> = Self::all_tools()
@@ -149,6 +159,41 @@ impl AppControlRegistry {
         json!({
             "schema_version": 1,
             "tools": tools,
+        })
+    }
+
+    /// Structured bridge health/quota diagnostics payload (never contains raw tokens).
+    pub fn bridge_diagnostics_payload(
+        root: Option<&DesktopRoot>,
+        calls_used: usize,
+        max_calls: usize,
+        memory_scope_authorized: bool,
+        allow_high_risk: bool,
+        active_connections: usize,
+        max_connections: usize,
+    ) -> Value {
+        let unlimited_calls = max_calls == usize::MAX;
+        let calls_remaining = if unlimited_calls {
+            Value::Null
+        } else {
+            json!(max_calls.saturating_sub(calls_used))
+        };
+        json!({
+            "ok": true,
+            "schema_version": 1,
+            "protocol_version": "2024-11-05",
+            "version": env!("CARGO_PKG_VERSION"),
+            "tool_count": Self::all_tools().len(),
+            "calls_used": calls_used,
+            "max_calls": if unlimited_calls { Value::Null } else { json!(max_calls) },
+            "calls_remaining": calls_remaining,
+            "unlimited_calls": unlimited_calls,
+            "memory_scope_authorized": memory_scope_authorized,
+            "high_risk_allowed": allow_high_risk,
+            "globally_stopped": root.is_some_and(DesktopRoot::is_globally_stopped),
+            "memory_enabled": root.is_some_and(|r| r.profile().memory_allowed(memoweave_policy::Stage::QueryDisplay)),
+            "active_connections": active_connections,
+            "max_connections": max_connections,
         })
     }
 
@@ -223,11 +268,40 @@ impl AppControlRegistry {
     }
 
     /// Executes a tool call received over the loopback HTTP bridge (`POST /v1/tools/call`).
+    #[allow(dead_code)]
     pub fn execute_from_bridge(
         root: &DesktopRoot,
         name: &str,
         arguments: &Value,
         allow_high_risk: bool,
+    ) -> BridgeToolCallOutcome {
+        Self::execute_from_bridge_internal(root, name, arguments, allow_high_risk, None)
+    }
+
+    /// Executes a tool call received over the loopback HTTP bridge while strictly enforcing
+    /// the caller's `RetrievalBridgeConfig` (`retrieval_scope`, `allowed_source_ids`,
+    /// `permit_source`, `allow_visual_chat_context`, and `allow_high_risk`).
+    pub fn execute_from_bridge_scoped(
+        root: &DesktopRoot,
+        name: &str,
+        arguments: &Value,
+        bridge_cfg: &RetrievalBridgeConfig,
+    ) -> BridgeToolCallOutcome {
+        Self::execute_from_bridge_internal(
+            root,
+            name,
+            arguments,
+            bridge_cfg.allow_high_risk,
+            Some(bridge_cfg),
+        )
+    }
+
+    fn execute_from_bridge_internal(
+        root: &DesktopRoot,
+        name: &str,
+        arguments: &Value,
+        allow_high_risk: bool,
+        bridge_cfg: Option<&RetrievalBridgeConfig>,
     ) -> BridgeToolCallOutcome {
         let Some(spec) = Self::tool_spec(name) else {
             return BridgeToolCallOutcome {
@@ -247,6 +321,19 @@ impl AppControlRegistry {
                 error: Some(BridgeToolError {
                     code: "invalid_arguments".into(),
                     message: "工具调用参数必须是 JSON 对象。".into(),
+                }),
+                approval_required: false,
+            };
+        }
+        if Self::is_memory_scoped_tool(name)
+            && bridge_cfg.is_some_and(|cfg| cfg.retrieval_scope != UseScope::LongTerm)
+        {
+            return BridgeToolCallOutcome {
+                ok: false,
+                result: None,
+                error: Some(BridgeToolError {
+                    code: "memory_scope_not_authorized".into(),
+                    message: "当前对话未授权读取或修改长期工作记忆。".into(),
                 }),
                 approval_required: false,
             };
@@ -284,7 +371,12 @@ impl AppControlRegistry {
                 approval_required: true,
             };
         }
-        match (spec.execute)(root, arguments) {
+        let exec_res = if name == "memoweave_kb_query" {
+            exec_kb_query_with_cfg(root, arguments, bridge_cfg)
+        } else {
+            (spec.execute)(root, arguments)
+        };
+        match exec_res {
             Ok(result) => {
                 let topics = (spec.topics_classifier)(arguments);
                 if !topics.is_empty() {

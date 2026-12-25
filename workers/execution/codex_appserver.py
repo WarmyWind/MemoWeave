@@ -120,14 +120,238 @@ def executable_metadata(executable,expected_version=None):
             if not all(field in definitions.get(name,{}).get('properties',{}) for field in fields):raise ProtocolFailure('incompatible_schema')
         return {'harness_version':match[1],'protocol_sha256':hashlib.sha256(raw).hexdigest()}
 
-_CODEX_MCP_LABELS = {
+MEMOWEAVE_TOOL_LABELS_CN = {
+    'memoweave_ui_preferences': '界面偏好设置',
+    'memoweave_export_knowledge': '导出知识档案',
+    'memoweave_kb_query': '查询知识图谱',
+    'memoweave_kb_manage': '维护知识图谱',
+    'memoweave_tasks_and_notices': '待办与通知',
+    'memoweave_capture_and_perception': '感知与录制控制',
+    'memoweave_app_settings': '应用偏好与简报',
+    'memoweave_agent_and_models': '模型与代理配置',
+    'memoweave_phone_sync': '手机同步管理',
+    'memoweave_workspace_navigate': '切换工作区视图',
+    'memoweave_kb_search': '检索记忆',
     'memoweave_search_memory': '检索记忆',
     'memoweave_query_kg': '查询知识图谱',
-    'memoweave_kb_query': '查询知识图谱',
     'memoweave_filter_timeline': '按时间筛选',
     'memoweave_get_source_slice': '读取来源片段',
     'memoweave_list_visual_sources': '检索视觉截图',
+    'search_memory': '检索记忆',
+    'query_kg': '查询知识图谱',
+    'filter_timeline': '按时间筛选',
+    'get_source_slice': '读取来源片段',
+    'list_visual_sources': '检索视觉截图',
 }
+
+MEMOWEAVE_ACTION_LABELS_CN = {
+    'search_memory': '检索记忆',
+    'query_kg': '查询图谱关联',
+    'filter_timeline': '筛选时间线',
+    'get_source_slice': '读取来源原文',
+    'list_visual_sources': '检索视觉截图',
+    'build_nodes_chat_context': '汇总节点上下文',
+    'backlinks': '查看反向链接',
+    'health_report': '知识库健康检查',
+    'list_watched_folders': '查看监控目录',
+    'list_voice_bookmarks': '查看语音重点标记',
+    'get_node_neighborhood': '展开节点邻域',
+    'list_open_commitments': '查看未完成待办',
+    'get_daily_digest': '生成工作摘要',
+    'create_node': '新建知识节点',
+    'update_node': '更新知识节点',
+    'delete_node': '删除知识节点',
+    'batch_delete_nodes': '批量删除节点',
+    'create_edge': '建立节点关联',
+    'delete_edge': '移除节点关联',
+    'merge_nodes': '合并重复节点',
+    'batch_group_project': '归组至项目',
+    'reorganize_selection': '智能整理节点',
+    'create_timeline_entry': '新增时间线记录',
+    'update_timeline_entry': '更新时间线记录',
+    'archive_items': '归档记录',
+    'unarchive_items': '取消归档',
+    'suggest_grooming': '检查整理建议',
+    'apply_grooming': '应用整理建议',
+    'undo': '撤销上一步操作',
+    'redo': '重做操作',
+    'link_mention': '关联潜在提及',
+    'reassign_audio_project': '调整录音所属项目',
+    'complete_commitment': '更新待办状态',
+    'quick_capture_note': '快速记录笔记',
+    'get': '读取偏好',
+    'set': '更新偏好',
+    'navigate': '跳转工作区',
+    'list_tasks': '查看工作待办',
+    'list_notices': '查看通知列表',
+    'mark_notice_read': '标记通知已读',
+    'mark_all_notices_read': '全部标记已读',
+    'get_reminder_settings': '查看提醒设置',
+    'set_reminder_settings': '更新提醒设置',
+    'get_status': '查看当前状态',
+    'pause_all': '暂停全部采集',
+    'resume_all': '恢复采集',
+    'get_policy': '读取感知策略',
+    'update_policy': '更新感知策略',
+    'snooze_today': '今日免打扰',
+    'update_hotwords': '更新语音热词',
+    'cleanup_short_noise': '清理短噪声录音',
+    'start_audio': '开启语音采集',
+    'start_screen': '开启屏幕采集',
+    'add_voice_bookmark': '添加语音重点标记',
+    'delete_voice_bookmark': '删除语音重点标记',
+    'generate_briefing': '生成工作简报',
+    'list_briefings': '查看历史简报',
+    'get_local_mcp_status': '查看本地 MCP 状态',
+    'set_local_mcp_enabled': '开关本地 MCP 服务',
+}
+
+_CODEX_MCP_LABELS = MEMOWEAVE_TOOL_LABELS_CN
+
+
+def strip_memoweave_tool_prefix(raw_name):
+    s = str(raw_name or '').strip()
+    low = s.lower()
+    for prefix in (
+        'mcp tool ', 'mcp_tool ', 'mcp:', 'mcp__memoweave_kb__',
+        'memoweave_kb:', 'memoweave_kb/', 'memoweave_kb.',
+    ):
+        if low.startswith(prefix):
+            s = s[len(prefix):].strip()
+            low = s.lower()
+    return s
+
+
+def summarize_memoweave_tool_call(raw_name, raw_args=None, raw_output=None):
+    """Build a calm Chinese Scheme 2A summary for any MemoWeave controlled tool call."""
+    clean_name = strip_memoweave_tool_prefix(raw_name)
+    low = clean_name.lower()
+    tool_cn = MEMOWEAVE_TOOL_LABELS_CN.get(low)
+    if not tool_cn:
+        for k, cn in MEMOWEAVE_TOOL_LABELS_CN.items():
+            if k in low:
+                tool_cn = cn
+                break
+    if not tool_cn:
+        return None
+    args = raw_args
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = None
+    action_cn = ''
+    arg_parts = []
+    if isinstance(args, dict):
+        act = str(args.get('action') or '').strip().lower()
+        if act:
+            action_cn = MEMOWEAVE_ACTION_LABELS_CN.get(act, '')
+        for k in ('query', 'query_or_project', 'q', 'keyword', 'title', 'entity', 'name', 'page', 'source_id', 'node_id'):
+            v = args.get(k)
+            if isinstance(v, str) and v.strip():
+                safe = sanitize_error_detail(v.strip(), limit=64) or ''
+                if safe:
+                    arg_parts.append(safe)
+                break
+        if args.get('font_size_px') is not None:
+            arg_parts.append(f'字体 {args.get("font_size_px")}px')
+        elif isinstance(args.get('font_preset'), str) and args.get('font_preset').strip():
+            arg_parts.append(f'字号 {args.get("font_preset").strip()}')
+        if isinstance(args.get('mode'), str) and args.get('mode').strip() in ('light', 'dark', 'system'):
+            mode_zh = {'light': '浅色模式', 'dark': '深色模式', 'system': '跟随系统'}.get(args['mode'].strip(), '')
+            if mode_zh:
+                arg_parts.append(mode_zh)
+        df = str(args.get('date_from') or args.get('date') or '').strip()
+        dt = str(args.get('date_to') or '').strip()
+        if df and dt:
+            arg_parts.append(f'{df}~{dt}')
+        elif df:
+            arg_parts.append(df)
+    head = action_cn if (action_cn and low in ('memoweave_kb_query', 'memoweave_kb_manage', 'memoweave_tasks_and_notices', 'memoweave_capture_and_perception', 'memoweave_app_settings', 'memoweave_agent_and_models', 'memoweave_phone_sync')) else (
+        f'{tool_cn}（{action_cn}）' if action_cn and action_cn != tool_cn else tool_cn
+    )
+    if arg_parts:
+        head = f'{head} · {" · ".join(arg_parts[:2])}'
+    out_brief = summarize_memoweave_tool_output(raw_output)
+    return (f'{head} → {out_brief}' if out_brief else head)[:280]
+
+
+def summarize_memoweave_tool_output(result):
+    if result is None:
+        return ''
+    obj = result
+    if isinstance(obj, list):
+        texts = []
+        for item in obj:
+            if isinstance(item, dict) and isinstance(item.get('text'), str):
+                texts.append(item['text'])
+            elif isinstance(item, dict) and isinstance(item.get('content'), dict) and isinstance(item['content'].get('text'), str):
+                texts.append(item['content']['text'])
+        obj = '\n'.join(texts) if texts else obj
+    if isinstance(obj, dict) and isinstance(obj.get('content'), list):
+        return summarize_memoweave_tool_output(obj['content'])
+    if isinstance(obj, str):
+        s = obj.strip()
+        if not s:
+            return ''
+        if s.startswith('{') or s.startswith('['):
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return ''
+        else:
+            return sanitize_error_detail(s.splitlines()[0], limit=72) or ''
+    if isinstance(obj, dict):
+        if obj.get('approval_required') is True:
+            return '需在织记中确认'
+        if obj.get('ok') is False and isinstance(obj.get('error'), dict):
+            code = str(obj['error'].get('code') or '')
+            if code == 'global_work_stopped':
+                return '已全局停止'
+            if code == 'memory_scope_not_authorized':
+                return '未授权读取记忆'
+            if code == 'call_limit_exceeded':
+                return '达到本轮查询上限'
+            return '未能执行'
+        inner = obj.get('result') if isinstance(obj.get('result'), dict) else obj
+        if isinstance(inner, dict):
+            if inner.get('status') == 'ambiguous' and isinstance(inner.get('candidates'), list):
+                return f'匹配到 {len(inner["candidates"])} 个候选项'
+            if isinstance(inner.get('focal_node'), dict):
+                n_cnt = len(inner.get('neighbors') or [])
+                t_cnt = len(inner.get('linked_timeline') or [])
+                return f'关联 {n_cnt} 个节点 · {t_cnt} 条记录'
+            if isinstance(inner.get('stats'), dict) and 'timeline_count' in inner['stats']:
+                st = inner['stats']
+                return f'汇总 {st.get("timeline_count", 0)} 条动态 · {st.get("open_commitment_count", 0)} 项待办'
+            for k, unit in (
+                ('commitments', '项待办'),
+                ('hits', '条记忆'),
+                ('results', '条结果'),
+                ('nodes', '个图谱节点'),
+                ('entries', '条时间线'),
+                ('items', '项'),
+                ('sources', '份来源'),
+                ('bookmarks', '条语音标记'),
+            ):
+                arr = inner.get(k)
+                if isinstance(arr, list):
+                    top = ''
+                    if arr and isinstance(arr[0], dict):
+                        top = str(arr[0].get('label') or arr[0].get('title') or arr[0].get('name') or '').strip()
+                        if '\\' in top or '/' in top:
+                            top = top.replace('\\', '/').rsplit('/', 1)[-1]
+                    return f'命中 {len(arr)} {unit}' + (f'（含 {top[:28]}）' if top else '')
+            if inner.get('navigated') is True:
+                return '已切换视图'
+            if isinstance(inner.get('current'), dict) and inner['current'].get('font_size_px'):
+                return f'已生效（字体 {inner["current"]["font_size_px"]}px）'
+            if inner.get('undo_available') is True and ('entry' in inner or 'node' in inner):
+                return '已保存（可撤销）'
+    if isinstance(obj, list):
+        return f'返回 {len(obj)} 条记录'
+    return ''
+
 
 def _brief_codex_mcp_args(args):
     if isinstance(args, str):
@@ -145,33 +369,13 @@ def _brief_codex_mcp_args(args):
     return ' · '.join(parts)[:110]
 
 def _brief_codex_mcp_result(result):
-    if not result: return ''
-    obj = result
-    if isinstance(obj, dict) and isinstance(obj.get('content'), list):
-        texts = [c.get('text', '') for c in obj['content'] if isinstance(c, dict) and isinstance(c.get('text'), str)]
-        obj = '\n'.join(texts) if texts else obj
-    if isinstance(obj, str):
-        s = obj.strip()
-        if s.startswith('{') or s.startswith('['):
-            try: obj = json.loads(s)
-            except Exception: return s.splitlines()[0][:72]
-        else:
-            return s.splitlines()[0][:72] if s else ''
-    if isinstance(obj, dict):
-        for k, unit in (('hits', '条记忆'), ('results', '条结果'), ('nodes', '个图谱节点'), ('entries', '条时间线'), ('sources', '份来源')):
-            arr = obj.get(k)
-            if isinstance(arr, list):
-                top = ''
-                if arr and isinstance(arr[0], dict):
-                    top = str(arr[0].get('label') or arr[0].get('title') or arr[0].get('name') or '').strip().replace('\\', '/').rsplit('/', 1)[-1]
-                return f'命中 {len(arr)} {unit}' + (f'（含 {top[:30]}）' if top else '')
-    return ''
+    return summarize_memoweave_tool_output(result)
 
 def _summarize_tool_item(item,status):
     item_id=str(item.get('id') or '')
     kind=str(item.get('type') or 'unknown')
     if kind=='commandExecution':
-        cmd=item.get('command') or ''
+        cmd=sanitize_error_detail(item.get('command') or '', limit=160) or ''
         summary=f'执行命令: {cmd}' if cmd else '执行本地命令'
     elif kind=='fileChange':
         changes=item.get('changes') or []
@@ -179,11 +383,17 @@ def _summarize_tool_item(item,status):
         summary=f'修改文件: {", ".join(paths[:4])}' if paths else '读写工作区文件'
     elif kind=='mcpToolCall':
         raw_tool=str(item.get('tool') or '').strip()
-        label=_CODEX_MCP_LABELS.get(raw_tool.lower(), raw_tool or '工具调用')
-        arg_brief=_brief_codex_mcp_args(item.get('arguments') or item.get('input'))
-        res_brief=_brief_codex_mcp_result(item.get('result') or item.get('output'))
-        head=f'{label} · {arg_brief}' if arg_brief else label
-        summary=f'{head} → {res_brief}' if res_brief else head
+        raw_args=item.get('arguments') or item.get('input')
+        raw_res=item.get('result') or item.get('output')
+        mw_summary=summarize_memoweave_tool_call(raw_tool, raw_args, raw_res)
+        if mw_summary:
+            summary=mw_summary
+        else:
+            label=_CODEX_MCP_LABELS.get(raw_tool.lower(), raw_tool or '工具调用')
+            arg_brief=_brief_codex_mcp_args(raw_args)
+            res_brief=_brief_codex_mcp_result(raw_res)
+            head=f'{label} · {arg_brief}' if arg_brief else label
+            summary=f'{head} → {res_brief}' if res_brief else head
     else:
         summary=f'工具步骤: {kind}'
     return {'id':item_id,'kind':kind,'summary':summary[:280],'status':status}
@@ -271,11 +481,13 @@ class AppServer:
         def drain():
             try:
                 if not (has_stream_tools and on_delta is not None):
-                    deque(iter(lambda:diagnostic_stream.read(8192),b''),maxlen=0)
+                    while not self.closed:
+                        chunk=diagnostic_stream.read(8192)
+                        if not isinstance(chunk,(bytes,bytearray)) or not chunk:break
                     return
-                while True:
+                while not self.closed:
                     raw=diagnostic_stream.readline(65536)
-                    if not raw:break
+                    if not isinstance(raw,(bytes,bytearray)) or not raw:break
                     if not self.turn_sent or self.closed or self._stdout_deltas_seen:
                         continue
                     if b'failed to parse ResponseItem from output_item.added' in raw:

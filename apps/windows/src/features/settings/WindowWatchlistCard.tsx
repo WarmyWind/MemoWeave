@@ -340,7 +340,7 @@ export function WindowWatchlistCard({
                     />
                     <span className="pcp-rule-meta" title={procSummary}>
                       {procSummary}
-                      {rule.capture_text ? ' · OCR' : ''}
+                      {rule.capture_text ? ' · 提取文字' : ''}
                       {rule.capture_images ? ' · 识图' : ''}
                     </span>
                     <button
@@ -403,10 +403,10 @@ export function WindowWatchlistCard({
                           <UiSwitch
                             checked={rule.capture_text}
                             disabled={disabled}
-                            ariaLabel="识别文字 OCR"
+                            ariaLabel="提取画面文字"
                             onCheckedChange={v => updateRule(rule.id, { capture_text: v })}
                           />
-                          <span>识别文字 (OCR)</span>
+                          <span>提取画面文字</span>
                         </label>
                         <label className="pcp-flag-toggle">
                           <UiSwitch

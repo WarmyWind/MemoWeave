@@ -1,7 +1,9 @@
 pub mod coalescer;
 pub mod contracts;
 pub use coalescer::*;
+pub mod episode;
 pub mod keyframes;
+pub mod perceptual;
 pub mod text_diff;
 pub mod text_parser;
 pub mod triggers;

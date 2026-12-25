@@ -12,6 +12,8 @@ import {useSavedChatSessions} from './app/useSavedChatSessions';
 import {buildAudioActivityToast} from './features/audio/audioActivityHelpers';
 import {AppErrorBoundary} from './components/AppErrorBoundary';
 import {AppUpdatePushBanner} from './components/AppUpdatePushBanner';
+import {KeyboardShortcutsModal} from './components/KeyboardShortcutsModal';
+import {resolveShortcutsOverlayAction} from './components/keyboardShortcutsData';
 import {SlimOnboardingBanner} from './components/SlimOnboardingBanner';
 import {WindowControls} from './components/ui/WindowControls';
 import {DesktopCloseDialog} from './features/source-controls/DesktopCloseDialog';
@@ -88,7 +90,7 @@ function App(){
  const refreshViewScope=useCallback(()=>setViewScopeRevision(n=>n+1),[]);
  const evidenceRevision=settingsRevision+dataRestrictionRevision,viewerRevision=evidenceRevision+viewScopeRevision;
  const [timelineTab,setTimelineTab]=useState<'records'|'observations'|'reports'>('records');
- const [taskDrawerOpen,setTaskDrawerOpen]=useState(false),[captureHubOpen,setCaptureHubOpen]=useState(false),[notificationsOpen,setNotificationsOpen]=useState(false),[searchOpen,setSearchOpen]=useState(false),[feedbackOpen,setFeedbackOpen]=useState(false);
+ const [taskDrawerOpen,setTaskDrawerOpen]=useState(false),[captureHubOpen,setCaptureHubOpen]=useState(false),[notificationsOpen,setNotificationsOpen]=useState(false),[searchOpen,setSearchOpen]=useState(false),[shortcutsOpen,setShortcutsOpen]=useState(false),[feedbackOpen,setFeedbackOpen]=useState(false);
  const [chatDraftPrompt,setChatDraftPrompt]=useState<{nonce:number;text:string}|null>(null),[focusedTask,setFocusedTask]=useState<string|null>(null);
  const [folderImportTrigger,setFolderImportTrigger]=useState<FolderImportTriggerRequest|null>(null),[audioAttributionOpenNonce,setAudioAttributionOpenNonce]=useState(0),[graphChatContext,setGraphChatContext]=useState<GraphChatContextRequest|null>(null);
  const [date,setDate]=useState(''),[error,setError]=useState(''),[calendar,setCalendar]=useState(false),[targetCursor,setTargetCursor]=useState<string|null>(null);
@@ -289,15 +291,41 @@ function App(){
 
  useEffect(()=>{
   function onKey(e:KeyboardEvent){
-   if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.isComposing&&e.key.toLowerCase()==='k'){e.preventDefault();setSearchOpen(v=>!v);return}
-   if(e.key==='Escape'&&!e.defaultPrevented){
-    if(captureHubOpen){setCaptureHubOpen(false);e.preventDefault();return}
-    if(taskDrawerOpen){setTaskDrawerOpen(false);e.preventDefault()}
+   if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.isComposing&&e.key.toLowerCase()==='k'){e.preventDefault();setShortcutsOpen(false);setSearchOpen(v=>!v);return}
+   const shortcutAction=resolveShortcutsOverlayAction(
+    {key:e.key,code:e.code,ctrlKey:e.ctrlKey,metaKey:e.metaKey,altKey:e.altKey,shiftKey:e.shiftKey,isComposing:e.isComposing,keyCode:e.keyCode,defaultPrevented:e.defaultPrevented},
+    (e.target as HTMLElement|null)??(document.activeElement as HTMLElement|null),
+    Boolean(searchOpen||shortcutsOpen||feedbackOpen||document.querySelector('dialog[open], [aria-modal="true"]')),
+   );
+   if(shortcutAction==='toggle'){
+    e.preventDefault();
+    e.stopPropagation();
+    setSearchOpen(false);
+    setShortcutsOpen(v=>!v);
+    return;
+   }
+   if(shortcutAction==='open'){
+    e.preventDefault();
+    e.stopPropagation();
+    setShortcutsOpen(true);
+    return;
+   }
+   if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&!e.isComposing&&e.key.toLowerCase()==='n'){
+    if(document.querySelector('dialog[open], [aria-modal="true"]'))return;
+    e.preventDefault();
+    e.stopPropagation();
+    userNavigated.current=true;onboarding.navigate();setSettings(false);setPage('chat');savedChat.onNewChat();
+    return;
+   }
+   if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing){
+    if(searchOpen||shortcutsOpen||document.querySelector('dialog[open], [aria-modal="true"]:not(.task-drawer)'))return;
+    if(taskDrawerOpen){setTaskDrawerOpen(false);e.preventDefault();e.stopPropagation();return}
+    if(captureHubOpen){setCaptureHubOpen(false);e.preventDefault();e.stopPropagation()}
    }
   }
-  window.addEventListener('keydown',onKey);
-  return()=>window.removeEventListener('keydown',onKey);
- },[captureHubOpen,taskDrawerOpen]);
+  window.addEventListener('keydown',onKey,true);
+  return()=>window.removeEventListener('keydown',onKey,true);
+ },[searchOpen,shortcutsOpen,feedbackOpen,captureHubOpen,taskDrawerOpen,onboarding,savedChat]);
 
  useEffect(()=>subscribeDataScopeChange(()=>{setChatQuote(null);setDataRestrictionRevision(n=>n+1)}),[]);
  useEffect(()=>{let active=true;request({kind:'get_status'}).then(async v=>{
@@ -327,6 +355,19 @@ function App(){
  function openGraphNode(nodeId:string){rememberTimeline();setPersonTarget(null);setGraphPeopleOpen(false);setGraphTarget(null);setGraphNodeTarget(nodeId);setPage('graph');setSettings(false)}
  function openTimelineEvent(eventId:string){rememberTimeline();setTarget(eventId);setTimelineTab('records');setPage('timeline');setSettings(false)}
  function openConversation(){rememberTimeline();setPage('chat');setSettings(false)}
+ async function toggleCaptureFromPalette(){
+  try{
+   const cur=await request({kind:'get_capture_control'});
+   if(cur.kind!=='capture_control')return;
+   if(cur.control.blocked_by_emergency){toast.warning('当前处于急停状态，请先在采集设置中恢复后台工作');return}
+   const next=await request(cur.control.paused?{kind:'resume_paused_capture',expected_version:cur.control.version}:{kind:'pause_all_capture'});
+   if(next.kind==='capture_control'){
+    toast.success(next.control.paused?'已暂停本机感知采集':'已恢复本机感知采集');
+    setSettingsRevision(n=>n+1);
+    polling.refreshCaptureStatus();
+   }
+  }catch(e){toast.error((e as Error).message||'切换感知采集状态失败')}
+ }
  async function startConversationalFolderImport(){
   if(pickingFolderRef.current)return;
   pickingFolderRef.current=true;
@@ -380,6 +421,7 @@ function App(){
 
  return <><Toaster key={toastAtTop?'toast-top':'toast-bottom'} position={toastAtTop?'top-center':'bottom-center'} offset={toastOnGraph?56:(toastOnChat?8:18)} expand={false} visibleToasts={1} theme={effectiveTheme} toastOptions={{duration:2800}}/><div className="app">
   <DesktopCloseDialog/>
+  <KeyboardShortcutsModal open={shortcutsOpen} onClose={()=>setShortcutsOpen(false)}/>
   <FeedbackModal
    open={feedbackOpen}
    onClose={()=>setFeedbackOpen(false)}
@@ -428,7 +470,33 @@ function App(){
    {(!settings&&(onboarding.open||page==='timeline'))&&<TimelineTopBar onboardingOpen={onboarding.open} page={page} timelineTab={timelineTab} date={date} today={status?.today} memoryReady={memoryReady} calendar={calendar} canGoNextDate={canGoNextDate} pending={timeline.pending} notice={timeline.notice} dateButtonRef={dateButton} onCommitDate={commitDate} onToggleCalendar={()=>setCalendar(v=>!v)} onSelectTab={tab=>{if(tab==='reports')setReportTarget(null);setTimelineTab(tab)}} onRefresh={refreshTimeline}/>}
    <AppUpdatePushBanner updater={autoUpdate} onOpenSettings={()=>openSettings('app_update')}/>
    <SlimOnboardingBanner runtimeStatus={polling.runtimeStatus} dismissed={polling.slimBannerDismissed} onDismiss={polling.dismissSlimBanner} onOpenRuntimeSettings={()=>openSettings('runtime')} onHydrated={polling.refreshStatus}/>
-   {searchOpen&&<Suspense fallback={null}><QuickSearchModal open={searchOpen} memoryReady={memoryReady} onClose={()=>setSearchOpen(false)} onOpenMemorySettings={()=>openSettings('memory')} onOpenTask={openTask} onOpenEvent={id=>{rememberTimeline();setTarget(id);setPage('timeline');setSettings(false);setTimelineTab('records')}} onOpenGraph={()=>{rememberTimeline();setPage('graph');setSettings(false)}} onOpenGraphNode={openGraphNode} onAskChat={prompt=>{rememberTimeline();setChatDraftPrompt({nonce:Date.now(),text:prompt});setPage('chat');setSettings(false)}}/></Suspense>}
+   {searchOpen&&<Suspense fallback={null}><QuickSearchModal
+     open={searchOpen}
+     memoryReady={memoryReady}
+     chatSessions={savedChat.sessions}
+     appearance={appearance}
+     today={status?.today}
+     capturePaused={Boolean(status?.sources.some(s=>s.state==='paused')||polling.audioStatus?.proactive_phase==='paused')}
+     captureBlocked={Boolean(status?.global_stopped)}
+     proactiveEnabled={Boolean(polling.audioStatus?.proactive_enabled)}
+     onClose={()=>setSearchOpen(false)}
+     onOpenMemorySettings={()=>openSettings('memory')}
+     onOpenTask={openTask}
+     onOpenEvent={id=>{rememberTimeline();setTarget(id);setPage('timeline');setSettings(false);setTimelineTab('records')}}
+     onOpenGraph={()=>{rememberTimeline();setGraphPeopleOpen(false);setPersonTarget(null);setPage('graph');setSettings(false)}}
+     onOpenGraphNode={openGraphNode}
+     onAskChat={prompt=>{rememberTimeline();setChatDraftPrompt({nonce:Date.now(),text:prompt});setPage('chat');setSettings(false)}}
+     onNewChat={()=>{rememberTimeline();setSettings(false);setPage('chat');savedChat.onNewChat()}}
+     onSelectChatSession={session=>{rememberTimeline();setSettings(false);setPage('chat');savedChat.onSelectSession(session)}}
+     onOpenTimelineDate={d=>{rememberTimeline();commitDate(d);setTimelineTab('records');setPage('timeline');setSettings(false)}}
+     onOpenPeople={()=>{rememberTimeline();setGraphTarget(null);setGraphNodeTarget(null);setPersonTarget(null);setGraphPeopleOpen(true);setGraphPeopleNonce(n=>n+1);setPage('graph');setSettings(false)}}
+     onOpenTasksDrawer={()=>{rememberTimeline();setFocusedTask(null);setTaskDrawerOpen(true)}}
+     onOpenSettingsTarget={openSettings}
+     onStartFolderImport={()=>void startConversationalFolderImport()}
+     onAppearanceChange={next=>{handleAppearanceChange(next);toast.success(`外观已切换为${next.mode==='system'?'跟随系统':next.mode==='dark'?'深色曜石':'浅色珍珠'}`)}}
+     onToggleCapture={()=>void toggleCaptureFromPalette()}
+     onOpenShortcuts={()=>setShortcutsOpen(true)}
+    /></Suspense>}
    {calendar&&date&&status&&<DatePicker selected={date} today={status.today} connected={status.core_ready} onCommit={commitDate} onDismiss={dismissCalendar}/>}
    {status?.mode==='demo'&&<div className="mode-banner" role="status">{status.chat_ready?'公开演示资料 · 已连接本机Codex，仅用于夹具验证':'演示适配器 · 示例不是真实采集，未连接Agent'}</div>}
    {status?.mode==='ui_contract'&&<div className="mode-banner" role="status">{status.detail}</div>}

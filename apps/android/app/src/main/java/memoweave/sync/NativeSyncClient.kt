@@ -19,6 +19,13 @@ import java.util.UUID
 @Serializable
 data class PairedHost(val endpoint: String, val certificate: String, val fingerprint: String, val primaryDeviceId: String? = null)
 
+enum class KbSyncModeKind {
+    NONE,
+    DELTA_NOT_MODIFIED,
+    DELTA_INCREMENTAL,
+    FULL_SNAPSHOT,
+}
+
 data class PhoneSyncStatus(
     val paired: Boolean = false,
     val busy: Boolean = false,
@@ -31,6 +38,7 @@ data class PhoneSyncStatus(
     val lastSuccessElapsedMs: Long? = null,
     val lastSyncFailed: Boolean = false,
     val lastSyncClock: String? = null,
+    val lastKbSyncMode: KbSyncModeKind = KbSyncModeKind.NONE,
 )
 
 object PhoneSyncView {
@@ -89,7 +97,11 @@ class NativeSyncClient(
             expectedDeviceId = expectedId,
             timeoutMs = timeoutMs,
             context = context,
+            lastKnownEndpoint = currentHost.endpoint,
         ) ?: return null
+        if (supportsKbDeltaFeature(found.features)) {
+            deltaUnsupportedFingerprints.remove(currentHost.fingerprint)
+        }
         val relocation = LanDesktopDiscovery.applyEndpointRelocation(currentHost, found)
         if (!relocation.matched) return null
         if (relocation.changed) {
@@ -170,13 +182,54 @@ class NativeSyncClient(
                 refreshControls()
             }
         }
-        return requireNotNull(paired())
+        val pairedHost = requireNotNull(paired())
+        deltaUnsupportedFingerprints.remove(pairedHost.fingerprint)
+        return pairedHost
     }
 
     companion object {
         private const val AUTO_RELOCATE_COOLDOWN_MS = 10_000L
         @Volatile
         private var lastAutoRelocateElapsedMs = -AUTO_RELOCATE_COOLDOWN_MS
+        private val deltaUnsupportedFingerprints = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        internal fun isDeltaProtocolRejection(error: Throwable): Boolean =
+            error is java.io.EOFException ||
+                error is IllegalArgumentException ||
+                error is IllegalStateException
+
+        internal fun markHostDeltaUnsupported(fingerprint: String) {
+            deltaUnsupportedFingerprints.add(fingerprint)
+        }
+
+        internal fun clearHostDeltaUnsupported(fingerprint: String) {
+            deltaUnsupportedFingerprints.remove(fingerprint)
+        }
+
+        internal fun isHostDeltaUnsupported(fingerprint: String): Boolean =
+            deltaUnsupportedFingerprints.contains(fingerprint)
+
+        internal fun executeSmartDeltaWithFallback(
+            hostFingerprint: String,
+            runDelta: () -> KbDeltaApplyOutcome,
+            runLegacyFull: () -> Unit,
+        ): KbDeltaApplyOutcome {
+            if (isHostDeltaUnsupported(hostFingerprint)) {
+                runLegacyFull()
+                return KbDeltaApplyOutcome.APPLIED_FULL
+            }
+            return try {
+                runDelta()
+            } catch (err: Exception) {
+                if (!isDeltaProtocolRejection(err)) throw err
+                // Only mark the host delta-unsupported AFTER legacy v1 fallback succeeds.
+                // A transient Wi-Fi drop or Desktop sleep throws EOFException on BOTH paths
+                // and must NEVER permanently downgrade a delta-capable Desktop.
+                runLegacyFull()
+                markHostDeltaUnsupported(hostFingerprint)
+                KbDeltaApplyOutcome.APPLIED_FULL
+            }
+        }
 
         data class ParsedPairPayload(val host: PairedHost, val cert: ByteArray, val token: String)
 
@@ -275,6 +328,56 @@ class NativeSyncClient(
         val req = CompanionRequest.KbQuery(month, date, query, archiveMode)
         syncUntilCurrent(companion = req)
         return requireNotNull(req.snapshot)
+    }
+
+    /**
+     * Negotiates `mobile-kb-delta-v1` (NotModified / Delta / Full with canonical SHA-256 ETag)
+     * and falls back transparently to legacy v1 `MobileKbQuery` when paired with an older Desktop.
+     * Self-heals automatically with a full fetch if local baseline ETag verification ever mismatches.
+     */
+    fun queryMobileKbSmart(
+        month: String? = null,
+        date: String? = null,
+        query: String? = null,
+        archiveMode: String? = "all",
+    ): KbDeltaApplyOutcome {
+        val host = requireNotNull(paired())
+        return executeSmartDeltaWithFallback(
+            hostFingerprint = host.fingerprint,
+            runDelta = {
+                val kbStore = MobileKbRepository.get(context)
+                val scopeKey = buildKbDeltaScopeKey(month, date, query, archiveMode)
+                val (knownEtag, knownCursor) = kbStore.deltaSyncHintForScope(scopeKey)
+                val req = CompanionRequest.KbDeltaQuery(
+                    month = month,
+                    date = date,
+                    query = query,
+                    archiveMode = archiveMode,
+                    knownEtag = knownEtag,
+                    knownCursor = knownCursor,
+                )
+                syncUntilCurrent(companion = req)
+                val outcome = req.outcome ?: KbDeltaApplyOutcome.ETAG_MISMATCH
+                if (outcome == KbDeltaApplyOutcome.ETAG_MISMATCH) {
+                    // Self-heal once with a clean full delta request (knownEtag = null).
+                    val fullReq = CompanionRequest.KbDeltaQuery(
+                        month = month,
+                        date = date,
+                        query = query,
+                        archiveMode = archiveMode,
+                        knownEtag = null,
+                        knownCursor = null,
+                    )
+                    syncUntilCurrent(companion = fullReq)
+                    fullReq.outcome ?: KbDeltaApplyOutcome.APPLIED_FULL
+                } else {
+                    outcome
+                }
+            },
+            runLegacyFull = {
+                queryMobileKb(month = month, date = date, query = query, archiveMode = archiveMode)
+            },
+        )
     }
 
     fun mutateMobileKb(

@@ -81,6 +81,12 @@ export function ChatStarterGrid({
           <span className="starter-card-desc">{item.desc}</span>
         </button>
       ))}
+      <div className="chat-welcome-shortcuts" aria-label="快捷操作提示">
+        <span><kbd>Ctrl+K</kbd> 极速检索</span>
+        <span><kbd>/</kbd> 办公模板</span>
+        <span><kbd>@</kbd> 引用图谱实体</span>
+        <span><kbd>Ctrl+/</kbd> 快捷键</span>
+      </div>
     </div>
   );
 }

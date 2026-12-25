@@ -425,6 +425,7 @@ impl DesktopPi {
         Ok(session.broker.clone())
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn prepare_recall_test_question(&self, id: RunId) -> Result<(), UiError> {
         let session = self.session(id)?;
         let scope = session.query.prepare(RunId::new(), 1, BuiltinScopeChoice::Automatic, &[], false)?;

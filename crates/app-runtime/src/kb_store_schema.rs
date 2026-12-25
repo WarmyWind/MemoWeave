@@ -165,6 +165,26 @@ pub fn watched_folders_and_audio_bookmarks_migration() -> Migration {
     }
 }
 
+/// Additive covering indexes eliminating full-table scans on KB graph listing,
+/// timeline range queries, recency retrieval, merge target lookup, and pending bookmarks.
+pub fn hot_path_indexes_migration() -> Migration {
+    Migration {
+        owner: "KBG",
+        version: 11,
+        tables: &[],
+        sql: "CREATE INDEX IF NOT EXISTS kbg_nodes_active_created_idx ON kbg_nodes(deleted, created_ms DESC);
+        CREATE INDEX IF NOT EXISTS kbg_nodes_active_updated_idx ON kbg_nodes(deleted, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS kbg_nodes_kind_active_idx ON kbg_nodes(kind, updated_ms DESC) WHERE deleted=0;
+        CREATE INDEX IF NOT EXISTS kbg_nodes_project_active_idx ON kbg_nodes(project_id, deleted);
+        CREATE INDEX IF NOT EXISTS kbg_timeline_active_occurred_idx ON kbg_timeline_entries(deleted, occurred_ms DESC);
+        CREATE INDEX IF NOT EXISTS kbg_timeline_source_active_idx ON kbg_timeline_entries(source_type, occurred_ms DESC) WHERE deleted=0;
+        CREATE INDEX IF NOT EXISTS kbg_edges_active_updated_idx ON kbg_edges(deleted, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS kbg_node_merges_target_idx ON kbg_node_merges(target_id);
+        CREATE INDEX IF NOT EXISTS kbg_node_index_state_hash_idx ON kbg_node_index_state(node_id, content_hash);
+        CREATE INDEX IF NOT EXISTS kbg_audio_bookmarks_pending_idx ON kbg_audio_bookmarks(created_at DESC) WHERE timeline_entry_id IS NULL;",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredKbNode {
     pub id: String,

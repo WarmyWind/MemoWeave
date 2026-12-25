@@ -1,4 +1,4 @@
-import { CloudDownload, Square } from 'lucide-react';
+import { CloudDownload, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -16,6 +16,7 @@ import {
   clampProgressPercent,
   formatHydrationBytes,
   formatHydrationStage,
+  formatRuntimeComponentLabel,
   isHydrationCancelledError,
   isSafeHttpDownloadUrl,
   resolveComponentManifestDefaults,
@@ -175,6 +176,10 @@ export function RuntimeOnlineHydrationForm({
   const showProgress = Boolean(progress && progress.state !== 'idle');
   const stage = formatHydrationStage(progress?.state ?? 'idle');
   const pct = clampProgressPercent(progress?.percent ?? 0);
+  const defaults = resolveComponentManifestDefaults(status, compId);
+  const isActiveTransfer =
+    progress?.state === 'downloading' || progress?.state === 'verifying' || progress?.state === 'extracting';
+  const canStart = Boolean(connected && !busy && downloadUrl.trim() && isValidSha256Hex(expectedSha));
 
   return (
     <div className="bkp-card rdist-online-card" aria-labelledby="rdist-online-title">
@@ -182,51 +187,11 @@ export function RuntimeOnlineHydrationForm({
         <div className="bkp-card-title-group">
           <strong id="rdist-online-title" className="bkp-card-title">
             <CloudDownload size={14} aria-hidden="true" />
-            在线下载并校验组件
+            在线下载并安装离线组件
           </strong>
-          <small>自动适配中国大陆加速节点与多节点故障切换，支持 HTTP Range 断点续传与强制 SHA-256 校验。</small>
+          <small>自动适配中国大陆加速节点与多节点故障切换，支持断点续传与安全完整性校验。</small>
         </div>
-      </div>
-
-      <div className="bkp-two-col">
-        <label className="bkp-field">
-          <span>目标组件</span>
-          <UiSelect
-            ariaLabel="在线下载目标组件"
-            value={compId}
-            disabled={!connected || busy}
-            onValueChange={v => onSelectComponent(v as RuntimeComponentId)}
-            options={[
-              { value: 'local-runtime', label: 'local-runtime（本地识别与执行组件）' },
-              { value: 'pi-runtime', label: 'pi-runtime（内置代理运行环境）' },
-            ]}
-          />
-        </label>
-        <label className="bkp-field">
-          <span>组件下载地址（HTTPS / 回环）</span>
-          <input
-            type="url"
-            aria-label="组件下载地址"
-            placeholder="https://releases.example.com/local-runtime.zip"
-            disabled={!connected || busy}
-            value={downloadUrl}
-            onChange={e => { manualUrlRef.current = true; setDownloadUrl(e.target.value); setError(''); }}
-          />
-        </label>
-      </div>
-
-      <label className="bkp-field">
-        <span>预期 SHA-256 校验值（64 位十六进制）</span>
-        <div className="bkp-input-row">
-          <input
-            type="text"
-            aria-label="在线下载预期 SHA-256 校验值"
-            placeholder="输入 64 位 SHA-256 摘要"
-            spellCheck={false}
-            disabled={!connected || busy}
-            value={expectedSha}
-            onChange={e => { manualShaRef.current = true; setExpectedSha(e.target.value); setError(''); }}
-          />
+        <div className="bkp-head-right">
           {progress?.state === 'downloading' ? (
             <button
               type="button"
@@ -241,29 +206,91 @@ export function RuntimeOnlineHydrationForm({
             <button
               type="button"
               className="btn-primary bkp-action-btn"
-              disabled={!connected || busy || !downloadUrl.trim() || !isValidSha256Hex(expectedSha)}
+              disabled={!canStart}
               onClick={() => void handleDownloadHydrate()}
             >
-              <CloudDownload size={14} aria-hidden="true" />
-              <span>{busy ? '下载校验中…' : progress?.state === 'cancelled' ? '继续断点下载' : '在线下载并校验'}</span>
+              {error ? <RotateCcw size={13} aria-hidden="true" /> : <CloudDownload size={14} aria-hidden="true" />}
+              <span>
+                {busy
+                  ? '下载校验中…'
+                  : error
+                    ? '重试下载安装'
+                    : progress?.state === 'cancelled'
+                      ? '继续断点下载'
+                      : defaults.installed
+                        ? '重新下载并校验'
+                        : '一键下载并安装'}
+              </span>
             </button>
           )}
         </div>
+      </div>
+
+      <label className="bkp-field">
+        <span>选择目标组件</span>
+        <UiSelect
+          ariaLabel="在线下载目标组件"
+          value={compId}
+          disabled={!connected || busy}
+          onValueChange={v => onSelectComponent(v as RuntimeComponentId)}
+          options={[
+            { value: 'local-runtime', label: '离线语音与文字识别组件（语音转录 / 画面文字 / 语义检索）' },
+            { value: 'pi-runtime', label: '内置助手运行环境' },
+          ]}
+        />
       </label>
+
+      <details className="settings-disclosure rdist-feed-disclosure" open={!defaults.readyForAutoDownload}>
+        <summary>
+          <span className="bkp-summary-left">
+            <SlidersHorizontal size={13} aria-hidden="true" />
+            高级：自定义组件下载地址与完整性校验摘要
+          </span>
+        </summary>
+        <div className="bkp-remote-body">
+          <div className="bkp-two-col">
+            <label className="bkp-field">
+              <span>组件下载地址（HTTPS / 本机回环）</span>
+              <input
+                type="url"
+                aria-label="组件下载地址"
+                placeholder="https://releases.example.com/local-runtime.zip"
+                disabled={!connected || busy}
+                value={downloadUrl}
+                onChange={e => { manualUrlRef.current = true; setDownloadUrl(e.target.value); setError(''); }}
+              />
+            </label>
+            <label className="bkp-field">
+              <span>预期完整性校验值（64 位十六进制）</span>
+              <input
+                type="text"
+                aria-label="在线下载预期 SHA-256 校验值"
+                placeholder="输入 64 位校验摘要"
+                spellCheck={false}
+                disabled={!connected || busy}
+                value={expectedSha}
+                onChange={e => { manualShaRef.current = true; setExpectedSha(e.target.value); setError(''); }}
+              />
+            </label>
+          </div>
+        </div>
+      </details>
 
       {showProgress && progress && (
         <div className="rdist-progress-box" data-tone={stage.tone} role="status" aria-live="polite">
           <div className="rdist-progress-head">
-            <strong>
-              {progress.component_id ? `${progress.component_id} · ` : ''}
-              {stage.label}
+            <strong data-component-id={progress.component_id || undefined}>
+              {formatRuntimeComponentLabel(progress.component_id)} · {stage.label}
             </strong>
             <span className="rdist-progress-nums">
               {pct}% · {formatHydrationBytes(progress.downloaded_bytes, progress.total_bytes)}
             </span>
           </div>
           <div className="rdist-progress-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-            <div className="rdist-progress-fill" style={{ width: `${pct}%` }} />
+            <div
+              className={`rdist-progress-fill${isActiveTransfer ? ' is-animated' : ''}`}
+              style={{ width: `${pct}%` }}
+            />
           </div>
           {progress.detail && progress.detail !== stage.label && (
             <small className="rdist-progress-detail">{progress.detail}</small>
@@ -271,7 +298,20 @@ export function RuntimeOnlineHydrationForm({
         </div>
       )}
 
-      {error && <p className="bkp-inline-err" role="alert">{error}</p>}
+      {error && (
+        <div className="rdist-inline-err-row" role="alert">
+          <p className="bkp-inline-err">{error}</p>
+          <button
+            type="button"
+            className="btn-secondary rdist-retry-btn"
+            disabled={!canStart}
+            onClick={() => void handleDownloadHydrate()}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>重试</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

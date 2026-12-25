@@ -179,8 +179,10 @@ function requestBridge(method, endpoint, payload, signal, timeoutMs) {
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', (err) => {
-      const code = err?.message === 'cancelled' ? 'cancelled' : 'bridge_unreachable';
-      finish({ statusCode: 0, ok: false, text: JSON.stringify({ error: code }) });
+      const msg = err?.message || '';
+      const code = msg === 'cancelled' ? 'cancelled' : msg === 'timeout' ? 'bridge_timeout' : 'bridge_unreachable';
+      const retryable = code === 'bridge_timeout' || code === 'bridge_unreachable';
+      finish({ statusCode: 0, ok: false, text: JSON.stringify({ ok: false, retryable, error: { code, message: code === 'bridge_timeout' ? '织记本地桥接响应超时，可稍后重试一次。' : code } }) });
     });
     if (body) req.write(body);
     req.end();
@@ -313,8 +315,34 @@ function makeTool(spec, useUnified) {
         };
       }
       if (!res.ok) {
+        let errText = res.text;
+        if (res.statusCode === 429) {
+          errText = JSON.stringify({
+            ok: false,
+            retryable: false,
+            error: {
+              code: 'call_limit_exceeded',
+              message: '本轮工具调用次数已达上限，请直接基于已获取信息作答，切勿继续重试。',
+              calls_remaining: 0,
+            },
+          });
+        } else if (res.statusCode === 403) {
+          let parsedErr = null;
+          try { parsedErr = JSON.parse(res.text); } catch { parsedErr = null; }
+          const errCode = parsedErr?.error?.code || parsedErr?.error || 'forbidden';
+          errText = JSON.stringify({
+            ok: false,
+            retryable: false,
+            error: {
+              code: String(errCode),
+              message: errCode === 'memory_scope_not_authorized'
+                ? '当前对话未授权读取或修改长期工作记忆，请勿重复调用知识库工具。'
+                : '织记本地桥接拒绝了本次请求。',
+            },
+          });
+        }
         return {
-          content: [{ type: 'text', text: res.text }],
+          content: [{ type: 'text', text: errText }],
           details: {},
           isError: true,
         };

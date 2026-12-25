@@ -345,6 +345,7 @@ export function PhoneSyncPane({connected, onChanged}: {connected: boolean; onCha
   const revision = useRef(0);
   const pairingBaselineRef = useRef<Set<string> | null>(null);
   const codeActiveRef = useRef(false);
+  const qrZoomPrevFocusRef = useRef<HTMLElement | null>(null);
   codeActiveRef.current = Boolean(code);
 
   useEffect(() => {
@@ -422,14 +423,21 @@ export function PhoneSyncPane({connected, onChanged}: {connected: boolean; onCha
 
   useEffect(() => {
     if (!qrZoomOpen) return;
+    qrZoomPrevFocusRef.current = document.activeElement as HTMLElement | null;
     function onKey(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
         setQrZoomOpen(false);
+        const prev = qrZoomPrevFocusRef.current;
+        requestAnimationFrame(() => {
+          if (prev && prev.isConnected) prev.focus({ preventScroll: true });
+        });
       }
     }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [qrZoomOpen]);
 
   const zoomQrSvg = useMemo(() => {
@@ -657,7 +665,31 @@ export function PhoneSyncPane({connected, onChanged}: {connected: boolean; onCha
           )}
 
           {settings.devices.length === 0 && (
-            <p className="muted" style={{marginTop: 10}}>还没有已配对手机。</p>
+            <div className="phone-empty-state" data-testid="phone-empty-state" role="status">
+              <div className="phone-empty-head">
+                <div>
+                  <strong>还没有已配对手机</strong>
+                  <p className="muted">
+                    使用 Android 伴侣端扫码即可端到端加密直连同步，离线照常收音、回到局域网自动同步，无需经过云端中转。
+                  </p>
+                </div>
+                {settings.can_pair && !code && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busy}
+                    onClick={() => void change({kind: 'create_phone_pair_code'})}
+                  >
+                    立即生成配对二维码
+                  </button>
+                )}
+              </div>
+              <ol className="phone-empty-steps" aria-label="配对步骤">
+                <li><span>1</span>{settings.listener ? '局域网监听已开启' : '开启上方局域网监听'}</li>
+                <li><span>2</span>生成配对二维码或 6 位同步码</li>
+                <li><span>3</span>手机扫码直连并自动启用持久同步</li>
+              </ol>
+            </div>
           )}
 
           {settings.devices.map(device => (

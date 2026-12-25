@@ -224,17 +224,27 @@ fn score_project_against_transcript(
 ) -> f32 {
     let mut best: f32 = 0.0;
 
-    // 1. Exact / substring match on project title or aliases.
+    // 1. Exact / word-boundary substring match on project title, bilingual parenthetical aliases, or explicit aliases.
     let title_lc = project.title.to_lowercase();
     let title_chars = title_lc.chars().count();
-    if title_chars >= 2 && transcript_lc.contains(&title_lc) {
+    if title_chars >= 2 && kb_index::contains_exact_phrase(transcript_lc, &title_lc) {
         best = best.max(if title_chars >= 4 { 0.90 } else { 0.80 });
     }
-    for alias in &project.aliases {
+    let all_aliases =
+        crate::kb_context::dedup_resolver::extract_bilingual_aliases(&project.title, &project.aliases);
+    for alias in &all_aliases {
         let al = alias.trim().to_lowercase();
         let ac = al.chars().count();
-        if ac >= 2 && transcript_lc.contains(&al) {
+        if ac >= 2 && al != title_lc && kb_index::contains_exact_phrase(transcript_lc, &al) {
             best = best.max(if ac >= 4 { 0.86 } else { 0.76 });
+        }
+    }
+
+    // 1b. Corroborated ASR phonetic homophone match (e.g. "星乔迁移工程" -> "星桥迁移工程", "北极星带号" -> "北极星代号").
+    if best < 0.72 {
+        let ph = kb_index::phonetic_title_match_score(transcript, &project.title, &all_aliases);
+        if ph >= 0.70 {
+            best = best.max((0.68 + (ph as f32 - 0.70) * 0.45).min(0.82));
         }
     }
 

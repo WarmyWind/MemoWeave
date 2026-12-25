@@ -9,7 +9,7 @@ export function BuiltinPreparation({session,onTask,onRetry,retrying}:{session:Bu
  const messages:Record<typeof plan.state,string>={
   awaiting_acceptance:'所需副本已核验，任务已更新为待验收。',
   stage_pending:'文件结果已保留，任务阶段尚未确认。',
-  partial:'本次准备尚有缺口，任务阶段未更新。',
+  partial:'本次准备尚未完全就绪，任务阶段暂未更新。',
   output_unknown:'文件保存状态待核对，请查看已保存的副本。',
   preparing:'正在准备，所有所需副本核验后会更新任务阶段。',
  };

@@ -1,8 +1,7 @@
 import { Fragment, useMemo, type ReactNode } from 'react';
 import type { ChatCitation } from '../../bridge';
-import { splitSourcePath } from '../../lib/formatPath';
 import { BuiltinAnswer } from './BuiltinAnswer';
-import { cleanSnippetText } from './SourcesDrawer';
+import { InlineCitationBadge } from './InlineCitationPopover';
 import { resolveCitationToken } from './markdownUtils';
 
 export type AstBlock =
@@ -82,28 +81,7 @@ function inlineCitations(
   return text.split(/(\[[SC]\d{1,2}\]|\bS\d{1,2}\b)/ig).map((part, idx) => {
     const hit = resolveCitationToken(part, citationMap);
     if (!hit) return <Fragment key={idx}>{part}</Fragment>;
-    const isContext = hit.source_kind === 'context' || /^C\d{1,2}$/i.test(hit.id);
-    const shortName = splitSourcePath(hit.label).name || hit.label;
-    return (
-      <span key={idx} className="inline-citation-wrap">
-        <button
-          type="button"
-          className="inline-citation-chip"
-          data-citation-id={hit.id}
-          data-kind={isContext ? 'context' : undefined}
-          title={`查看来源：${shortName}`}
-          onClick={() => onOpenCitation?.(hit.id)}
-        >
-          {hit.id}
-        </button>
-        <span className="inline-citation-tooltip" role="tooltip">
-          <strong>{hit.id} · {shortName}</strong>
-          {(hit.text?.trim() || isContext) && (
-            <small>{cleanSnippetText(hit.text?.trim() || '已由本地工作服务核验背景摘要。').slice(0, 140)}</small>
-          )}
-        </span>
-      </span>
-    );
+    return <InlineCitationBadge key={idx} hit={hit} onOpen={onOpenCitation} />;
   });
 }
 

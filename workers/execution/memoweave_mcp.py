@@ -10,7 +10,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +29,33 @@ _LOCAL_MCP_HINT = (
     '织记「本地 MCP 控制服务」未启用或未运行。'
     '请在织记客户端「设置」中开启「本地 MCP 控制服务」后重试。'
 )
+
+MCP_RESOURCES = [
+    {
+        'uri': 'memoweave://status/bridge',
+        'name': '织记本地 MCP 桥接健康与配额',
+        'description': '只读查看本地控制桥接运行状态、权限边界与当前剩余调用配额（不含敏感令牌）。',
+        'mimeType': 'application/json',
+    },
+    {
+        'uri': 'memoweave://kb/health',
+        'name': '织记知识库健康报告',
+        'description': '只读查看知识图谱节点/边规模、孤立节点与索引健康摘要。',
+        'mimeType': 'application/json',
+    },
+    {
+        'uri': 'memoweave://kb/open-commitments',
+        'name': '织记未完成待办与承诺清单',
+        'description': '只读获取当前所有未完成待办、逾期项及关联项目。',
+        'mimeType': 'application/json',
+    },
+    {
+        'uri': 'memoweave://kb/daily-digest',
+        'name': '织记今日工作与记忆摘要',
+        'description': '只读获取今日时间线动态、活跃知识节点、语音重点标记及未完成待办汇总。',
+        'mimeType': 'application/json',
+    },
+]
 
 _TOOL_ENDPOINTS = {
     'memoweave_search_memory': '/v1/search_memory',
@@ -312,6 +341,165 @@ def _call_bridge(endpoint, arguments):
     return _call_legacy_endpoint(url, token, endpoint, arguments)
 
 
+def _format_bridge_http_error(status_code, raw_text, *, mode='ephemeral', elapsed_ms=0):
+    parsed = None
+    if raw_text:
+        try:
+            obj = json.loads(raw_text)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+    if status_code == 429:
+        return json.dumps(
+            {
+                'ok': False,
+                'retryable': False,
+                'elapsed_ms': elapsed_ms,
+                'error': {
+                    'code': 'call_limit_exceeded',
+                    'message': '本轮工具调用次数已达上限，请直接基于已获取的记忆与结果回答用户，切勿继续重试。',
+                    'calls_remaining': 0,
+                },
+            },
+            ensure_ascii=False,
+        )
+    if status_code == 403:
+        code = (
+            (parsed.get('error', {}).get('code') if isinstance(parsed.get('error'), dict) else parsed.get('error'))
+            if isinstance(parsed, dict)
+            else None
+        ) or 'forbidden'
+        if code == 'memory_scope_not_authorized':
+            msg = '当前对话未授权读取或修改长期工作记忆，请勿重复调用知识库工具。'
+        else:
+            msg = '织记本地桥接拒绝了本次请求（安全边界校验未通过）。'
+        return json.dumps(
+            {
+                'ok': False,
+                'retryable': False,
+                'elapsed_ms': elapsed_ms,
+                'error': {'code': str(code), 'message': msg},
+            },
+            ensure_ascii=False,
+        )
+    if status_code == 401:
+        msg = _LOCAL_MCP_HINT if mode == 'local' else '织记桥接鉴权失败，令牌已失效或已轮换。'
+        return json.dumps(
+            {
+                'ok': False,
+                'retryable': mode == 'local',
+                'elapsed_ms': elapsed_ms,
+                'error': {'code': 'unauthorized', 'message': msg},
+            },
+            ensure_ascii=False,
+        )
+    if status_code == 413:
+        return json.dumps(
+            {
+                'ok': False,
+                'retryable': False,
+                'elapsed_ms': elapsed_ms,
+                'error': {'code': 'payload_too_large', 'message': '工具调用参数体积超出上限，请精简参数后重试。'},
+            },
+            ensure_ascii=False,
+        )
+    if status_code == 408:
+        return json.dumps(
+            {
+                'ok': False,
+                'retryable': True,
+                'elapsed_ms': elapsed_ms,
+                'error': {'code': 'request_timeout', 'message': '织记本地桥接处理超时，可稍后重试一次。'},
+            },
+            ensure_ascii=False,
+        )
+    if raw_text:
+        return raw_text
+    return json.dumps(
+        {
+            'ok': False,
+            'retryable': status_code >= 500,
+            'elapsed_ms': elapsed_ms,
+            'error': {'code': f'http_{status_code}', 'message': f'织记桥接返回 HTTP {status_code}。'},
+        },
+        ensure_ascii=False,
+    )
+
+
+def _fetch_bridge_health(*, local_instance=False, discovery_file=None):
+    url, token, mode, err_code, err_msg = resolve_bridge_target(
+        local_instance=local_instance,
+        discovery_file=discovery_file,
+    )
+    if not url or not token:
+        return json.dumps(
+            {
+                'ok': False,
+                'mode': mode,
+                'error': {'code': err_code or 'local_mcp_not_running', 'message': err_msg or _LOCAL_MCP_HINT},
+            },
+            ensure_ascii=False,
+        ), True
+    req = urllib.request.Request(
+        url + '/v1/health',
+        headers=_auth_headers(token),
+        method='GET',
+    )
+    try:
+        with _OPENER.open(req, timeout=_LIST_TIMEOUT_SECS) as resp:
+            raw = resp.read(_MAX_RESPONSE_BYTES).decode('utf8', errors='replace')
+            return raw, False
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405, 501):
+            # Older bridge without /v1/health: synthesize safe status via memoweave_agent_and_models
+            text, is_err = _call_tool(
+                'memoweave_agent_and_models',
+                {'action': 'get_local_mcp_status'},
+                local_instance=local_instance,
+                discovery_file=discovery_file,
+            )
+            return text, is_err
+        raw = exc.read(4096).decode('utf8', errors='replace').strip()
+        return _format_bridge_http_error(exc.code, raw, mode=mode), True
+    except (OSError, ValueError):
+        return json.dumps(
+            {
+                'ok': False,
+                'mode': mode,
+                'error': {
+                    'code': 'local_mcp_not_running' if mode == 'local' else 'bridge_unreachable',
+                    'message': _LOCAL_MCP_HINT if mode == 'local' else '无法连接到织记本地桥接服务。',
+                },
+            },
+            ensure_ascii=False,
+        ), True
+
+
+def _read_resource(uri, *, local_instance=False, discovery_file=None):
+    target = str(uri or '').strip()
+    if target == 'memoweave://status/bridge':
+        text, _is_err = _fetch_bridge_health(
+            local_instance=local_instance,
+            discovery_file=discovery_file,
+        )
+        return {'contents': [{'uri': target, 'mimeType': 'application/json', 'text': text}]}, None
+    kb_map = {
+        'memoweave://kb/health': {'action': 'health_report'},
+        'memoweave://kb/open-commitments': {'action': 'list_open_commitments', 'status': 'open', 'limit': 30},
+        'memoweave://kb/daily-digest': {'action': 'get_daily_digest', 'days': 1, 'limit': 25},
+    }
+    if target in kb_map:
+        text, _is_err = _call_tool(
+            'memoweave_kb_query',
+            kb_map[target],
+            local_instance=local_instance,
+            discovery_file=discovery_file,
+        )
+        return {'contents': [{'uri': target, 'mimeType': 'application/json', 'text': text}]}, None
+    return None, {'code': -32002, 'message': f'未知资源 URI：{target}'}
+
+
 def _call_tool(name, arguments, *, local_instance=False, discovery_file=None):
     tool_name = str(name or '').strip()
     if not tool_name:
@@ -337,7 +525,7 @@ def _call_tool(name, arguments, *, local_instance=False, discovery_file=None):
     body = json.dumps({'name': tool_name, 'arguments': args_obj}, ensure_ascii=False).encode('utf8')
     if len(body) > _MAX_UNIFIED_BODY_BYTES:
         return json.dumps(
-            {'ok': False, 'error': {'code': 'payload_too_large', 'message': '工具调用参数超过 64 KiB 限制。'}},
+            {'ok': False, 'retryable': False, 'error': {'code': 'payload_too_large', 'message': '工具调用参数超过 64 KiB 限制。'}},
             ensure_ascii=False,
         ), True
     req = urllib.request.Request(
@@ -346,10 +534,12 @@ def _call_tool(name, arguments, *, local_instance=False, discovery_file=None):
         headers=_auth_headers(token, include_json_content_type=True),
         method='POST',
     )
+    started = time.perf_counter()
     try:
         with _OPENER.open(req, timeout=_CALL_TIMEOUT_SECS) as resp:
             text = resp.read(_MAX_RESPONSE_BYTES).decode('utf8', errors='replace')
     except urllib.error.HTTPError as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
         if exc.code == 404:
             _set_unified_cap(url, token, False)
             endpoint = _TOOL_ENDPOINTS.get(tool_name)
@@ -357,17 +547,37 @@ def _call_tool(name, arguments, *, local_instance=False, discovery_file=None):
                 return _call_legacy_endpoint(url, token, endpoint, args_obj)
             return json.dumps({'error': 'unknown_tool'}, ensure_ascii=False), True
         raw = exc.read(8192).decode('utf8', errors='replace').strip()
-        if raw:
-            return raw, True
-        return json.dumps({'ok': False, 'error': {'code': f'http_{exc.code}', 'message': f'织记桥接返回 HTTP {exc.code}。'}}, ensure_ascii=False), True
-    except (OSError, ValueError):
+        return _format_bridge_http_error(exc.code, raw, mode=mode, elapsed_ms=elapsed_ms), True
+    except (TimeoutError, socket.timeout):
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return json.dumps(
+            {
+                'ok': False,
+                'retryable': True,
+                'elapsed_ms': elapsed_ms,
+                'error': {'code': 'bridge_timeout', 'message': '织记本地桥接响应超时，可稍后重试一次。'},
+            },
+            ensure_ascii=False,
+        ), True
+    except (OSError, ValueError) as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        if isinstance(getattr(exc, 'reason', None), (TimeoutError, socket.timeout)):
+            return json.dumps(
+                {
+                    'ok': False,
+                    'retryable': True,
+                    'elapsed_ms': elapsed_ms,
+                    'error': {'code': 'bridge_timeout', 'message': '织记本地桥接响应超时，可稍后重试一次。'},
+                },
+                ensure_ascii=False,
+            ), True
         if mode == 'local':
             return json.dumps(
-                {'ok': False, 'error': {'code': 'local_mcp_not_running', 'message': _LOCAL_MCP_HINT}},
+                {'ok': False, 'retryable': True, 'elapsed_ms': elapsed_ms, 'error': {'code': 'local_mcp_not_running', 'message': _LOCAL_MCP_HINT}},
                 ensure_ascii=False,
             ), True
         return json.dumps(
-            {'ok': False, 'error': {'code': 'bridge_unreachable', 'message': '无法连接到织记本地桥接服务。'}},
+            {'ok': False, 'retryable': True, 'elapsed_ms': elapsed_ms, 'error': {'code': 'bridge_unreachable', 'message': '无法连接到织记本地桥接服务。'}},
             ensure_ascii=False,
         ), True
 
@@ -437,6 +647,34 @@ def _build_temporal_text_block(raw_text):
         if item_lines:
             lines.append('记忆条目时间标注：')
             lines.extend(item_lines)
+    commitments = payload.get('commitments')
+    if isinstance(commitments, list) and commitments:
+        c_lines = []
+        for c in commitments[:10]:
+            if not isinstance(c, dict):
+                continue
+            title = str(c.get('title') or c.get('id') or '').strip()
+            dt = str(c.get('occurred_date') or c.get('due_display') or '').strip()
+            tag = '已逾期' if c.get('overdue') else str(c.get('todo_status') or 'open')
+            meta = ' | '.join(p for p in (dt, tag) if p)
+            c_lines.append(f'- {title}' + (f' [{meta}]' if meta else ''))
+        if c_lines:
+            lines.append('待办与承诺清单：')
+            lines.extend(c_lines)
+    focal = payload.get('focal_node')
+    if isinstance(focal, dict):
+        f_title = str(focal.get('title') or focal.get('id') or '')
+        n_cnt = len(payload.get('neighbors') or [])
+        t_cnt = len(payload.get('linked_timeline') or [])
+        c_cnt = len(payload.get('citations') or [])
+        lines.append(f'知识邻域：{f_title}（关联 {n_cnt} 个节点，{t_cnt} 条时间线，{c_cnt} 条证据引用）')
+    stats = payload.get('stats')
+    if isinstance(stats, dict) and payload.get('date_from') and payload.get('date_to'):
+        lines.append(
+            f'工作摘要（{payload["date_from"]}~{payload["date_to"]}）：'
+            f'时间线 {stats.get("timeline_count", 0)} 条，活跃节点 {stats.get("active_node_count", 0)} 个，'
+            f'未完成待办 {stats.get("open_commitment_count", 0)} 项，语音标记 {stats.get("voice_bookmark_count", 0)} 条'
+        )
     if not lines:
         return None
     return '\n'.join(lines)
@@ -457,12 +695,26 @@ def handle_message(msg, *, local_instance=False, discovery_file=None):
             'id': req_id,
             'result': {
                 'protocolVersion': proto,
-                'capabilities': {'tools': {}},
-                'serverInfo': {'name': 'memoweave-kb', 'version': '2.0.0'},
+                'capabilities': {
+                    'tools': {},
+                    'resources': {'subscribe': False, 'listChanged': False},
+                },
+                'serverInfo': {'name': 'memoweave-kb', 'version': '2.1.0'},
             },
         }
     if method == 'ping':
         return {'jsonrpc': '2.0', 'id': req_id, 'result': {}}
+    if method == 'resources/list':
+        return {'jsonrpc': '2.0', 'id': req_id, 'result': {'resources': list(MCP_RESOURCES)}}
+    if method == 'resources/read':
+        res, err = _read_resource(
+            params.get('uri'),
+            local_instance=local_instance,
+            discovery_file=discovery_file,
+        )
+        if err is not None:
+            return {'jsonrpc': '2.0', 'id': req_id, 'error': err}
+        return {'jsonrpc': '2.0', 'id': req_id, 'result': res}
     if method == 'tools/list':
         tools, err_code, err_msg = _fetch_tools_list(
             local_instance=local_instance,

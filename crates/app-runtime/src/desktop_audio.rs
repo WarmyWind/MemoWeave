@@ -93,6 +93,8 @@ struct Choice {
     proactive: bool,
     until: Instant,
 }
+const EPISODE_ORIGIN_UNSET: u64 = u64::MAX;
+
 struct Running {
     kind: AudioInputKind,
     label: String,
@@ -108,6 +110,11 @@ struct Running {
     desired: DesiredState,
     user_or_policy_stopped: bool,
     started_at: Instant,
+    /// For proactive standby streams, tracks the offset (ms since `started_at`) where
+    /// the current active speech episode began so bookmarks record episode-relative time
+    /// instead of multi-hour standby uptime.
+    speech_episode_origin_ms: Arc<AtomicU64>,
+    last_speech_offset_ms: Arc<AtomicU64>,
 }
 #[derive(Clone)]
 struct RetainedAudio {
@@ -559,17 +566,32 @@ impl DesktopAudio {
     }
     pub(crate) fn active_capture_bookmark_context(&self) -> Option<(String, u64)> {
         let mut rows = self.running.lock().ok()?;
+        let resolve_offset = |r: &Running| -> u64 {
+            let stream_elapsed = r.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            if !r.choice.proactive {
+                return stream_elapsed;
+            }
+            let origin = r.speech_episode_origin_ms.load(Ordering::Acquire);
+            let last_speech = r.last_speech_offset_ms.load(Ordering::Acquire);
+            let max_stale = (crate::perception_coalescer::AUDIO_COALESCE_GAP_MS * 4) as u64;
+            if origin != EPISODE_ORIGIN_UNSET
+                && last_speech != EPISODE_ORIGIN_UNSET
+                && stream_elapsed.saturating_sub(last_speech) <= max_stale
+            {
+                stream_elapsed.saturating_sub(origin)
+            } else {
+                0
+            }
+        };
         if let Some(r) = rows.get_mut(&key(AudioInputKind::Microphone))
             && r.desired == DesiredState::Active
             && !r.control.poll().input_stopped
         {
-            let elapsed_ms = r.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            return Some((r.resource.id.clone(), elapsed_ms));
+            return Some((r.resource.id.clone(), resolve_offset(r)));
         }
         for r in rows.values_mut() {
             if r.desired == DesiredState::Active && !r.control.poll().input_stopped {
-                let elapsed_ms = r.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                return Some((r.resource.id.clone(), elapsed_ms));
+                return Some((r.resource.id.clone(), resolve_offset(r)));
             }
         }
         None
@@ -1191,6 +1213,11 @@ impl DesktopAudio {
         let worker_cancel = cancel_processing.clone();
         let worker_sched = self.schedule_allowed.clone();
         let worker_floor_db = self.live_noise_floor_db.clone();
+        let stream_started_at = Instant::now();
+        let speech_episode_origin_ms = Arc::new(AtomicU64::new(EPISODE_ORIGIN_UNSET));
+        let last_speech_offset_ms = Arc::new(AtomicU64::new(EPISODE_ORIGIN_UNSET));
+        let worker_ep_origin = speech_episode_origin_ms.clone();
+        let worker_last_speech = last_speech_offset_ms.clone();
         let worker = std::thread::Builder::new()
             .name(if proactive_mode {
                 "audio-proactive-vad-sink".into()
@@ -1200,8 +1227,9 @@ impl DesktopAudio {
             .spawn(move || {
                 if proactive_mode {
                     use crate::perception_coalescer::{
-                        AdaptiveNoiseFloor, DEFAULT_HANGOVER_MS, DEFAULT_MAX_UTTERANCE_MS,
-                        DEFAULT_PRE_ROLL_MS, ProactiveVadFramer, SensitivityThresholds, VadEvent,
+                        AUDIO_COALESCE_GAP_MS, AdaptiveNoiseFloor, DEFAULT_HANGOVER_MS,
+                        DEFAULT_MAX_UTTERANCE_MS, DEFAULT_PRE_ROLL_MS, ProactiveVadFramer,
+                        SensitivityThresholds, VadEvent,
                     };
                     let init_preset = sink
                         .perception
@@ -1217,6 +1245,7 @@ impl DesktopAudio {
                     );
                     let mut noise_floor = AdaptiveNoiseFloor::default();
                     let mut overlap_tail: Vec<f32> = Vec::new();
+                    let mut carryover_tail: Option<RawAudioBlock> = None;
                     let mut utterance_seq: u64 = 0;
                     let mut probe_seq: u64 = 0;
                     let mut resampler: Option<(u32, BlockResampler)> = None;
@@ -1225,13 +1254,19 @@ impl DesktopAudio {
                         if worker_cancel.load(Ordering::Acquire) {
                             break;
                         }
-                        match rx.recv_timeout(Duration::from_millis(100)) {
+                        let poll_wait = if worker_capture_stop.load(Ordering::Acquire) {
+                            Duration::from_millis(20)
+                        } else {
+                            Duration::from_millis(100)
+                        };
+                        match rx.recv_timeout(poll_wait) {
                             Ok(block) => {
                                 if !live() {
                                     break;
                                 }
                                 if !worker_sched.load(Ordering::Acquire) {
                                     overlap_tail.clear();
+                                    carryover_tail = None;
                                     let _ = framer.flush_if_voiced();
                                     sink.progress
                                         .proactive_phase
@@ -1297,6 +1332,25 @@ impl DesktopAudio {
                                         noise_floor.noise_floor_db().to_bits(),
                                         Ordering::Release,
                                     );
+                                } else {
+                                    let elapsed_now = stream_started_at
+                                        .elapsed()
+                                        .as_millis()
+                                        .min(u64::MAX as u128) as u64;
+                                    let prev_speech =
+                                        worker_last_speech.swap(elapsed_now, Ordering::AcqRel);
+                                    let gap_exceeded = prev_speech == EPISODE_ORIGIN_UNSET
+                                        || elapsed_now.saturating_sub(prev_speech)
+                                            > AUDIO_COALESCE_GAP_MS as u64;
+                                    if gap_exceeded
+                                        || worker_ep_origin.load(Ordering::Acquire)
+                                            == EPISODE_ORIGIN_UNSET
+                                    {
+                                        worker_ep_origin.store(
+                                            elapsed_now.saturating_sub(u64::from(DEFAULT_PRE_ROLL_MS)),
+                                            Ordering::Release,
+                                        );
+                                    }
                                 }
                                 match framer.push(block, block_ms, voiced_ms) {
                                     VadEvent::Idle => {
@@ -1309,20 +1363,34 @@ impl DesktopAudio {
                                             .proactive_phase
                                             .store(PROACTIVE_PHASE_RECORDING, Ordering::Release);
                                     }
-                                    VadEvent::Flush { blocks: flush, ended } => {
+                                    VadEvent::Flush { mut blocks, ended } => {
                                         if ended {
                                             sink.progress
                                                 .proactive_phase
                                                 .store(PROACTIVE_PHASE_STANDBY, Ordering::Release);
                                         }
+                                        if let Some(prev_tail) = carryover_tail.take() {
+                                            blocks.insert(0, prev_tail);
+                                        }
                                         utterance_seq += 1;
                                         if let Some(merged) =
-                                            RawAudioBlock::merge_detached(flush, utterance_seq)
+                                            RawAudioBlock::merge_detached(blocks, utterance_seq)
                                         {
-                                            let merged_ms = (merged.frames() * 1000)
-                                                / u64::from(merged.format.sample_rate.max(1));
+                                            // On continuous monologue hitting max utterance length,
+                                            // split at the quietest acoustic trough in the final 1s
+                                            // and carry the remainder seamlessly into the next segment.
+                                            let emit_block = if !ended {
+                                                let (head, next_tail) =
+                                                    merged.split_at_quiet_trough(1_000, 40);
+                                                carryover_tail = next_tail;
+                                                head
+                                            } else {
+                                                merged
+                                            };
+                                            let merged_ms = (emit_block.frames() * 1000)
+                                                / u64::from(emit_block.format.sample_rate.max(1));
                                             let merged_rms = crate::meeting_echo_suppress::pcm_rms(
-                                                &merged.samples,
+                                                &emit_block.samples,
                                             );
                                             if noise_floor.should_reject_clip(
                                                 &active_preset,
@@ -1334,7 +1402,7 @@ impl DesktopAudio {
                                             sink.progress.busy.store(true, Ordering::Release);
                                             let result = sink.process(
                                                 &identity,
-                                                &merged,
+                                                &emit_block,
                                                 &label,
                                                 live.clone(),
                                             );
@@ -1361,45 +1429,56 @@ impl DesktopAudio {
                             }
                             Err(RecvTimeoutError::Timeout) => continue,
                             Err(RecvTimeoutError::Disconnected) => {
-                                // Flush any in-progress voiced utterance on graceful stop/pause.
-                                if !worker_cancel.load(Ordering::Acquire)
-                                    && live()
-                                    && let Some(flush) = framer.flush_if_voiced()
-                                {
-                                    utterance_seq += 1;
-                                    if let Some(merged) =
-                                        RawAudioBlock::merge_detached(flush, utterance_seq)
-                                    {
-                                        let merged_ms = (merged.frames() * 1000)
-                                            / u64::from(merged.format.sample_rate.max(1));
-                                        let merged_rms = crate::meeting_echo_suppress::pcm_rms(
-                                            &merged.samples,
-                                        );
-                                        if !noise_floor.should_reject_clip(
-                                            &last_active_preset,
-                                            merged_ms,
-                                            merged_rms,
+                                // Flush any in-progress voiced utterance (and any carried-over
+                                // trough tail) on graceful stop/pause, lowering the voiced floor
+                                // slightly so brief intentional stop-ended memos are not dropped.
+                                if !worker_cancel.load(Ordering::Acquire) && live() {
+                                    framer.set_min_speech_ms(350);
+                                    let mut final_blocks = Vec::new();
+                                    if let Some(prev_tail) = carryover_tail.take() {
+                                        final_blocks.push(prev_tail);
+                                    }
+                                    if let Some(flush) = framer.flush_if_voiced() {
+                                        final_blocks.extend(flush);
+                                    }
+                                    if !final_blocks.is_empty() {
+                                        utterance_seq += 1;
+                                        if let Some(merged) = RawAudioBlock::merge_detached(
+                                            final_blocks,
+                                            utterance_seq,
                                         ) {
-                                            sink.progress.busy.store(true, Ordering::Release);
-                                            let result = sink.process(
-                                                &identity,
-                                                &merged,
-                                                &label,
-                                                live.clone(),
+                                            let merged_ms = (merged.frames() * 1000)
+                                                / u64::from(merged.format.sample_rate.max(1));
+                                            let merged_rms = crate::meeting_echo_suppress::pcm_rms(
+                                                &merged.samples,
                                             );
-                                            sink.progress.busy.store(false, Ordering::Release);
-                                            if let Err(error) = result {
-                                                if CapacityError::blocked_capture(&error) {
-                                                    sink.progress
-                                                        .storage_blocked
-                                                        .store(true, Ordering::Release);
-                                                    sink.progress
-                                                        .failures
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                } else if live() {
-                                                    sink.progress
-                                                        .failures
-                                                        .fetch_add(1, Ordering::Relaxed);
+                                            let threshold_rms = noise_floor
+                                                .effective_rms_threshold(&last_active_preset);
+                                            let accept_graceful_tail = merged_ms >= 450
+                                                && merged_rms.is_finite()
+                                                && merged_rms >= threshold_rms;
+                                            if accept_graceful_tail {
+                                                sink.progress.busy.store(true, Ordering::Release);
+                                                let result = sink.process(
+                                                    &identity,
+                                                    &merged,
+                                                    &label,
+                                                    live.clone(),
+                                                );
+                                                sink.progress.busy.store(false, Ordering::Release);
+                                                if let Err(error) = result {
+                                                    if CapacityError::blocked_capture(&error) {
+                                                        sink.progress
+                                                            .storage_blocked
+                                                            .store(true, Ordering::Release);
+                                                        sink.progress
+                                                            .failures
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                    } else if live() {
+                                                        sink.progress
+                                                            .failures
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                    }
                                                 }
                                             }
                                         }
@@ -1411,14 +1490,21 @@ impl DesktopAudio {
                     }
                     drop(framer);
                     drop(overlap_tail);
+                    drop(carryover_tail);
                     worker_capture_stop.store(true, Ordering::Release);
+                    worker_cancel.store(true, Ordering::Release);
                     return;
                 }
                 loop {
                     if worker_cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    match rx.recv_timeout(Duration::from_millis(100)) {
+                    let poll_wait = if worker_capture_stop.load(Ordering::Acquire) {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    match rx.recv_timeout(poll_wait) {
                         Ok(block) => {
                             if !live() {
                                 break;
@@ -1442,6 +1528,7 @@ impl DesktopAudio {
                     }
                 }
                 worker_capture_stop.store(true, Ordering::Release);
+                worker_cancel.store(true, Ordering::Release);
             })
             .map_err(|_| failed())?;
         running.insert(
@@ -1460,7 +1547,9 @@ impl DesktopAudio {
                 cancel_processing,
                 sink: Some(worker),
                 progress,
-                started_at: Instant::now(),
+                started_at: stream_started_at,
+                speech_episode_origin_ms,
+                last_speech_offset_ms,
             },
         );
         drop(running);
@@ -1510,8 +1599,10 @@ impl DesktopAudio {
     pub(crate) fn has_active_stop_targets(&self) -> bool {
         if self.stop_signals.lock().is_ok_and(|signals| {
             signals.iter().any(|s| {
-                !s.capture_stop.load(Ordering::Acquire)
-                    || !s.cancel_processing.load(Ordering::Acquire)
+                (Arc::strong_count(&s.capture_stop) > 1
+                    || Arc::strong_count(&s.cancel_processing) > 1)
+                    && (!s.capture_stop.load(Ordering::Acquire)
+                        || !s.cancel_processing.load(Ordering::Acquire))
             })
         }) {
             return true;
@@ -2207,19 +2298,8 @@ mod audio_telemetry_tests {
                 .unwrap();
         }
         let remote_stop = Arc::new(AtomicBool::new(false));
-        audio.register_stop_signal(&remote_stop, &remote_stop, None);
-        {
-            let control = CaptureLifecycle::new(meeting_res.id.clone(), audio.boot).unwrap();
-            *audio.meeting_remote.lock().unwrap() = Some(MeetingRemoteStream {
-                process_id: 9999,
-                resource: meeting_res,
-                perception: meeting_grant_id,
-                version: 1,
-                control,
-                stop: remote_stop.clone(),
-                sink: None,
-            });
-        }
+        let remote_cancel = Arc::new(AtomicBool::new(false));
+        audio.register_stop_signal(&remote_stop, &remote_cancel, None);
 
         // Also register an active primary capture/processing stop signal pair.
         let capture_stop = Arc::new(AtomicBool::new(false));
@@ -2231,7 +2311,9 @@ mod audio_telemetry_tests {
         audio.register_stop_signal(&capture_stop, &cancel_processing, Some(&progress));
         assert!(audio.has_active_stop_targets());
 
-        // Hold BOTH the SQLite writer lock AND `audio.running` lock simultaneously!
+        // Hold BOTH the SQLite writer lock AND `audio.running` lock BEFORE installing
+        // `meeting_remote` so background `perception_watcher` cannot race and revoke
+        // `meeting_grant_id` in SQLite before `restrict()` runs!
         let writer = root.profile().storage().module_writer("STO").unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2256,6 +2338,20 @@ mod audio_telemetry_tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let _running_guard = audio.running.lock().unwrap();
+        {
+            let control = CaptureLifecycle::new(meeting_res.id.clone(), audio.boot).unwrap();
+            *audio.meeting_remote.lock().unwrap() = Some(MeetingRemoteStream {
+                process_id: 9999,
+                resource: meeting_res,
+                perception: meeting_grant_id,
+                version: 1,
+                control,
+                stop: remote_stop.clone(),
+                cancel_processing: remote_cancel.clone(),
+                grant_revoked: Arc::new(AtomicBool::new(false)),
+                sink: None,
+            });
+        }
 
         let started = Instant::now();
         let audio_bg = audio.clone();
@@ -2271,15 +2367,14 @@ mod audio_telemetry_tests {
         assert!(capture_stop.load(Ordering::Acquire));
         assert!(cancel_processing.load(Ordering::Acquire));
         assert!(remote_stop.load(Ordering::Acquire));
+        assert!(remote_cancel.load(Ordering::Acquire));
         assert_eq!(
             progress.proactive_phase.load(Ordering::Acquire),
             PROACTIVE_PHASE_OFF
         );
 
-        drop(_running_guard);
-        release_tx.send(()).unwrap();
-        db_holder.join().unwrap();
-
+        // Snapshot via WAL ReadView BEFORE releasing `db_holder` so the background
+        // `perception_watcher` cannot race and detach the synthetic stream before we assert!
         // `meeting_grant_id` must NOT have been revoked during non-blocking restrict().
         let snap_after_restrict = root.profile().policy().snapshot().unwrap();
         let meeting_grant_after_restrict = snap_after_restrict
@@ -2291,6 +2386,10 @@ mod audio_telemetry_tests {
             !meeting_grant_after_restrict.revoked,
             "non-blocking restrict() must not perform synchronous SQLite revocation on meeting_grant_id"
         );
+
+        drop(_running_guard);
+        release_tx.send(()).unwrap();
+        db_holder.join().unwrap();
 
         // Deferred cleanup in detach_meeting_remote() still revokes the grant cleanly afterward!
         let epoch_before_detach = snap_after_restrict.epochs.policy;
@@ -2304,6 +2403,132 @@ mod audio_telemetry_tests {
                 .find(|g| g.id == meeting_grant_id)
                 .map_or(true, |g| g.revoked),
             "detach_meeting_remote() must revoke or prune meeting_grant_id"
+        );
+    }
+
+    #[test]
+    fn graceful_meeting_remote_detach_preserves_grant_during_tail_flush_and_clears_stop_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::desktop_root::DesktopRoot::open(dir.path(), None).unwrap();
+        let audio = root.audio_for_test().clone();
+
+        let meeting_grant_id = GrantId::new();
+        let meeting_res = Resource {
+            channel: Channel::SystemAudio,
+            id: format!("meeting-remote-flush:{}", RunId::new()),
+        };
+        let epochs_before = {
+            let snap = root.profile().policy().snapshot().unwrap();
+            let mut grants = snap.grants;
+            grants.push(Grant {
+                id: meeting_grant_id,
+                permission: Permission::Perception,
+                resources: BTreeSet::from([meeting_res.clone()]),
+                purposes: BTreeSet::from(["work_memory".into()]),
+                use_scope: UseScope::LongTerm,
+                external_providers: BTreeSet::new(),
+                expires_at: None,
+                revoked: false,
+            });
+            root.profile()
+                .policy()
+                .replace_grants(snap.epochs.policy, grants, "test-meeting-remote-flush-grant")
+                .unwrap()
+        };
+
+        let remote_stop = Arc::new(AtomicBool::new(false));
+        let remote_cancel = Arc::new(AtomicBool::new(false));
+        let grant_revoked = Arc::new(AtomicBool::new(false));
+        audio.register_stop_signal(&remote_stop, &remote_cancel, None);
+
+        let (flushing_tx, flushing_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let worker_profile = root.profile().clone();
+        let worker_stop = remote_stop.clone();
+        let worker_cancel = remote_cancel.clone();
+        let worker_revoked = grant_revoked.clone();
+        let worker = std::thread::spawn(move || {
+            // Wait until graceful detach flips `worker_stop`, then enter simulated tail ASR flush.
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                !worker_cancel.load(Ordering::Acquire),
+                "graceful detach_meeting_remote(false) must NOT set cancel_processing"
+            );
+            flushing_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            // Worker exit mirrors `spawn_meeting_remote_stream`: mark stop + cancel and revoke grant.
+            worker_stop.store(true, Ordering::Release);
+            worker_cancel.store(true, Ordering::Release);
+            super::meeting::revoke_meeting_perception_grant(
+                &worker_profile,
+                meeting_grant_id,
+                &worker_revoked,
+            );
+            done_tx.send(()).unwrap();
+        });
+
+        {
+            let control = CaptureLifecycle::new(meeting_res.id.clone(), audio.boot).unwrap();
+            *audio.meeting_remote.lock().unwrap() = Some(MeetingRemoteStream {
+                process_id: 9998,
+                resource: meeting_res,
+                perception: meeting_grant_id,
+                version: 1,
+                control,
+                stop: remote_stop.clone(),
+                cancel_processing: remote_cancel.clone(),
+                grant_revoked: grant_revoked.clone(),
+                sink: Some(worker),
+            });
+        }
+
+        // Trigger graceful detach while worker flushes its tail.
+        let stamp_before = root.profile().policy().cache_stamp().unwrap();
+        audio.detach_meeting_remote(false);
+        flushing_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter graceful tail flush");
+
+        // 1. During in-flight tail flush, policy epoch & grant MUST stay intact (no premature revocation)
+        //    and `has_active_stop_targets()` MUST remain true so Emergency Stop still sees the worker.
+        assert!(
+            root.profile()
+                .policy()
+                .cache_is_current(&stamp_before),
+            "detach_meeting_remote(false) must NOT bump policy_epoch while remote tail flush is active"
+        );
+        assert!(
+            audio.has_active_stop_targets(),
+            "active graceful tail flush worker must remain visible to has_active_stop_targets()"
+        );
+
+        // 2. Allow graceful flush to finish and worker to exit cleanly.
+        finish_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must finish flush and revoke grant");
+        // Drop local test clones so only `stop_signals` holds references, matching real runtime.
+        drop(remote_stop);
+        drop(remote_cancel);
+
+        // 3. After graceful exit, grant is revoked AND `has_active_stop_targets()` cleanly returns false.
+        let snap_after = root.profile().policy().snapshot().unwrap();
+        assert!(snap_after.epochs.policy > epochs_before.policy);
+        assert!(
+            snap_after
+                .grants
+                .iter()
+                .find(|g| g.id == meeting_grant_id)
+                .map_or(true, |g| g.revoked),
+            "remote worker exit must revoke meeting_grant_id once tail flush completes"
+        );
+        assert!(
+            !audio.has_active_stop_targets(),
+            "has_active_stop_targets() must return false after graceful worker exit"
         );
     }
 }

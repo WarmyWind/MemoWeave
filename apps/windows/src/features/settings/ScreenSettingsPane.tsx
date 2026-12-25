@@ -182,7 +182,7 @@ export function ScreenSettingsPane({connected,refreshRevision=0,onChanged,onResu
    <button type="button" className="btn-ghost btn-refresh-icon" aria-label="刷新工作窗口列表" title="刷新工作窗口列表" disabled={!connected||busy} onClick={refresh}><RefreshCw size={15} strokeWidth={1.75} aria-hidden="true"/></button>
    <button type="button" className="btn-primary" aria-label="开启所选窗口感知" disabled={!connected||busy||!selected||status?.model_state!=='ready'||!status.worker_ready} onClick={()=>void change()}>开启</button>
   </div>
-  {status&&(!status.worker_ready||status.model_state!=='ready')&&<div style={{marginTop:10}}><InlineAlert tone="warning" role="status" message={status.model_state==='checking'?'正在校验本机文字识别组件…':'窗口采集或本机文字识别组件尚未就绪。请确认通过完整安装包安装，或检查本地 models/ocr 目录。'}/></div>}
+  {status&&(!status.worker_ready||status.model_state!=='ready')&&<div style={{marginTop:10}}><InlineAlert tone="warning" role="status" message={status.model_state==='checking'?'正在校验本机文字识别组件…':'窗口采集或本机文字识别组件尚未就绪。若使用轻量安装包，请前往「系统维护与迁移 → 运行组件」一键下载补齐。'}/></div>}
   {status?.input&&<div className="capture-status-card" data-screen-input>
    <div className="capture-status-head">
     <div className="capture-status-title">

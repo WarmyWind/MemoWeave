@@ -26,7 +26,12 @@ from agy_acp import (
     _is_memoweave_acp_tool_update,
     _summarize_acp_tool_call,
 )
-from codex_appserver import ProtocolFailure, is_rate_limit_text, sanitize_error_detail
+from codex_appserver import (
+    ProtocolFailure,
+    is_rate_limit_text,
+    sanitize_error_detail,
+    summarize_memoweave_tool_call,
+)
 from process_job import JobProcess, child_environment
 
 BACKEND_ID = 'installed-hermes-cli-v1'
@@ -408,6 +413,9 @@ def classify_hermes_auth_status(status_text, auth_list_text='', error_text=''):
 
 def _summarize_hermes_tool(tool_id, name, args, status):
     kind = str(name or 'tool')
+    mw_summary = summarize_memoweave_tool_call(kind, args, None)
+    if mw_summary:
+        return {'id': str(tool_id or kind), 'kind': kind, 'summary': mw_summary[:280], 'status': status}
     if isinstance(args, str):
         try:
             args = json.loads(args)

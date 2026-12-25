@@ -43,12 +43,19 @@ object SyncCoordinator {
             try {
                 if (busy.get() || !stillRecording() || app.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) return@execute
                 if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) return@execute
+                val heartbeatDecision = SyncPowerAndNetworkPolicy.evaluateCaptureControlHeartbeat(
+                    SyncPowerAndNetworkPolicy.inspect(app),
+                )
+                if (!heartbeatDecision.shouldPollControl) {
+                    nextCapturePollMs.set(SystemClock.elapsedRealtime() + heartbeatDecision.intervalMs)
+                    return@execute
+                }
                 val exchanged = tryConnection {
                     val client = captureControlClient ?: NativeSyncClient(app).also { captureControlClient = it }
                     client.refreshControls()
                 }
                 if (exchanged != null) {
-                    capturePollDelayMs = CAPTURE_CONTROL_INTERVAL_MS
+                    capturePollDelayMs = heartbeatDecision.intervalMs
                     nextCapturePollMs.set(SystemClock.elapsedRealtime() + capturePollDelayMs)
                     if (exchanged) schedule(app)
                 }
@@ -298,9 +305,19 @@ object SyncCoordinator {
             if (pairedHost != null) {
                 val expectedId = pairedHost.primaryDeviceId
                 val found = if (!expectedId.isNullOrBlank()) {
-                    LanDesktopDiscovery.discoverDesktopOnLan(expectedId, timeoutMs = 2000L, context = app)
+                    LanDesktopDiscovery.discoverDesktopOnLan(
+                        expectedDeviceId = expectedId,
+                        timeoutMs = 2000L,
+                        context = app,
+                        lastKnownEndpoint = pairedHost.endpoint,
+                    )
                 } else {
-                    LanDesktopDiscovery.discoverDesktopOnLan(null, timeoutMs = 2000L, context = app)
+                    LanDesktopDiscovery.discoverDesktopOnLan(
+                        expectedDeviceId = null,
+                        timeoutMs = 2000L,
+                        context = app,
+                        lastKnownEndpoint = pairedHost.endpoint,
+                    )
                 }
                 if (found != null) {
                     val relocation = LanDesktopDiscovery.applyEndpointRelocation(pairedHost, found)
@@ -553,6 +570,14 @@ object SyncCoordinator {
             return
         }
         if (silent) {
+            val powerDecision = SyncPowerAndNetworkPolicy.evaluateAutoSync(
+                env = SyncPowerAndNetworkPolicy.inspect(app),
+                isUrgentFlush = true,
+            )
+            if (!powerDecision.shouldRunAutoSync) {
+                onComplete?.invoke(false, powerDecision.calmNotice)
+                return
+            }
             if (busy.get() || !silentSweepQueued.compareAndSet(false, true)) {
                 onComplete?.invoke(false, null)
                 return
@@ -567,8 +592,10 @@ object SyncCoordinator {
                 )
                 if (report == null) {
                     onComplete?.invoke(false, null)
-                } else if (report.anyOk) {
+                } else if (report.succeeded) {
                     onComplete?.invoke(true, "已与电脑完成最新同步")
+                } else if (report.anyOk && report.failedMutations > 0) {
+                    onComplete?.invoke(false, "部分离线修改待重试，其余内容已同步")
                 } else {
                     onComplete?.invoke(false, "暂时无法连接电脑，已展示本机缓存数据")
                 }
@@ -692,12 +719,15 @@ object SyncCoordinator {
                     client.mutateMobileKb(latest.op, latest.payloadJson, mutationId = latest.id)
                 }
 
+                override fun isMutationStillPending(mutationId: String): Boolean =
+                    kbStore.hasPendingMutation(mutationId)
+
                 override fun uploadAudioAndSyncDrafts() {
                     client.syncOnce(syncCompanion = true)
                 }
 
                 override fun pullKbSnapshot(day: TimelineDay) {
-                    client.queryMobileKb(
+                    client.queryMobileKbSmart(
                         month = day.date.take(7),
                         date = null,
                         query = null,
@@ -746,21 +776,21 @@ object SyncCoordinator {
         }
 
         if (report.anyOk) {
+            val hasMutationFailures = report.failedMutations > 0
             PhoneSyncView.update {
                 it.copy(
                     paired = true,
                     connected = false,
                     lastSuccessElapsedMs = SystemClock.elapsedRealtime(),
-                    lastSyncFailed = report.hostUnreachable,
+                    lastSyncFailed = report.hostUnreachable || hasMutationFailures,
                     lastSyncClock = SyncWireTransport.clockNowHHmm(),
                     timelineError = null,
                     workError = null,
-                    text = if (report.receiptsPending) {
-                        "已上传到电脑，等待电脑完成转写整理回执"
-                    } else if (report.flushedMutations > 0) {
-                        "已同步 ${report.flushedMutations} 条记录与电脑最新内容"
-                    } else {
-                        "已与电脑完成最新同步"
+                    text = when {
+                        hasMutationFailures -> "部分离线修改待重试，其余内容已同步"
+                        report.receiptsPending -> "已上传到电脑，等待电脑完成转写整理回执"
+                        report.flushedMutations > 0 -> "已同步 ${report.flushedMutations} 条记录与电脑最新内容"
+                        else -> "已与电脑完成最新同步"
                     },
                 )
             }
@@ -1060,6 +1090,14 @@ object SyncCoordinator {
         val scheduled = receiptScheduler.schedule({
             if (app.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) return@schedule
             if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) return@schedule
+            val powerDecision = SyncPowerAndNetworkPolicy.evaluateAutoSync(
+                env = SyncPowerAndNetworkPolicy.inspect(app),
+                isUrgentFlush = true,
+            )
+            if (!powerDecision.shouldRunAutoSync) {
+                BackgroundSyncScheduler.enqueueOneTimeUnmeteredSync(app)
+                return@schedule
+            }
             val hasPending = runCatching { ReceiptLedger(app).pending() }.getOrDefault(false) ||
                 MobileKbRepository.get(app).state.value.pendingMutations.isNotEmpty()
             if (!hasPending) return@schedule
@@ -1085,6 +1123,11 @@ object SyncCoordinator {
                 if (busy.get()) return@schedule
                 if (app.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) return@schedule
                 if (!app.getSharedPreferences("paired-host", Context.MODE_PRIVATE).contains("host")) return@schedule
+                val powerDecision = SyncPowerAndNetworkPolicy.evaluateAutoSync(
+                    env = SyncPowerAndNetworkPolicy.inspect(app),
+                    isUrgentFlush = true,
+                )
+                if (!powerDecision.shouldRunAutoSync) return@schedule
                 val stillNeeded = runCatching { ReceiptLedger(app).pending() }.getOrDefault(false) ||
                     MobileKbRepository.get(app).state.value.pendingMutations.isNotEmpty() ||
                     memoweave.ui.chat.MobileChatRepository.get(app).pendingDraftItems().isNotEmpty()

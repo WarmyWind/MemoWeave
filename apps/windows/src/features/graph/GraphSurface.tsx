@@ -13,7 +13,14 @@ import { splitSourcePath } from '../../lib/formatPath';
 import type { AppearanceTokens } from '../appearance/appearance';
 import { routeCurvedEdge, type Rect } from './edgeGeometry';
 import { computeClusterHulls } from './graphClusterHulls';
-import { cameraNearlyEqual, interpolateCameraPose, type GraphCameraPose } from './graphCameraSpring';
+import { computeDrawerResizeCameraShift } from './graphEdgeCaseHelpers';
+import {
+  cameraNearlyEqual,
+  computeFocusNodePose,
+  interpolateCameraPose,
+  isWorldPointComfortablyVisible,
+  type GraphCameraPose,
+} from './graphCameraSpring';
 import { GRAPH_DRAWER_DBLCLICK_DEFER_MS, isClickInsideDrawerOverlapZone } from './graphCoreHubHelpers';
 import type { GraphContextMenuState } from './GraphContextMenu';
 import { GraphMinimap } from './GraphMinimap';
@@ -51,6 +58,7 @@ export interface GraphCamera {
   zoomBy: (amount: number) => void;
   reset: () => void;
   fit: () => void;
+  focusNode: (nodeId: string, opts?: { minScale?: number; onlyIfOffscreen?: boolean }) => void;
 }
 
 export type GroupCardMeta = {
@@ -104,6 +112,7 @@ type Props = {
   drawerOpen?: boolean;
   onAspectChange?: (aspect: number) => void;
   onExpandSources?: (nodeId: string) => void;
+  onMarqueeActiveChange?: (active: boolean) => void;
 };
 
 export function kindGlyph(kind: string, size = 12): ReactNode {
@@ -197,6 +206,7 @@ export function GraphSurface({
   drawerOpen = false,
   onAspectChange,
   onExpandSources,
+  onMarqueeActiveChange,
 }: Props) {
   const selectedIds = externalSelectedIds ?? (selected ? new Set([selected]) : EMPTY_SET);
   const [active, setActive] = useState<string | null>(null);
@@ -243,6 +253,9 @@ export function GraphSurface({
   camRef.current = cam;
   const onAspectChangeRef = useRef(onAspectChange);
   onAspectChangeRef.current = onAspectChange;
+  const onMarqueeActiveChangeRef = useRef(onMarqueeActiveChange);
+  onMarqueeActiveChangeRef.current = onMarqueeActiveChange;
+  const prevViewportRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const selectedIdsRef = useRef(selectedIds);
   selectedIdsRef.current = selectedIds;
 
@@ -358,7 +371,21 @@ export function GraphSurface({
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (w > 0 && h > 0) {
-        setViewportSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }));
+        const prev = prevViewportRef.current;
+        if (hasFittedOnceRef.current && prev.w > 0 && (prev.w !== w || prev.h !== h)) {
+          const { dx, dy } = computeDrawerResizeCameraShift(prev.w, w, prev.h, h);
+          if (dx !== 0 || dy !== 0) {
+            const shifted = {
+              scale: camRef.current.scale,
+              tx: camRef.current.tx + dx,
+              ty: camRef.current.ty + dy,
+            };
+            camRef.current = shifted;
+            setCam(shifted);
+          }
+        }
+        prevViewportRef.current = { w, h };
+        setViewportSize(cur => (cur.w === w && cur.h === h ? cur : { w, h }));
         if (!list) {
           const bucketed = Math.round((w / h) * 8) / 8;
           onAspectChangeRef.current?.(Math.max(1.1, Math.min(2.2, bucketed)));
@@ -438,6 +465,21 @@ export function GraphSurface({
         }
       },
       fit: () => animateCameraTo(computeFit(viewportSize.w, viewportSize.h, 1.05), 260),
+      focusNode: (nodeId, opts) => {
+        const pos = effectivePositionsRef.current.get(nodeId) ?? layout.positions.get(nodeId);
+        if (!pos) return;
+        const w = viewport.current?.clientWidth || viewportSize.w;
+        const h = viewport.current?.clientHeight || viewportSize.h;
+        if (w <= 0 || h <= 0) return;
+        if (opts?.onlyIfOffscreen && isWorldPointComfortablyVisible(pos, camRef.current, w, h, 96)) {
+          return;
+        }
+        const target = computeFocusNodePose(pos, camRef.current, w, h, {
+          minScale: opts?.minScale ?? 0.92,
+          maxScale: maxGraphZoom,
+        });
+        animateCameraTo(target, 250);
+      },
     };
     return () => { camera.current = null; };
   }, [camera, center, layout, viewportSize.w, viewportSize.h, computeFit, animateCameraTo]);
@@ -533,6 +575,7 @@ export function GraphSurface({
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     return () => {
+      onMarqueeActiveChangeRef.current?.(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
@@ -548,7 +591,10 @@ export function GraphSurface({
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
       const norm = normalizeRect({ x: start.x, y: start.y }, { x: cx, y: cy });
-      if (norm.width >= 4 || norm.height >= 4) start.moved = true;
+      if ((norm.width >= 4 || norm.height >= 4) && !start.moved) {
+        start.moved = true;
+        onMarqueeActiveChangeRef.current?.(true);
+      }
       setMarqueeRect(norm);
       if (start.moved) {
         const worldRect = screenRectToWorldRect(norm, camRef.current);
@@ -560,6 +606,7 @@ export function GraphSurface({
       const start = marqueeStart.current;
       const rect = viewport.current?.getBoundingClientRect();
       marqueeStart.current = null;
+      onMarqueeActiveChangeRef.current?.(false);
       setMarqueeRect(null);
       setMarqueePreviewIds(new Set());
       if (!start || !rect || !onSelectionChange) return;
@@ -579,6 +626,7 @@ export function GraphSurface({
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     return () => {
+      onMarqueeActiveChangeRef.current?.(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
@@ -664,10 +712,18 @@ export function GraphSurface({
     [activePath],
   );
 
-  // Neighborhood focus seeds: keep ALL multi-selected nodes bright even while hovering another node!
+  // Neighborhood focus seeds: keep ALL multi-selected nodes bright even while hovering another node,
+  // and illuminate both endpoints cleanly when hovering a relationship edge!
   const focusSeeds = useMemo(() => {
     if (groups || list) return new Set<string>();
     const set = new Set<string>();
+    if (hoveredEdgeId) {
+      const hitEdge = edges.find(e => e.id === hoveredEdgeId);
+      if (hitEdge) {
+        if (effectivePositions.has(hitEdge.from)) set.add(hitEdge.from);
+        if (effectivePositions.has(hitEdge.to)) set.add(hitEdge.to);
+      }
+    }
     if (selectedIds.size > 1) {
       for (const id of selectedIds) {
         if (effectivePositions.has(id)) set.add(id);
@@ -675,7 +731,11 @@ export function GraphSurface({
       if (hovered && effectivePositions.has(hovered)) set.add(hovered);
       return set;
     }
-    if (hovered && effectivePositions.has(hovered)) return new Set<string>([hovered]);
+    if (hovered && effectivePositions.has(hovered)) {
+      set.add(hovered);
+      return set;
+    }
+    if (set.size > 0) return set;
     if (selectedIds.size > 0) {
       for (const id of selectedIds) {
         if (effectivePositions.has(id)) set.add(id);
@@ -683,7 +743,7 @@ export function GraphSurface({
       return set;
     }
     return set;
-  }, [groups, list, hovered, selectedIds, effectivePositions]);
+  }, [groups, list, hovered, hoveredEdgeId, edges, selectedIds, effectivePositions]);
 
   const connections = useMemo(() => {
     const linked = new Set<string>();
@@ -832,12 +892,25 @@ export function GraphSurface({
       setCameraState({ ...camRef.current, tx: camRef.current.tx + dx, ty: camRef.current.ty + dy });
       return;
     }
-    if (!from || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    if (!list && !groups && event.key === 'Enter' && from && onFocusCenter) {
+      const targetNode = nodes.find(n => n.id === from);
+      if (targetNode) {
+        event.preventDefault();
+        event.stopPropagation();
+        onFocusCenter(targetNode);
+        return;
+      }
+    }
+    const anchorId = from ?? current;
+    if (!anchorId || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     event.stopPropagation();
-    const next = nextGraphNode(ids, effectivePositions, from, event.key, list);
+    const next = nextGraphNode(ids, effectivePositions, anchorId, event.key, list);
     setActive(next);
     elements.current.get(next)?.focus({ preventScroll: !list });
+    if (!list) {
+      camera.current?.focusNode(next, { onlyIfOffscreen: true });
+    }
   }
 
   function renderNodeCard(node: GraphNode) {
@@ -1421,7 +1494,7 @@ export function GraphSurface({
             </div>
           )}
 
-          {(layoutMode === 'flow' || layoutMode === 'hierarchy') && nodes.length > 0 && (
+          {!activePath && (layoutMode === 'flow' || layoutMode === 'hierarchy') && nodes.length > 0 && (
             <div className="graph-flow-guide" aria-hidden="true">
               {layoutMode === 'hierarchy' ? (
                 <>
@@ -1555,11 +1628,13 @@ export function GraphSurface({
                   <strong>画布交互与快捷键</strong>
                   <ul>
                     <li><span>双击任意节点</span><kbd>展开关联图谱</kbd></li>
+                    <li><span>方向键 / Enter 导航</span><kbd>↑ ↓ ← → / ↵</kbd></li>
+                    <li><span>缩放 / 适应画布</span><kbd>+ / − / 0</kbd></li>
+                    <li><span>平滑聚焦选中节点</span><kbd>F</kbd></li>
                     <li><span>框选 / 多选节点</span><kbd>拖拽 / Ctrl+点击</kbd></li>
                     <li><span>切换框选 / 抓手</span><kbd>V / H</kbd></li>
                     <li><span>撤销 / 重做编辑</span><kbd>Ctrl+Z / Y</kbd></li>
-                    <li><span>全选可见节点</span><kbd>Ctrl+A</kbd></li>
-                    <li><span>右键节点或画布</span><kbd>快捷菜单</kbd></li>
+                    <li><span>取消选择 / 返回枢纽</span><kbd>Esc</kbd></li>
                   </ul>
                 </div>
               </UiPopover>

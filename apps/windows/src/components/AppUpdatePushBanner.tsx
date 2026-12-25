@@ -1,4 +1,4 @@
-import { ArrowDownToLine, ExternalLink, Sparkles, X } from 'lucide-react';
+import { ArrowDownToLine, ExternalLink, RotateCcw, Sparkles, X } from 'lucide-react';
 import type { AppAutoUpdateController } from '../features/updates/useAppAutoUpdate';
 import { describeAppUpdateStatus } from '../features/settings/updaterHelpers';
 
@@ -15,16 +15,31 @@ export function AppUpdatePushBanner({
     .split(/\r?\n/)
     .map(l => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim())
     .find(Boolean);
+  const hasError = Boolean(updater.error);
 
   return (
-    <div className="app-update-push-banner" role="status" aria-live="polite" data-testid="app-update-push-banner">
+    <div
+      className="app-update-push-banner"
+      data-tone={hasError ? 'warning' : 'accent'}
+      role="status"
+      aria-live="polite"
+      data-testid="app-update-push-banner"
+    >
       <div className="app-update-push-main">
         <span className="app-update-push-badge">
           <Sparkles size={12} aria-hidden="true" />
           发现新版本
         </span>
         <strong>{summary.headline}</strong>
-        {firstNoteLine && <span className="app-update-push-note">{firstNoteLine}</span>}
+        {hasError ? (
+          <span className="app-update-push-warn" title={updater.error}>
+            升级暂未完成：{updater.error}
+          </span>
+        ) : firstNoteLine ? (
+          <span className="app-update-push-note" title={firstNoteLine}>
+            {firstNoteLine}
+          </span>
+        ) : null}
       </div>
       <div className="app-update-push-actions">
         {summary.canInstall ? (
@@ -34,8 +49,8 @@ export function AppUpdatePushBanner({
             disabled={updater.installing}
             onClick={() => void updater.installNow()}
           >
-            <ArrowDownToLine size={13} aria-hidden="true" />
-            <span>{updater.installing ? '正在下载升级…' : '一键升级'}</span>
+            {hasError ? <RotateCcw size={13} aria-hidden="true" /> : <ArrowDownToLine size={13} aria-hidden="true" />}
+            <span>{updater.installing ? '正在下载升级…' : hasError ? '重试升级' : '一键升级'}</span>
           </button>
         ) : (
           <button

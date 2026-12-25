@@ -10,9 +10,15 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import memoweave.syncwire.KB_DELTA_MODE_DELTA
+import memoweave.syncwire.KB_DELTA_MODE_FULL
+import memoweave.syncwire.KB_DELTA_MODE_NOT_MODIFIED
+import memoweave.syncwire.MobileKbDeltaSnapshotWire
+import memoweave.syncwire.MobileKbEdge
 import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileKbSnapshotData
 import memoweave.syncwire.MobileTimelineItem
+import memoweave.syncwire.computeCanonicalKbSnapshotEtag
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -655,14 +661,154 @@ class FileMobileKbStore(private val stateFile: File) {
         profileSwitch?.let { (oldId, newId) -> onProfileChanged(oldId, newId) }
     }
 
+    fun deltaSyncHintForScope(scopeKey: String): Pair<String?, Long?> {
+        val st = mutableState.value
+        val base = st.serverBaseline ?: return null to null
+        val etag = st.serverBaselineEtag ?: return null to null
+        if (st.serverBaselineScopeKey != scopeKey) return null to null
+        if (computeCanonicalKbSnapshotEtag(base) != etag) return null to null
+        return etag to st.serverBaselineCursor
+    }
+
+    fun applyServerDelta(
+        delta: MobileKbDeltaSnapshotWire,
+        scopeKey: String,
+        asOfIso: String? = Instant.now().toString(),
+        onProfileChanged: (String?, String) -> Unit = { _, _ -> },
+    ): KbDeltaApplyOutcome {
+        var outcome = KbDeltaApplyOutcome.ETAG_MISMATCH
+        var profileSwitch: Pair<String?, String>? = null
+        updateState { cur ->
+            when (delta.mode) {
+                KB_DELTA_MODE_NOT_MODIFIED -> {
+                    val base = cur.serverBaseline
+                    val baseEtag = cur.serverBaselineEtag
+                    if (
+                        base == null ||
+                        baseEtag == null ||
+                        base.profile_id != delta.profile_id ||
+                        baseEtag != delta.etag ||
+                        computeCanonicalKbSnapshotEtag(base) != delta.etag
+                    ) {
+                        outcome = KbDeltaApplyOutcome.ETAG_MISMATCH
+                        return@updateState cur
+                    }
+                    outcome = KbDeltaApplyOutcome.APPLIED_NOT_MODIFIED
+                    cur.copy(
+                        asOfIso = asOfIso,
+                        serverBaselineCursor = maxOf(cur.serverBaselineCursor, delta.cursor),
+                        serverBaselineScopeKey = scopeKey,
+                    )
+                }
+                KB_DELTA_MODE_FULL -> {
+                    val full = MobileKbSnapshotData(
+                        active_dates = delta.active_dates,
+                        archived_count = delta.archived_count,
+                        duplicate_suggestions_count = delta.duplicate_suggestions_count,
+                        edges = delta.upserted_edges,
+                        nodes = delta.upserted_nodes,
+                        profile_id = delta.profile_id,
+                        timeline_entries = delta.upserted_timeline,
+                    )
+                    if (computeCanonicalKbSnapshotEtag(full) != delta.etag) {
+                        outcome = KbDeltaApplyOutcome.ETAG_MISMATCH
+                        return@updateState cur
+                    }
+                    val (merged, switchPair) = mergeServerSnapshot(
+                        cur = cur,
+                        snapshot = full,
+                        asOfIso = asOfIso,
+                        scopeKey = scopeKey,
+                        etagOverride = delta.etag,
+                        cursorOverride = delta.cursor,
+                    )
+                    profileSwitch = switchPair
+                    outcome = KbDeltaApplyOutcome.APPLIED_FULL
+                    merged
+                }
+                KB_DELTA_MODE_DELTA -> {
+                    val base = cur.serverBaseline
+                    val expectedBase = delta.base_etag
+                    if (
+                        base == null ||
+                        expectedBase == null ||
+                        base.profile_id != delta.profile_id ||
+                        computeCanonicalKbSnapshotEtag(base) != expectedBase
+                    ) {
+                        outcome = KbDeltaApplyOutcome.ETAG_MISMATCH
+                        return@updateState cur
+                    }
+                    val removedNodeSet = delta.removed_node_ids.toHashSet()
+                    val nodeMap = LinkedHashMap<String, MobileKbNode>()
+                    for (n in base.nodes) {
+                        if (n.id !in removedNodeSet) nodeMap[n.id] = n
+                    }
+                    for (n in delta.upserted_nodes) {
+                        nodeMap[n.id] = n
+                    }
+
+                    val removedEdgeSet = delta.removed_edge_ids.toHashSet()
+                    val edgeMap = LinkedHashMap<String, MobileKbEdge>()
+                    for (e in base.edges) {
+                        if (e.id !in removedEdgeSet) edgeMap[e.id] = e
+                    }
+                    for (e in delta.upserted_edges) {
+                        edgeMap[e.id] = e
+                    }
+
+                    val removedTlSet = delta.removed_timeline_ids.toHashSet()
+                    val tlMap = LinkedHashMap<String, MobileTimelineItem>()
+                    for (t in base.timeline_entries) {
+                        if (t.id !in removedTlSet) tlMap[t.id] = t
+                    }
+                    for (t in delta.upserted_timeline) {
+                        tlMap[t.id] = t
+                    }
+
+                    val reconstructed = MobileKbSnapshotData(
+                        active_dates = delta.active_dates,
+                        archived_count = delta.archived_count,
+                        duplicate_suggestions_count = delta.duplicate_suggestions_count,
+                        edges = edgeMap.values.toList(),
+                        nodes = nodeMap.values.toList(),
+                        profile_id = delta.profile_id,
+                        timeline_entries = tlMap.values.toList(),
+                    )
+                    if (computeCanonicalKbSnapshotEtag(reconstructed) != delta.etag) {
+                        outcome = KbDeltaApplyOutcome.ETAG_MISMATCH
+                        return@updateState cur
+                    }
+                    val (merged, switchPair) = mergeServerSnapshot(
+                        cur = cur,
+                        snapshot = reconstructed,
+                        asOfIso = asOfIso,
+                        scopeKey = scopeKey,
+                        etagOverride = delta.etag,
+                        cursorOverride = delta.cursor,
+                    )
+                    profileSwitch = switchPair
+                    outcome = KbDeltaApplyOutcome.APPLIED_DELTA
+                    merged
+                }
+                else -> {
+                    outcome = KbDeltaApplyOutcome.ETAG_MISMATCH
+                    cur
+                }
+            }
+        }
+        profileSwitch?.let { (oldId, newId) -> onProfileChanged(oldId, newId) }
+        return outcome
+    }
+
     fun applyServerSnapshot(
         snapshot: MobileKbSnapshotData,
         asOfIso: String? = Instant.now().toString(),
+        scopeKey: String? = null,
         onProfileChanged: (String?, String) -> Unit = { _, _ -> },
     ) {
         var profileSwitch: Pair<String?, String>? = null
         updateState { cur ->
-            val (merged, switchPair) = mergeServerSnapshot(cur, snapshot, asOfIso)
+            val (merged, switchPair) = mergeServerSnapshot(cur, snapshot, asOfIso, scopeKey = scopeKey)
             profileSwitch = switchPair
             merged
         }
@@ -673,6 +819,9 @@ class FileMobileKbStore(private val stateFile: File) {
         cur: MobileKbState,
         snapshot: MobileKbSnapshotData,
         asOfIso: String?,
+        scopeKey: String? = null,
+        etagOverride: String? = null,
+        cursorOverride: Long? = null,
     ): Pair<MobileKbState, Pair<String?, String>?> {
         val oldId = cur.profileId
         val changed = oldId != null && oldId != snapshot.profile_id
@@ -708,19 +857,101 @@ class FileMobileKbStore(private val stateFile: File) {
                     "${it.kind.lowercase()}::${it.label.trim().lowercase()}" !in serverNodeSignatures
             }
         }
-        val mergedTimeline = (localOnlyTimeline + snapshot.timeline_entries).distinctBy { it.id }
-        val mergedNodes = (localOnlyNodes + snapshot.nodes).distinctBy { it.id }
-        val mergedDates = (snapshot.active_dates + localOnlyTimeline.map { it.occurred_date }).distinct().sortedDescending()
+
+        // Start from server snapshot + optimistic local creates, then deterministically replay
+        // all remaining pending offline edits (update/toggle/archive/delete) in FIFO order so
+        // concurrent server refreshes never silently clobber unsynced mobile edits.
+        var mergedTimeline = (localOnlyTimeline + snapshot.timeline_entries).distinctBy { it.id }
+        var mergedNodes = (localOnlyNodes + snapshot.nodes).distinctBy { it.id }
+        var mergedEdges = snapshot.edges
+
+        for (mut in keepPending) {
+            when (mut.op) {
+                "update_timeline_entry" -> {
+                    val p = runCatching { json.decodeFromString<UpdateTimelinePayload>(mut.payloadJson) }.getOrNull() ?: continue
+                    mergedTimeline = mergedTimeline.map { entry ->
+                        if (entry.id != p.entry_id) entry
+                        else entry.copy(
+                            title = p.title ?: entry.title,
+                            body = p.body ?: entry.body,
+                            entry_type = p.entry_type ?: entry.entry_type,
+                            occurred_date = p.occurred_date ?: entry.occurred_date,
+                            occurred_time = p.occurred_time ?: entry.occurred_time,
+                            tags = p.tags ?: entry.tags,
+                            todo_status = if (p.entry_type != null && p.entry_type != "todo") null else (p.todo_status ?: entry.todo_status),
+                        )
+                    }
+                }
+                "toggle_todo" -> {
+                    val p = runCatching { json.decodeFromString<ToggleTodoPayload>(mut.payloadJson) }.getOrNull() ?: continue
+                    mergedTimeline = mergedTimeline.map { entry ->
+                        if (entry.id == p.entry_id) entry.copy(todo_status = p.todo_status) else entry
+                    }
+                }
+                "delete_timeline_entry" -> {
+                    val p = runCatching { json.decodeFromString<DeleteTimelinePayload>(mut.payloadJson) }.getOrNull() ?: continue
+                    mergedTimeline = mergedTimeline.filterNot { it.id == p.entry_id }
+                }
+                "update_node" -> {
+                    val p = runCatching { json.decodeFromString<UpdateNodePayload>(mut.payloadJson) }.getOrNull() ?: continue
+                    mergedNodes = mergedNodes.map { node ->
+                        if (node.id != p.node_id) node
+                        else node.copy(
+                            kind = p.kind ?: node.kind,
+                            label = p.title ?: node.label,
+                            summary = p.summary ?: node.summary,
+                            tags = p.tags ?: node.tags,
+                            aliases = p.aliases ?: node.aliases,
+                            role = p.role ?: node.role,
+                        )
+                    }
+                }
+                "delete_node" -> {
+                    val p = runCatching { json.decodeFromString<DeleteNodePayload>(mut.payloadJson) }.getOrNull() ?: continue
+                    mergedNodes = mergedNodes.filterNot { it.id == p.node_id }
+                    mergedEdges = mergedEdges.filterNot { it.from == p.node_id || it.to == p.node_id }
+                }
+                "archive_items", "unarchive_items" -> {
+                    val archived = mut.op == "archive_items"
+                    val p = runCatching { json.decodeFromString<ArchiveItemsPayload>(mut.payloadJson) }.getOrNull() ?: continue
+                    val nodeIds = p.targets.filter { it.target_kind == "node" }.map { it.target_id }.toSet()
+                    val tlIds = p.targets.filter { it.target_kind == "timeline" }.map { it.target_id }.toSet()
+                    if (nodeIds.isNotEmpty()) {
+                        mergedNodes = mergedNodes.map { if (it.id in nodeIds) it.copy(archived = archived) else it }
+                    }
+                    if (tlIds.isNotEmpty()) {
+                        mergedTimeline = mergedTimeline.map { if (it.id in tlIds) it.copy(archived = archived) else it }
+                    }
+                }
+            }
+        }
+
+        val mergedDates = (snapshot.active_dates + mergedTimeline.filterNot { it.archived }.map { it.occurred_date })
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sortedDescending()
+        val effectiveArchivedCount = if (keepPending.any { it.op in setOf("archive_items", "unarchive_items", "delete_node", "delete_timeline_entry") }) {
+            mergedNodes.count { it.archived }.toLong() + mergedTimeline.count { it.archived }.toLong()
+        } else {
+            snapshot.archived_count
+        }
+        val computedEtag = etagOverride ?: computeCanonicalKbSnapshotEtag(snapshot)
+        val hasExactScope = scopeKey != null
+        val nextCursor = cursorOverride ?: if (changed || !hasExactScope) 0L else cur.serverBaselineCursor
         val next = cur.copy(
             profileId = snapshot.profile_id,
             asOfIso = asOfIso,
             activeDates = mergedDates,
             nodes = mergedNodes,
-            edges = snapshot.edges,
+            edges = mergedEdges,
             timelineEntries = mergedTimeline,
-            archivedCount = snapshot.archived_count,
+            archivedCount = effectiveArchivedCount,
             duplicateSuggestionsCount = snapshot.duplicate_suggestions_count,
             pendingMutations = keepPending,
+            serverBaseline = if (hasExactScope) snapshot else null,
+            serverBaselineEtag = if (hasExactScope) computedEtag else null,
+            serverBaselineCursor = nextCursor,
+            serverBaselineScopeKey = scopeKey,
         )
         return next to profileSwitch
     }

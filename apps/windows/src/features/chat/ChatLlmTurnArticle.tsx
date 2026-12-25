@@ -1,5 +1,6 @@
 import { Fragment, memo } from 'react';
 import type { ChatCitation } from '../../bridge';
+import { AnswerInsightsStrip } from './AnswerInsightsStrip';
 import { BuiltinAnswer } from './BuiltinAnswer';
 import { astToText, readAnswerAst, StructuredAstAnswer } from './ChatAnswerView';
 import {
@@ -27,11 +28,13 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
   hasPending,
   approvingId,
   drawerMessageId,
+  isLatestTurn = false,
   onRegenerate,
   onDelete,
   onDecideApproval,
   onToggleSources,
   onAdjust,
+  onSelectFollowup,
   onModelSettings,
 }: {
   entry: ChatEntry;
@@ -42,11 +45,13 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
   hasPending: boolean;
   approvingId: string | null;
   drawerMessageId: string | null;
+  isLatestTurn?: boolean;
   onRegenerate: (entryId: string, promptText: string) => void;
   onDelete: (entryId: string) => void;
   onDecideApproval: (entryId: string, requestId: string, approve: boolean) => void;
   onToggleSources: (messageId: string, citations: ChatCitation[], activeId?: string | null) => void;
   onAdjust: (entryId: string) => void;
+  onSelectFollowup?: (prompt: string) => void;
   onModelSettings?: () => void;
 }) {
   const answered = e.message.state === 'answered' && !e.stopping;
@@ -133,18 +138,30 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
               />
             )}
             {answered && (
-              <MessageActionBar
-                copyText={copyText}
-                citations={visibleCitations}
-                activeSources={drawerMessageId === e.id}
-                onOpenSources={() => onToggleSources(e.id, visibleCitations)}
-                canAdjust={e.message.can_adjust}
-                adjustDisabled={e.pending || e.stopping}
-                onAdjust={() => onAdjust(e.id)}
-                onRegenerate={() => onRegenerate(e.id, e.question)}
-                regenerateDisabled={submitting || hasPending}
-                metaLabel={metaLabel}
-              />
+              <>
+                <MessageActionBar
+                  copyText={copyText}
+                  citations={visibleCitations}
+                  activeSources={drawerMessageId === e.id}
+                  onOpenSources={() => onToggleSources(e.id, visibleCitations)}
+                  canAdjust={e.message.can_adjust}
+                  adjustDisabled={e.pending || e.stopping}
+                  onAdjust={() => onAdjust(e.id)}
+                  onRegenerate={() => onRegenerate(e.id, e.question)}
+                  regenerateDisabled={submitting || hasPending}
+                  metaLabel={metaLabel}
+                />
+                <AnswerInsightsStrip
+                  question={e.question}
+                  answer={copyText}
+                  citations={visibleCitations}
+                  decisionEvolutions={e.message.decision_evolutions}
+                  openCommitments={e.message.open_commitments}
+                  showFollowups={isLatestTurn && !submitting && !hasPending}
+                  disabled={submitting || hasPending}
+                  onSelectFollowup={onSelectFollowup}
+                />
+              </>
             )}
           </div>
         </div>

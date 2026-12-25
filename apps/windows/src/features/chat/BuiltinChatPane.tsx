@@ -1116,12 +1116,13 @@ export function BuiltinChatPane({
             maxLength={4000}
             value={text}
             active={active}
+            memoryReady={memoryReady}
             disabled={opening || sending}
             composingRef={composing}
             placeholder={
               ready
-                ? '说说你想了解什么，或直接控制织记设置、查待办、做汇报…'
-                : '可直接输入自然语言控制织记设置（如“切换深色模式”“查看采集状态”），或点击上方胶囊配置模型…'
+                ? '说说你想了解什么，输入 / 唤出办公模板或 @ 引用知识图谱实体…'
+                : '可直接输入自然语言控制织记设置（如“切换深色模式”“查看采集状态”），或输入 / 查看模板…'
             }
             onChange={setText}
             onSubmit={() => void sendPrompt()}
@@ -1258,6 +1259,7 @@ export function BuiltinChatPane({
                         );
                       }
 
+                      const isLastLive = orderedLiveItems[orderedLiveItems.length - 1]?.id === item.turn.id;
                       return (
                         <BuiltinLiveTurnArticle
                           key={item.turn.id}
@@ -1267,6 +1269,7 @@ export function BuiltinChatPane({
                           model={model}
                           sending={sending}
                           drawerTurnId={drawer?.turnId ?? null}
+                          isLatestTurn={isLastLive}
                           onSendPrompt={handleLiveSendPrompt}
                           onRetryTurn={handleLiveRetryTurn}
                           onSessionUpdated={handleLiveSessionUpdated}
@@ -1330,7 +1333,7 @@ export function BuiltinChatPane({
                   登记缺文件例外
                 </button>
               )}
-              <ScrollToBottomPill visible={!follow.atLatest} onJump={follow.jump} />
+              <ScrollToBottomPill visible={!follow.atLatest} streaming={Boolean(session?.busy || sending)} onJump={follow.jump} />
               {session?.approval && (
                 <BuiltinToolApproval
                   session={session}
@@ -1370,7 +1373,14 @@ export function BuiltinChatPane({
             onExampleRegistered={() => setInstanceRecorded(true)}
           />
         )}
-        {drawer && <SourcesDrawer citations={drawer.citations} activeCitationId={drawer.activeId} onClose={() => setDrawer(null)} />}
+        {drawer && (
+          <SourcesDrawer
+            citations={drawer.citations}
+            activeCitationId={drawer.activeId}
+            crossModalLinks={session?.turns.find(t => t.id === drawer.turnId)?.cross_modal_links}
+            onClose={() => setDrawer(null)}
+          />
+        )}
       </div>
     </section>
   );

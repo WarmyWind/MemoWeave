@@ -1,4 +1,7 @@
-use crate::{Result, Storage, StorageError};
+use crate::{
+    PASSIVE_CHECKPOINT_COMMIT_INTERVAL, PASSIVE_CHECKPOINT_WAL_BYTES, Result, Shared, Storage,
+    StorageError,
+};
 use memoweave_domain::Epochs;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Params, Row, TransactionBehavior};
@@ -6,6 +9,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// Scheduling hint for single-writer SQLite commands. Background ingestion/indexing
+/// yields briefly to queued interactive mutations with anti-starvation bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePriority {
+    Interactive,
+    Background,
+}
+
+const MAX_CONSECUTIVE_INTERACTIVE_AHEAD_OF_BG: usize = 8;
+const BACKGROUND_YIELD_STEP: Duration = Duration::from_millis(25);
+const BACKGROUND_MAX_TOTAL_YIELD: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompareAndSwap {
@@ -58,8 +75,33 @@ impl ModuleWriter {
         guard: impl Fn() -> Result<()>,
         apply: impl FnOnce(&TxContext<'_>) -> Result<Value>,
     ) -> Result<CommitReceipt> {
-        self.storage
-            .command_owned(&self.owner, spec, None, &[], guard, apply)
+        self.storage.command_owned(
+            &self.owner,
+            spec,
+            None,
+            &[],
+            WritePriority::Interactive,
+            guard,
+            apply,
+        )
+    }
+    /// Background/bulk indexing mutation that yields cleanly to interactive writes
+    /// while preserving anti-starvation bounds and full single-writer isolation.
+    pub fn command_background(
+        &self,
+        spec: &CommandSpec,
+        guard: impl Fn() -> Result<()>,
+        apply: impl FnOnce(&TxContext<'_>) -> Result<Value>,
+    ) -> Result<CommitReceipt> {
+        self.storage.command_owned(
+            &self.owner,
+            spec,
+            None,
+            &[],
+            WritePriority::Background,
+            guard,
+            apply,
+        )
     }
     /// Bind a mutation to the committed sequence of a previously read scope.
     /// An exact committed replay still returns its prior receipt.
@@ -70,8 +112,15 @@ impl ModuleWriter {
         guard: impl Fn() -> Result<()>,
         apply: impl FnOnce(&TxContext<'_>) -> Result<Value>,
     ) -> Result<CommitReceipt> {
-        self.storage
-            .command_owned(&self.owner, spec, Some(expected_memory_seq), &[], guard, apply)
+        self.storage.command_owned(
+            &self.owner,
+            spec,
+            Some(expected_memory_seq),
+            &[],
+            WritePriority::Interactive,
+            guard,
+            apply,
+        )
     }
 
     pub fn restore_command(
@@ -81,8 +130,15 @@ impl ModuleWriter {
         guard: impl Fn() -> Result<()>,
         apply: impl FnOnce(&TxContext<'_>) -> Result<Value>,
     ) -> Result<CommitReceipt> {
-        self.storage
-            .command_owned(&self.owner, spec, None, revisions, guard, apply)
+        self.storage.command_owned(
+            &self.owner,
+            spec,
+            None,
+            revisions,
+            WritePriority::Interactive,
+            guard,
+            apply,
+        )
     }
 }
 
@@ -113,14 +169,13 @@ impl TxContext<'_> {
         params: impl Params,
         map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
-        Ok(self
-            .connection
-            .prepare(sql)?
-            .query_map(params, map)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut stmt = self.connection.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, map)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
     pub fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
-        Ok(self.connection.execute(sql, params)?)
+        let mut stmt = self.connection.prepare_cached(sql)?;
+        Ok(stmt.execute(params)?)
     }
     pub fn query_row<T>(
         &self,
@@ -128,7 +183,8 @@ impl TxContext<'_> {
         params: impl Params,
         map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        Ok(self.connection.query_row(sql, params, map)?)
+        let mut stmt = self.connection.prepare_cached(sql)?;
+        Ok(stmt.query_row(params, map)?)
     }
     pub fn emit(&self, topic: &str, payload: Value) -> Result<()> {
         if !topic.contains('.') || topic.len() > 128 || self.events.borrow().len() >= 1000 {
@@ -136,6 +192,49 @@ impl TxContext<'_> {
         }
         self.events.borrow_mut().push((topic.into(), payload));
         Ok(())
+    }
+}
+
+/// Ensures the per-module SQLite authorizer is ALWAYS cleared and the prepared
+/// statement cache is ALWAYS flushed on scope exit (normal return, error, or panic)
+/// so one module can NEVER reuse a statement authorized for a different owner.
+struct ScopedAuthorizerGuard<'a>(&'a Connection);
+impl Drop for ScopedAuthorizerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        self.0.flush_prepared_statement_cache();
+    }
+}
+
+/// Leaf-locked interactive waiter guard. Declared BEFORE acquiring `shared.connection`
+/// so Rust's reverse drop order ALWAYS releases `connection` before notifying waiters.
+struct InteractiveWaiterGuard<'a>(&'a Shared);
+impl Drop for InteractiveWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.priority_state.lock() {
+            st.interactive_waiters = st.interactive_waiters.saturating_sub(1);
+            if st.interactive_waiters == 0 {
+                st.consecutive_interactive = 0;
+            } else {
+                st.consecutive_interactive = st.consecutive_interactive.saturating_add(1);
+            }
+            self.0
+                .interactive_waiters_hint
+                .store(st.interactive_waiters, Ordering::Release);
+            self.0.priority_cv.notify_all();
+        }
+    }
+}
+
+pub fn hot_path_indexes_migration() -> crate::Migration {
+    crate::Migration {
+        owner: "STO",
+        version: 4,
+        tables: &[],
+        sql: "CREATE INDEX IF NOT EXISTS sto_commands_owner_seq_idx ON sto_commands(owner, memory_seq);
+              CREATE INDEX IF NOT EXISTS sto_outbox_topic_seq_idx ON sto_outbox(topic, memory_seq);",
     }
 }
 
@@ -199,15 +298,90 @@ impl Storage {
             },
         })
     }
+    fn enter_write_priority(&self, priority: WritePriority) -> Option<InteractiveWaiterGuard<'_>> {
+        match priority {
+            WritePriority::Interactive => {
+                if let Ok(mut st) = self.shared.priority_state.lock() {
+                    st.interactive_waiters = st.interactive_waiters.saturating_add(1);
+                    self.shared
+                        .interactive_waiters_hint
+                        .store(st.interactive_waiters, Ordering::Release);
+                }
+                Some(InteractiveWaiterGuard(&self.shared))
+            }
+            WritePriority::Background => {
+                let deadline = Instant::now() + BACKGROUND_MAX_TOTAL_YIELD;
+                if let Ok(mut st) = self.shared.priority_state.lock() {
+                    while st.interactive_waiters > 0 {
+                        if st.consecutive_interactive >= MAX_CONSECUTIVE_INTERACTIVE_AHEAD_OF_BG {
+                            st.consecutive_interactive = 0;
+                            break;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        self.shared
+                            .telemetry
+                            .background_yields
+                            .fetch_add(1, Ordering::Relaxed);
+                        let step = (deadline - now).min(BACKGROUND_YIELD_STEP);
+                        match self.shared.priority_cv.wait_timeout(st, step) {
+                            Ok((next, _)) => st = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn maybe_passive_checkpoint_locked(&self, conn: &Connection) {
+        let count = self
+            .shared
+            .telemetry
+            .commits_since_checkpoint
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if count % PASSIVE_CHECKPOINT_COMMIT_INTERVAL != 0 {
+            return;
+        }
+        if self.shared.interactive_waiters_hint.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let mut wal_os = self.shared.path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_bytes = std::fs::metadata(std::path::PathBuf::from(wal_os))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if wal_bytes < PASSIVE_CHECKPOINT_WAL_BYTES {
+            return;
+        }
+        if conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .is_ok()
+        {
+            self.shared
+                .telemetry
+                .passive_checkpoints
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The guard checks policy/deletion/revisions at start AND commit. It may
     /// use bounded ReadView leases for external dependencies, which see committed
     /// state. It must never re-enter a writer or perform model/network work.
+    #[allow(clippy::too_many_arguments)]
     fn command_owned(
         &self,
         owner: &str,
         spec: &CommandSpec,
         expected_memory_seq: Option<u64>,
         initial_revisions: &[InitialRevision],
+        priority: WritePriority,
         guard: impl Fn() -> Result<()>,
         apply: impl FnOnce(&TxContext<'_>) -> Result<Value>,
     ) -> Result<CommitReceipt> {
@@ -245,6 +419,7 @@ impl Storage {
                 return Err(StorageError::Rejected("invalid restored revision".into()));
             }
         }
+        let _waiter_guard = self.enter_write_priority(priority);
         let mut conn = self
             .shared
             .connection
@@ -315,14 +490,20 @@ impl Storage {
                 return Err(StorageError::Conflict);
             }
         }
-        tx.authorizer(Some(owner_authorizer(owner.into())))?;
-        let context = TxContext {
-            connection: &tx,
-            events: RefCell::new(vec![]),
+        // Flush any substrate statements before installing the owner-scoped authorizer
+        // and guarantee authorizer removal + cache flush on any exit path.
+        tx.flush_prepared_statement_cache();
+        let (result, emitted_events) = {
+            tx.authorizer(Some(owner_authorizer(owner.into())))?;
+            let _auth_guard = ScopedAuthorizerGuard(&tx);
+            let context = TxContext {
+                connection: &tx,
+                events: RefCell::new(vec![]),
+            };
+            let outcome = catch_unwind(AssertUnwindSafe(|| apply(&context)));
+            let events = context.events.into_inner();
+            (outcome, events)
         };
-        let result = catch_unwind(AssertUnwindSafe(|| apply(&context)));
-        // Always remove the domain authorizer before the substrate updates its private metadata.
-        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         let result = match result {
             Ok(result) => result?,
             Err(_) => return Err(StorageError::CommandPanicked),
@@ -355,12 +536,27 @@ impl Storage {
                 rusqlite::params![owner, revision.entity_key, revision.revision as i64],
             )?;
         }
-        for (index, (topic, payload)) in context.events.into_inner().into_iter().enumerate() {
+        for (index, (topic, payload)) in emitted_events.into_iter().enumerate() {
             tx.execute("INSERT INTO sto_outbox(event_key,memory_seq,topic,payload_json) VALUES(?1,?2,?3,?4)",rusqlite::params![format!("{}:{index}",spec.idempotency_key),seq,topic,payload.to_string()])?;
         }
         tx.execute("INSERT INTO sto_commands(command_key,owner,input_hash,memory_seq,result_json,policy_epoch,deletion_epoch) VALUES(?1,?2,?3,?4,?5,?6,?7)",rusqlite::params![spec.idempotency_key,owner,spec.input_hash,seq,result.to_string(),spec.epochs.policy as i64,spec.epochs.deletion as i64])?;
         failpoint("before_commit");
         tx.commit()?;
+        match priority {
+            WritePriority::Interactive => {
+                self.shared
+                    .telemetry
+                    .interactive_commits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            WritePriority::Background => {
+                self.shared
+                    .telemetry
+                    .background_commits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.maybe_passive_checkpoint_locked(&conn);
         failpoint("after_commit");
         Ok(CommitReceipt {
             memory_seq: seq as u64,

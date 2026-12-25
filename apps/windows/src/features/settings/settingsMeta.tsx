@@ -199,7 +199,7 @@ export const settingsSubItems: readonly SettingsSubItem[] = [
     target: 'system_maintenance',
     group: 'advanced',
     label: '系统维护与迁移',
-    description: '运行时组件与软件更新、SQLite 数据库健康巡检、语义检索索引重建与主设备迁移',
+    description: '离线组件与软件更新、本机资料库健康巡检、语义检索索引重建与主设备迁移',
     keywords: [
       '运行时', '组件', '更新', '版本', '检查更新', '下载', 'runtime', 'update', 'updater', 'slim',
       '加速节点', '国内加速', '中国大陆', '镜像', '测速', 'mirror', 'cdn',

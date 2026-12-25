@@ -206,6 +206,22 @@ object AudioInputRoutingPolicy {
     fun formatRouteBadge(kind: AudioInputKind, deviceName: String): String =
         "当前收音：${formatShortRoute(kind, deviceName)}"
 
+    /**
+     * Avoids redundant HAL communication-device reconfiguration clicks when unrelated audio
+     * peripherals (e.g. Bluetooth speakers or HDMI sinks) connect/disconnect during capture.
+     */
+    fun shouldReapplyHardwareRoute(
+        previous: AudioInputRouteState,
+        next: AudioInputRouteDecision,
+        preferenceChanged: Boolean = false,
+        forced: Boolean = false,
+    ): Boolean {
+        if (forced || preferenceChanged) return true
+        if (previous.activeKind != next.activeKind) return true
+        if (previous.activeDeviceId != next.selected?.id) return true
+        return false
+    }
+
     private fun priorityOf(kind: AudioInputKind): Int = when (kind) {
         AudioInputKind.BLE_HEADSET -> 0
         AudioInputKind.BLUETOOTH_SCO -> 1
@@ -296,17 +312,25 @@ class AudioInputRouterController(
         var notice = decision.fallbackNotice
 
         if (communicationApplier != null) {
-            if (decision.useCommunicationDevice && decision.selected != null) {
-                val ok = runCatching { communicationApplier(decision.selected) }.getOrDefault(false)
-                if (!ok) {
+            val shouldApplyHardware = AudioInputRoutingPolicy.shouldReapplyHardwareRoute(
+                previous = prev,
+                next = decision,
+                preferenceChanged = prev.preference != preference,
+                forced = !trackDisconnect,
+            )
+            if (shouldApplyHardware) {
+                if (decision.useCommunicationDevice && decision.selected != null) {
+                    val ok = runCatching { communicationApplier(decision.selected) }.getOrDefault(false)
+                    if (!ok) {
+                        runCatching { communicationApplier(null) }
+                        activeKind = AudioInputKind.BUILTIN_MIC
+                        activeName = "手机内置麦克风"
+                        activeId = candidates.firstOrNull { it.kind == AudioInputKind.BUILTIN_MIC }?.id
+                        notice = "蓝牙/外接麦克风路由未响应，已自动回退手机内置麦克风"
+                    }
+                } else {
                     runCatching { communicationApplier(null) }
-                    activeKind = AudioInputKind.BUILTIN_MIC
-                    activeName = "手机内置麦克风"
-                    activeId = candidates.firstOrNull { it.kind == AudioInputKind.BUILTIN_MIC }?.id
-                    notice = "蓝牙/外接麦克风路由未响应，已自动回退手机内置麦克风"
                 }
-            } else {
-                runCatching { communicationApplier(null) }
             }
         }
 
@@ -615,5 +639,69 @@ object AudioInputRouterRepository {
 
     fun get(context: Context): AudioInputRouter = instance ?: synchronized(lock) {
         instance ?: AudioInputRouter(context.applicationContext).also { instance = it }
+    }
+}
+
+enum class AudioReadFailureAction {
+    CONTINUE_ZERO_GLITCH,
+    RECOVER_HOT_SWAP,
+    STOP_UNAVAILABLE,
+}
+
+/**
+ * Pure-JVM testable bounded recovery controller for transient `AudioRecord.read()` failures
+ * during Bluetooth SCO / BLE headset hot-swap or audio HAL route handoff.
+ * Prevents abrupt session termination on single headset disconnects while strictly bounding
+ * rebuild frequency so broken hardware can never spin-loop.
+ */
+class AudioReadRecoveryTracker(
+    private val maxRecoveriesInWindow: Int = DEFAULT_MAX_RECOVERIES,
+    private val windowMs: Long = DEFAULT_WINDOW_MS,
+    private val maxConsecutiveZeroReads: Int = DEFAULT_MAX_ZERO_READS,
+) {
+    private val recoveryTimestamps = ArrayDeque<Long>()
+    private var consecutiveZeroReads = 0
+
+    fun recordSuccessfulRead() {
+        consecutiveZeroReads = 0
+    }
+
+    fun evaluateReadResult(readResult: Int, nowMs: Long): AudioReadFailureAction {
+        if (readResult > 0) {
+            consecutiveZeroReads = 0
+            return AudioReadFailureAction.CONTINUE_ZERO_GLITCH
+        }
+        if (readResult == 0) {
+            consecutiveZeroReads++
+            if (consecutiveZeroReads < maxConsecutiveZeroReads) {
+                return AudioReadFailureAction.CONTINUE_ZERO_GLITCH
+            }
+            consecutiveZeroReads = 0
+            return tryConsumeRecoveryBudget(nowMs)
+        }
+        consecutiveZeroReads = 0
+        val isTransientRouteError = readResult == AudioRecord.ERROR_DEAD_OBJECT ||
+            readResult == AudioRecord.ERROR_INVALID_OPERATION
+        if (!isTransientRouteError) {
+            return AudioReadFailureAction.STOP_UNAVAILABLE
+        }
+        return tryConsumeRecoveryBudget(nowMs)
+    }
+
+    private fun tryConsumeRecoveryBudget(nowMs: Long): AudioReadFailureAction {
+        while (recoveryTimestamps.isNotEmpty() && nowMs - recoveryTimestamps.first() > windowMs) {
+            recoveryTimestamps.removeFirst()
+        }
+        if (recoveryTimestamps.size >= maxRecoveriesInWindow) {
+            return AudioReadFailureAction.STOP_UNAVAILABLE
+        }
+        recoveryTimestamps.addLast(nowMs)
+        return AudioReadFailureAction.RECOVER_HOT_SWAP
+    }
+
+    companion object {
+        const val DEFAULT_MAX_RECOVERIES = 2
+        const val DEFAULT_WINDOW_MS = 15_000L
+        const val DEFAULT_MAX_ZERO_READS = 3
     }
 }

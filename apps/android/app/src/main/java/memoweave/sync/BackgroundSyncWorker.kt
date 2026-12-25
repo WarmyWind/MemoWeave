@@ -33,6 +33,7 @@ data class BackgroundSyncConfig(
     val repeatIntervalMinutes: Long = BackgroundSyncWorker.REPEAT_INTERVAL_MINUTES,
     val existingWorkPolicy: ExistingPeriodicWorkPolicy = ExistingPeriodicWorkPolicy.KEEP,
     val requiredNetworkType: NetworkType = NetworkType.UNMETERED,
+    val requiresBatteryNotLow: Boolean = true,
     val backoffPolicy: BackoffPolicy = BackoffPolicy.EXPONENTIAL,
     val backoffDelaySeconds: Long = 30L,
 )
@@ -60,6 +61,7 @@ object BackgroundSyncScheduler {
     fun buildPeriodicWorkRequest(config: BackgroundSyncConfig = defaultConfig): PeriodicWorkRequest {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(config.requiredNetworkType)
+            .setRequiresBatteryNotLow(config.requiresBatteryNotLow)
             .build()
         return PeriodicWorkRequestBuilder<BackgroundSyncWorker>(
             config.repeatIntervalMinutes,
@@ -171,6 +173,15 @@ class BackgroundSyncWorker(
         }
         val net = app.getSystemService(ConnectivityManager::class.java)?.activeNetwork
         if (net == null) return@withContext Result.retry()
+
+        val powerDecision = SyncPowerAndNetworkPolicy.evaluateAutoSync(
+            env = SyncPowerAndNetworkPolicy.inspect(app),
+            isUrgentFlush = isOneTimePendingSync,
+        )
+        if (!powerDecision.shouldRunAutoSync) {
+            powerDecision.calmNotice?.let { BackgroundSyncScheduler.recordRun(app, it) }
+            return@withContext if (isOneTimePendingSync) Result.retry() else Result.success()
+        }
 
         val outcome: Result = try {
             val report = SyncCoordinator.runUnifiedSyncBlocking(

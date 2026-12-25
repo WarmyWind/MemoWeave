@@ -305,7 +305,7 @@ def main():
   if not bound or len(request['bytes_base64'])>(bound+2)//3*4:raise ValueError('format_or_size_limit')
   data=base64.b64decode(request['bytes_base64'],validate=True)
   if not data or len(data)>bound:raise ValueError('source_byte_limit')
-  units=[];gaps=[];audio=None;image=None;metadata={}
+  units=[];gaps=[];audio=None;image=None;metadata={};stage=fmt
   if fmt in ('txt','markdown'):units,gaps=text_units(data)
   elif fmt=='docx':units,gaps=docx_units(data,limits)
   elif fmt=='pdf':units,gaps=pdf_units(data,limits)
@@ -317,8 +317,18 @@ def main():
   emit({**base,'type':'result','units':units,'gaps':gaps,'audio_layout':audio,'image_layout':image,'metadata':metadata,'processing_ms':round((time.perf_counter()-started)*1000),'semantic_adoption':'unreviewed'})
  except Exception as error:
   # Fixed error codes only; native/parser diagnostics never expose source text.
-  code=str(error) if isinstance(error,ValueError) and str(error) in {'binary_not_text','docx_entry_limit','docx_unsafe_member','docx_expansion_limit','docx_required_parts','docx_active_content','xml_dtd_forbidden','docx_body_missing','xlsx_required_parts','pptx_required_parts','unsafe_pdfium_features','pdf_parser_unavailable','pdf_page_limit','image_format_unsupported','image_pixel_limit','one_audio_stream_required','ogg_codec_not_opus','audio_duration_limit','audio_sample_invalid','audio_truncated','empty_audio','request_shape','format_or_size_limit','source_byte_limit','parsed_text_limit'} else 'parse_failed'
-  emit({**base,'type':'error','code':code})
+  code=_classify_parse_error(error)
+  emit({**base,'type':'error','code':code,'stage':request.get('format') if isinstance(request,dict) else 'request','processing_ms':round((time.perf_counter()-started)*1000)})
+_KNOWN_ERROR_CODES=frozenset({'binary_not_text','docx_entry_limit','docx_unsafe_member','docx_expansion_limit','docx_required_parts','docx_active_content','xml_dtd_forbidden','xml_malformed','archive_corrupted','docx_body_missing','xlsx_required_parts','pptx_required_parts','unsafe_pdfium_features','pdf_parser_unavailable','pdf_page_limit','pdf_corrupted','image_format_unsupported','image_pixel_limit','image_corrupted','one_audio_stream_required','ogg_codec_not_opus','audio_duration_limit','audio_sample_invalid','audio_truncated','empty_audio','request_shape','format_or_size_limit','source_byte_limit','parsed_text_limit'})
+def _classify_parse_error(error):
+ if isinstance(error,ValueError) and str(error) in _KNOWN_ERROR_CODES:return str(error)
+ if isinstance(error,zipfile.BadZipFile):return 'archive_corrupted'
+ cls_name=type(error).__name__
+ if cls_name=='XMLSyntaxError':return 'xml_malformed'
+ if cls_name=='PdfiumError':return 'pdf_corrupted'
+ if cls_name=='DecompressionBombError':return 'image_pixel_limit'
+ if cls_name=='UnidentifiedImageError':return 'image_corrupted'
+ return 'parse_failed'
 if __name__=='__main__':
  try:main()
  except Exception:emit({'type':'fatal','code':'worker_start_or_protocol_failed'});raise SystemExit(1)

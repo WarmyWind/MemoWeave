@@ -1586,6 +1586,18 @@ pub fn binary_retention_migration() -> Migration {
         sql: "CREATE TABLE ing_binary_deadlines(source_key TEXT PRIMARY KEY,expires_ms INTEGER NOT NULL,receipt_json TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('scheduled','purging'))); CREATE INDEX ing_binary_deadlines_due ON ing_binary_deadlines(expires_ms);",
     }
 }
+
+/// Additive hot-path covering indexes for source catalog, batch history, and binary expiry sweeps.
+pub fn hot_path_indexes_migration() -> Migration {
+    Migration {
+        owner: "ING",
+        version: 8,
+        tables: &[],
+        sql: "CREATE INDEX IF NOT EXISTS ing_sources_group_recorded_idx ON ing_sources(canonical_group, recorded_ms DESC);
+              CREATE INDEX IF NOT EXISTS ing_import_batches_active_idx ON ing_import_batches(cancelled, created_ms ASC);
+              CREATE INDEX IF NOT EXISTS ing_binary_deadlines_status_due_idx ON ing_binary_deadlines(status, expires_ms);",
+    }
+}
 impl EvidenceResolver for SourceStore {
     fn read_snapshot(&self,source:&SourceRef,revision:&RevisionRef,scope:&UseScope)->Result<Box<dyn EvidenceReadSnapshot + '_>,IngestionError> {
         let view=self.view(source,scope)?;

@@ -33,7 +33,10 @@ class CaptureService: Service() {
         override fun run() {
             if (!running.get() || !CaptureState.captureOpen.get()) return
             SyncCoordinator.requestCaptureControl(this@CaptureService) { running.get() && CaptureState.captureOpen.get() }
-            controlHandler.postDelayed(this, SyncCoordinator.CAPTURE_CONTROL_INTERVAL_MS)
+            val heartbeatDecision = memoweave.sync.SyncPowerAndNetworkPolicy.evaluateCaptureControlHeartbeat(
+                memoweave.sync.SyncPowerAndNetworkPolicy.inspect(applicationContext),
+            )
+            controlHandler.postDelayed(this, heartbeatDecision.intervalMs)
         }
     }
     private val scheduleCheck = object : Runnable {
@@ -364,7 +367,15 @@ class CaptureService: Service() {
             if (startId >= 0) stopSelf(startId) else stopSelf()
         }
     }
-    private fun readLoop(audio:AudioRecord,pipeline:AudioPipeline,baseFrames:Long,proactive:Boolean,initiallyStarted:Boolean) {
+    private sealed class HotSwapResult {
+        data class Recovered(val audio: AudioRecord) : HotSwapResult()
+        data class Failed(val oldReleased: Boolean) : HotSwapResult()
+    }
+
+    private fun readLoop(initialAudio:AudioRecord,pipeline:AudioPipeline,baseFrames:Long,proactive:Boolean,initiallyStarted:Boolean) {
+        var audio = initialAudio
+        var audioReleased = false
+        val recoveryTracker = AudioReadRecoveryTracker()
         val samples=ShortArray(512);var sessionFrames=0L;var proactiveRecordedFrames=0L;var currentSpeechFrames=0L;var lastNotify=0L;var lastNotifiedPhase:CapturePhase?=null;var lastNotifiedText:String?=null;var lastUiUpdate=0L;var lastPublishedPhase:CapturePhase?=null;var quietSinceMs=0L;var smoothAmp=0f;var micStarted=initiallyStarted
         try {
             while(running.get()) {
@@ -433,7 +444,43 @@ class CaptureService: Service() {
                     micStarted = true;lastNotifiedText = null;lastNotifiedPhase = null
                 }
                 val read=audio.read(samples,0,samples.size,AudioRecord.READ_BLOCKING)
-                if(read<=0) {if(running.get()){stopCapture(CapturePhase.Unavailable,"音频设备已中断");stopSelf()};break}
+                if(read<=0) {
+                    if (!running.get()) break
+                    val action = recoveryTracker.evaluateReadResult(read, SystemClock.elapsedRealtime())
+                    when (action) {
+                        AudioReadFailureAction.CONTINUE_ZERO_GLITCH -> {
+                            runCatching { Thread.sleep(25L) }
+                            continue
+                        }
+                        AudioReadFailureAction.RECOVER_HOT_SWAP -> {
+                            when (val swap = attemptHotSwapAudioRecord(audio, pipeline, proactive)) {
+                                is HotSwapResult.Recovered -> {
+                                    audio = swap.audio
+                                    audioReleased = false
+                                    lastNotifiedPhase = null
+                                    lastNotifiedText = null
+                                    continue
+                                }
+                                is HotSwapResult.Failed -> {
+                                    if (swap.oldReleased) audioReleased = true
+                                    if (running.get()) {
+                                        stopCapture(CapturePhase.Unavailable, "麦克风线路切换后未恢复，请手动重新开始")
+                                        stopSelf()
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        AudioReadFailureAction.STOP_UNAVAILABLE -> {
+                            if (running.get()) {
+                                stopCapture(CapturePhase.Unavailable, "音频输入已中断，请检查麦克风后重试")
+                                stopSelf()
+                            }
+                            break
+                        }
+                    }
+                }
+                recoveryTracker.recordSuccessfulRead()
                 if(!running.get()){samples.fill(0);break}
                 val postReadDenied = denialReason(onStart = false)
                 if(postReadDenied != null){samples.fill(0);stopCapture(CapturePhase.Unavailable,postReadDenied);stopSelf();break}
@@ -472,7 +519,7 @@ class CaptureService: Service() {
                     rawPhase
                 }
                 val reason = when (phase) {
-                    CapturePhase.Unavailable -> "系统暂未向织记提供音频"
+                    CapturePhase.Unavailable -> if (silenced) "通话或外部应用占用麦克风，结束后自动恢复" else "麦克风暂时不可用"
                     CapturePhase.AutoRecording -> "检测到人声 · 自动录制中"
                     CapturePhase.Standby -> "主动感知 · 监听待机"
                     else -> "正在收音"
@@ -507,7 +554,7 @@ class CaptureService: Service() {
                 samples.fill(0)
                 if(phase != lastNotifiedPhase || now-lastNotify>1200){
                     val notifyText = when (phase) {
-                        CapturePhase.Unavailable -> "输入不可用，请检查"
+                        CapturePhase.Unavailable -> if (silenced) "通话或外部应用占用麦克风，结束后自动恢复" else "麦克风暂时不可用，请检查"
                         CapturePhase.AutoRecording -> "检测到人声 · 正在自动录制，停顿后自动保存同步"
                         CapturePhase.Standby -> "监听待机中 · 说话自动开始，静音不存空片"
                         else -> "正在收音；可随时暂停或停止"
@@ -521,7 +568,7 @@ class CaptureService: Service() {
                     lastNotify=now
                 }
             }
-        }catch(_:Exception){if(running.get()){stopCapture(CapturePhase.Unavailable,"音频输入已中断");stopSelf()}}
+        }catch(_:Exception){if(running.get()){stopCapture(CapturePhase.Unavailable,"音频输入已中断，请检查麦克风后重试");stopSelf()}}
         finally {
             samples.fill(0)
             try {
@@ -530,16 +577,96 @@ class CaptureService: Service() {
             } catch (_: Exception) {
                 CaptureState.update { it.copy(reason = "本次末尾音频未保存，请检查缓存") }
             }
-            try {
-                if (audio.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    audio.stop()
+            if (!audioReleased) {
+                try {
+                    if (audio.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        audio.stop()
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
+                try {
+                    audio.release()
+                } catch (_: Exception) {
+                }
             }
-            try {
-                audio.release()
-            } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Seamlessly rebuilds `AudioRecord` onto the fallback/next active audio input route when a
+     * Bluetooth SCO / BLE headset disconnects mid-capture and tears down the active audio HAL handle.
+     * Clears `recorder` under `ioGate` before releasing the old handle so `stopCapture()` can never
+     * touch a released `AudioRecord` and `readLoop`'s `finally` never double-releases.
+     */
+    private fun attemptHotSwapAudioRecord(
+        oldAudio: AudioRecord,
+        pipeline: AudioPipeline,
+        proactive: Boolean,
+    ): HotSwapResult {
+        if (!running.get() || denialReason(onStart = false) != null) {
+            return HotSwapResult.Failed(oldReleased = false)
+        }
+        val silenceGap = ShortArray(512)
+        runCatching { pipeline.accept(silenceGap, silenceGap.size, available = false) }
+        val detachedOld = ioGate.withLock {
+            if (!running.get() || recorder !== oldAudio) {
+                false
+            } else {
+                recorder = null
+                true
             }
+        }
+        if (!detachedOld) return HotSwapResult.Failed(oldReleased = false)
+
+        runCatching {
+            if (oldAudio.recordingState == AudioRecord.RECORDSTATE_RECORDING) oldAudio.stop()
+        }
+        runCatching { oldAudio.release() }
+        runCatching { Thread.sleep(220L) }
+        if (!running.get() || denialReason(onStart = false) != null) {
+            return HotSwapResult.Failed(oldReleased = true)
+        }
+
+        val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (min <= 0) return HotSwapResult.Failed(oldReleased = true)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return HotSwapResult.Failed(oldReleased = true)
+        }
+
+        val rebuilt = ioGate.withLock {
+            if (!running.get() || recorder != null) return@withLock null
+            val fresh = runCatching { createAudioRecord(min) }.getOrNull() ?: return@withLock null
+            val router = AudioInputRouterRepository.get(this)
+            val routeSnapshot = runCatching {
+                router.activateForCapture(fresh) { updatedRoute ->
+                    CaptureState.update { it.copy(route = updatedRoute.shortRouteLabel) }
+                    notifyExternalSurfaces()
+                }
+            }.getOrNull()
+            val startedOk = runCatching {
+                fresh.startRecording()
+                fresh.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            }.getOrDefault(false)
+            if (!startedOk) {
+                runCatching { fresh.release() }
+                return@withLock null
+            }
+            recorder = fresh
+            val resolvedRoute = fresh.routedDevice?.let { routeName(it) } ?: routeSnapshot?.shortRouteLabel ?: "手机内置麦克风"
+            CaptureState.update {
+                it.copy(
+                    phase = if (proactive) CapturePhase.Standby else CapturePhase.Recording,
+                    reason = "已自动切换至 $resolvedRoute 继续收音",
+                    route = resolvedRoute,
+                )
+            }
+            notifyExternalSurfaces()
+            fresh
+        }
+        return if (rebuilt != null) {
+            HotSwapResult.Recovered(rebuilt)
+        } else {
+            HotSwapResult.Failed(oldReleased = true)
         }
     }
     private fun stopCapture(

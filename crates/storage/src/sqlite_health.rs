@@ -118,17 +118,26 @@ impl Storage {
         let wal_path = companion_path(db_path, "-wal");
         let before_db_bytes = file_len_or_zero(db_path);
         let before_wal_bytes = file_len_or_zero(&wal_path);
+        // Evict idle pooled read connections BEFORE checkpointing so they do not hold stale
+        // WAL read-marks or pre-ANALYZE prepared-statement plans.
+        let _ = self.invalidate_read_cache();
         let conn = self
             .shared
             .connection
             .lock()
             .map_err(|_| StorageError::WriterUnavailable)?;
+        // Refresh SQLite query planner statistics (`sqlite_stat1`) with bounded cost across ALL tables
+        // (including read-only queried tables that never ran SELECT on the writer connection) BEFORE
+        // truncating WAL so the final WAL stays clean (0 bytes).
+        let _ = conn.execute_batch("PRAGMA analysis_limit=400; ANALYZE; PRAGMA analysis_limit=0;");
         let (busy, _, _): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
         let (integrity_ok, integrity_message) = collect_check_rows(&conn, "PRAGMA quick_check")?;
         drop(conn);
+        // Also evict any reader leased during maintenance so fresh readers load updated `sqlite_stat1`.
+        let _ = self.invalidate_read_cache();
         Ok(SqliteMaintenanceResult {
             before_db_bytes,
             after_db_bytes: file_len_or_zero(db_path),
