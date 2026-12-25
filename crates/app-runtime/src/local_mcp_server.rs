@@ -195,7 +195,7 @@ impl LocalMcpManager {
             "version": env!("CARGO_PKG_VERSION"),
             "profile_dir": self.profile_dir.to_string_lossy().as_ref(),
             "started_at_ms": chrono::Utc::now().timestamp_millis(),
-            "capabilities": ["tools", "resources", "health"],
+            "capabilities": ["tools", "resources", "prompts", "health"],
         });
         atomic_write_json(&self.discovery_path, &discovery_payload)?;
         *slot = Some(ActiveLocalMcp {

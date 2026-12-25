@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Edit3, FileText, GitMerge, MapPin, Users } from 'lucide-react';
+import { CheckCircle2, Edit3, FileText, GitMerge, MapPin, MessageSquare, Search, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { kbMergeNodes, kbUpdateNode, request } from '../../bridge';
 import type { PersonDirectoryEntry, WorkspaceView } from '../chat/workspaceContracts';
@@ -15,6 +15,7 @@ type Props = {
   initialAfter: string | null;
   revision: number;
   onNode: (node: string, after: string | null) => void;
+  onAskPerson?: (nodeId: string) => void;
 };
 
 const voiceStates: Record<string, string> = {
@@ -24,7 +25,7 @@ const voiceStates: Record<string, string> = {
   needs_confirmation: '仅在核对人物后登记',
 };
 
-export function PersonDirectory({ eventId, initialPerson, initialNode, initialName = null, initialAfter, revision, onNode }: Props) {
+export function PersonDirectory({ eventId, initialPerson, initialNode, initialName = null, initialAfter, revision, onNode, onAskPerson }: Props) {
   const [directory, setDirectory] = useState<Directory | null>(null);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState('');
@@ -225,18 +226,94 @@ export function PersonDirectory({ eventId, initialPerson, initialNode, initialNa
     }
   }
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const next = draft.trim();
+      setQuery(prev => {
+        if (prev === next) return prev;
+        preferredNameRef.current = null;
+        setAfter(null);
+        return next;
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
+
+  // Capture-phase Escape cancels inline edit / merge / revoke confirmation
+  useEffect(() => {
+    if (!editing && !merging && !confirm) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setEditing(false);
+        setMerging(false);
+        setConfirm(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [editing, merging, confirm, busy]);
+
   const otherPeople = (directory?.items ?? []).filter(i => i.node !== current?.node);
 
   return (
     <div className="person-directory" aria-label="人物档案">
       <section className="person-list">
-        <form onSubmit={event => { event.preventDefault(); preferredNameRef.current = null; setQuery(draft.trim()); setAfter(null); setSelected(null); }}>
+        <form
+          className="person-search-form"
+          onSubmit={event => {
+            event.preventDefault();
+            preferredNameRef.current = null;
+            setQuery(draft.trim());
+            setAfter(null);
+            setSelected(null);
+          }}
+        >
           <label className="sr-only" htmlFor="person-search">查找姓名或称呼</label>
-          <input id="person-search" type="search" value={draft} onChange={event => setDraft(event.target.value)} maxLength={120} placeholder="查找姓名或称呼…" />
-          <button type="submit" className="btn-secondary">查找</button>
+          <div className="person-search-box">
+            <Search size={13} strokeWidth={1.85} className="person-search-icon" aria-hidden="true" />
+            <input
+              id="person-search"
+              type="search"
+              value={draft}
+              onChange={event => setDraft(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Escape' && draft && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setDraft('');
+                  setQuery('');
+                }
+              }}
+              maxLength={120}
+              placeholder="查找姓名或称呼…"
+            />
+            {draft && (
+              <button
+                type="button"
+                className="person-search-clear"
+                aria-label="清空人物搜索"
+                onClick={() => {
+                  setDraft('');
+                  setQuery('');
+                }}
+              >
+                <X size={12} strokeWidth={2} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </form>
         {error && <p role="alert" className="settings-error">{error}</p>}
-        {!directory && !error && <p role="status" className="muted">正在读取人物档案…</p>}
+        {!directory && !error && (
+          <div className="person-list-skeleton" data-testid="person-list-skeleton" role="status" aria-busy="true" aria-label="正在读取人物档案">
+            <div className="person-sk-row" />
+            <div className="person-sk-row" />
+            <div className="person-sk-row" />
+            <div className="person-sk-row" />
+          </div>
+        )}
         {directory?.items.length === 0 && <p className="muted">当前没有匹配的人物记录。</p>}
         <ul>
           {directory?.items.map(item => (
@@ -288,6 +365,11 @@ export function PersonDirectory({ eventId, initialPerson, initialNode, initialNa
                   <button type="button" className="btn-secondary" onClick={() => onNode(current.node, after)}>
                     <MapPin size={14} strokeWidth={1.8} aria-hidden="true" /><span>在图谱定位</span>
                   </button>
+                  {onAskPerson && (
+                    <button type="button" className="btn-secondary" onClick={() => onAskPerson(current.node)}>
+                      <MessageSquare size={14} strokeWidth={1.8} aria-hidden="true" /><span>在对话中问 TA</span>
+                    </button>
+                  )}
                 </div>
               </header>
 

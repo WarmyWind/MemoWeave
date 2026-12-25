@@ -3,6 +3,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { FolderKanban, FolderOpen } from 'lucide-react';
 import { toast } from 'sonner';
 import {
+  kbCompleteCommitment,
   pickLocalFolder,
   request,
   type AgentSelection,
@@ -13,6 +14,7 @@ import {
   type ImportAdoption,
   type Item,
   type KbNodesChatContextPayload,
+  type OpenCommitment,
   type SavedChatSession,
 } from '../../bridge';
 import type { SelectedSessionRequest } from '../../app/useSavedChatSessions';
@@ -27,6 +29,7 @@ import { shouldStartFreshSessionForFolderImport } from '../import/folderImportHe
 import type { AppControlHost } from './appControlTypes';
 import { AudioAttributionBanner, ChatAudioAttributionSession } from './AudioAttributionCard';
 import { readAnswerAst } from './ChatAnswerView';
+import { resolveCommitmentTimelineEntryId, resolveInsightSourceAction } from './chatEvidenceInsights';
 import {
   EGRESS_BUDGET_ACTION_LABEL,
   isEgressBudgetError,
@@ -96,6 +99,7 @@ export function ChatPane({
   onDraftChange: setInput,
   onModelSettings,
   onPreparationTask,
+  onOpenEvent,
   onOpenGraphNode,
   onDataChanged,
   folderImportTrigger = null,
@@ -132,6 +136,7 @@ export function ChatPane({
   onDraftChange: (text: string, expectedText?: string) => void;
   onModelSettings: () => void;
   onPreparationTask: (id: string) => void;
+  onOpenEvent?: (eventId: string) => void;
   onOpenGraphNode?: (nodeId: string) => void;
   onDataChanged?: () => void;
   folderImportTrigger?: FolderImportTriggerRequest | null;
@@ -389,7 +394,7 @@ export function ChatPane({
   useEffect(() => {
     const turns = serializeTimelineItems(items, model || harnessName);
     if (!turns.length) return;
-    const sig = JSON.stringify([sessionId, turns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.thinking_summary?.length ?? 0, t.workspace_view ?? null])]);
+    const sig = JSON.stringify([sessionId, turns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.thinking_summary?.length ?? 0, t.decision_evolutions?.length ?? 0, t.open_commitments?.length ?? 0, t.cross_modal_evidence?.length ?? 0, t.workspace_view ?? null])]);
     if (sig === lastSavedSig.current) return;
     lastSavedSig.current = sig;
     const existing =
@@ -1050,6 +1055,73 @@ export function ChatPane({
     onModelSettingsRef.current();
   }, []);
 
+  const [completedCommitmentIds, setCompletedCommitmentIds] = useState<Set<string>>(() => new Set());
+
+  const handleCompleteCommitment = useCallback(async (commitment: OpenCommitment) => {
+    const entryId = resolveCommitmentTimelineEntryId(commitment);
+    if (!entryId) {
+      toast.info('该线索源自非待办原始记录，已为你保留在对话摘要中');
+      throw new Error('non_timeline_commitment');
+    }
+    setCompletedCommitmentIds(prev => new Set(prev).add(commitment.id));
+    try {
+      const res = await kbCompleteCommitment({ entry_id: entryId, todo_status: 'done' });
+      onDataChanged?.();
+      toast.success(`已完成「${commitment.text.slice(0, 22)}」`, {
+        duration: 4500,
+        action: {
+          label: '撤销',
+          onClick: () => {
+            const revert = (
+              res.previous_status === 'done'
+                ? 'done'
+                : res.previous_status === 'cancelled'
+                  ? 'cancelled'
+                  : 'open'
+            ) as 'done' | 'open' | 'cancelled';
+            void kbCompleteCommitment({ entry_id: entryId, todo_status: revert })
+              .then(() => {
+                setCompletedCommitmentIds(prev => {
+                  const next = new Set(prev);
+                  next.delete(commitment.id);
+                  return next;
+                });
+                onDataChanged?.();
+                toast.success('已撤销待办完成状态');
+              })
+              .catch(err => {
+                toast.error(err instanceof Error ? err.message : '撤销待办状态失败');
+              });
+          },
+        },
+      });
+    } catch (err) {
+      setCompletedCommitmentIds(prev => {
+        const next = new Set(prev);
+        next.delete(commitment.id);
+        return next;
+      });
+      toast.warning(err instanceof Error ? err.message : '该承诺暂无法直接标记，可在时间线核对');
+      throw err;
+    }
+  }, [onDataChanged]);
+
+  const handleInspectInsightSource = useCallback((turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => {
+    const action = resolveInsightSourceAction(sourceId, label, citations, {
+      hasOpenEvent: Boolean(onOpenEvent),
+      hasOpenGraphNode: Boolean(onOpenGraphNode),
+    });
+    if (action.kind === 'citation') {
+      toggleSources(turnId, citations, action.citationId);
+    } else if (action.kind === 'timeline' && onOpenEvent) {
+      onOpenEvent(action.eventId);
+    } else if (action.kind === 'graph_node' && onOpenGraphNode) {
+      onOpenGraphNode(action.nodeId);
+    } else if (action.kind === 'sources_drawer') {
+      toggleSources(turnId, citations);
+    }
+  }, [toggleSources, onOpenEvent, onOpenGraphNode]);
+
   const phases = useMemo(() => phaseLabels(harnessName), [harnessName]);
   const codexMode: CodexExecutionMode = effectiveSettings?.execution_mode ?? 'request_approval';
   const memoryConnected = !!effectiveSettings?.background_enabled && (effectiveSettings.memory_enabled ?? true);
@@ -1332,6 +1404,9 @@ export function ChatPane({
                         onToggleSources={toggleSources}
                         onAdjust={setAdjust}
                         onSelectFollowup={q => void submitPrompt(q)}
+                        completedCommitmentIds={completedCommitmentIds}
+                        onCompleteCommitment={handleCompleteCommitment}
+                        onInspectSource={handleInspectInsightSource}
                         onModelSettings={handleModelSettings}
                       />
                     );

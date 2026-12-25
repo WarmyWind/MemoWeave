@@ -7,13 +7,16 @@ import type {
   KbArchiveTarget,
   KbBacklinkItem,
   KbBatchMutationResult,
+  KbCommitmentCompletedView,
   KbCreateEdgeInput,
   KbCreateNodeInput,
   KbCreateTimelineEntryInput,
+  KbDailyDigestView,
   KbGraphQuery,
   KbGroomResolveAction,
   KbHealthReport,
   KbNodesChatContextPayload,
+  KbOpenCommitmentsView,
   KbReorganizeMode,
   KbReorganizeResult,
   KbTimelineQuery,
@@ -620,4 +623,61 @@ export async function reassignAudioProject(params: {
     project_id: v.project_id,
     project_title: v.project_title,
   };
+}
+
+export async function kbGetDailyDigest(params?: {
+  date?: string | null;
+  days?: number | null;
+  limit?: number | null;
+}): Promise<KbDailyDigestView> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_get_daily_digest',
+    date: params?.date ?? undefined,
+    days: params?.days ?? undefined,
+    limit: params?.limit ?? undefined,
+  });
+  if (v.kind !== 'kb_daily_digest') {
+    throw new BridgeError('unexpected_view', '无法读取每日工作脉络摘要。');
+  }
+  return v.digest;
+}
+
+export async function kbListOpenCommitments(params?: {
+  status?: 'open' | 'done' | 'all' | null;
+  query?: string | null;
+  project_id?: string | null;
+  date_from?: string | null;
+  date_to?: string | null;
+  limit?: number | null;
+}): Promise<KbOpenCommitmentsView> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_list_open_commitments',
+    status: params?.status ?? undefined,
+    query: params?.query ?? undefined,
+    project_id: params?.project_id ?? undefined,
+    date_from: params?.date_from ?? undefined,
+    date_to: params?.date_to ?? undefined,
+    limit: params?.limit ?? undefined,
+  });
+  if (v.kind !== 'kb_open_commitments') {
+    throw new BridgeError('unexpected_view', '无法读取待跟进承诺清单。');
+  }
+  return v.result;
+}
+
+export async function kbCompleteCommitment(params: {
+  entry_id: string;
+  todo_status: 'done' | 'open' | 'cancelled';
+  note?: string | null;
+}): Promise<KbCommitmentCompletedView> {
+  const v = await rawInvokeRequest<KbView>({
+    kind: 'kb_complete_commitment',
+    entry_id: params.entry_id,
+    todo_status: params.todo_status,
+    note: params.note ?? undefined,
+  });
+  if (v.kind !== 'kb_commitment_completed') {
+    throw new BridgeError('unexpected_view', '更新待办完成状态失败。');
+  }
+  return v.result;
 }

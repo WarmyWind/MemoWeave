@@ -159,6 +159,103 @@ export function formatDecisionEvolutionStatus(status: string): { label: string; 
   return { label: '决议已更新', tone: 'accent' };
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type InsightSourceRefKind = 'timeline' | 'bookmark' | 'screen' | 'uuid' | 'graph_node' | 'other';
+
+export interface ParsedInsightSourceRef {
+  kind: InsightSourceRefKind;
+  raw: string;
+  id: string;
+  isUuid: boolean;
+}
+
+export function parseInsightSourceRef(rawId: string | null | undefined): ParsedInsightSourceRef | null {
+  const raw = (rawId || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('timeline:')) {
+    const id = raw.slice('timeline:'.length).trim();
+    if (!id) return null;
+    return { kind: 'timeline', raw, id, isUuid: UUID_RE.test(id) };
+  }
+  if (lower.startsWith('bookmark:') || lower.startsWith('bm:')) {
+    const id = raw.slice(raw.indexOf(':') + 1).trim();
+    return { kind: 'bookmark', raw, id, isUuid: UUID_RE.test(id) };
+  }
+  if (lower.startsWith('screen:') || lower.startsWith('pcp:') || lower.startsWith('window:')) {
+    const id = raw.slice(raw.indexOf(':') + 1).trim();
+    return { kind: 'screen', raw, id, isUuid: UUID_RE.test(id) };
+  }
+  if (lower.startsWith('node:') || lower.startsWith('entity:')) {
+    const id = raw.slice(raw.indexOf(':') + 1).trim();
+    if (!id) return null;
+    return { kind: 'graph_node', raw, id, isUuid: UUID_RE.test(id) };
+  }
+  if (lower.startsWith('commit:')) {
+    const id = raw.slice('commit:'.length).trim();
+    return { kind: 'other', raw, id, isUuid: UUID_RE.test(id) };
+  }
+  if (UUID_RE.test(raw)) {
+    return { kind: 'uuid', raw, id: raw, isUuid: true };
+  }
+  return { kind: 'other', raw, id: raw, isUuid: false };
+}
+
+export function resolveCommitmentTimelineEntryId(commitment: OpenCommitment): string | null {
+  const sourceRef = parseInsightSourceRef(commitment.source_id);
+  if (sourceRef) {
+    if ((sourceRef.kind === 'timeline' || sourceRef.kind === 'uuid') && sourceRef.isUuid) {
+      return sourceRef.id;
+    }
+    return null;
+  }
+  const fallbackRef = parseInsightSourceRef(commitment.id);
+  if (fallbackRef && (fallbackRef.kind === 'timeline' || fallbackRef.kind === 'uuid') && fallbackRef.isUuid) {
+    return fallbackRef.id;
+  }
+  return null;
+}
+
+export type InsightSourceAction =
+  | { kind: 'citation'; citationId: string }
+  | { kind: 'timeline'; eventId: string }
+  | { kind: 'graph_node'; nodeId: string }
+  | { kind: 'sources_drawer' }
+  | { kind: 'none' };
+
+export function resolveInsightSourceAction(
+  sourceId: string,
+  label: string | undefined,
+  citations: readonly ChatCitation[],
+  opts: { hasOpenEvent: boolean; hasOpenGraphNode: boolean },
+): InsightSourceAction {
+  const parsed = parseInsightSourceRef(sourceId);
+  const rawTrimmed = (sourceId || '').trim();
+  const cleanLabel = (label || '').trim();
+  const matched = citations.find(
+    c =>
+      c.id === rawTrimmed ||
+      (parsed && parsed.id && c.id === parsed.id) ||
+      (cleanLabel.length > 0 && c.label.includes(cleanLabel)),
+  );
+  if (matched) {
+    return { kind: 'citation', citationId: matched.id };
+  }
+  if (parsed) {
+    if (opts.hasOpenEvent && (parsed.kind === 'timeline' || parsed.kind === 'uuid') && parsed.isUuid) {
+      return { kind: 'timeline', eventId: parsed.id };
+    }
+    if (opts.hasOpenGraphNode && parsed.kind === 'graph_node' && parsed.id) {
+      return { kind: 'graph_node', nodeId: parsed.id };
+    }
+  }
+  if (citations.length > 0) {
+    return { kind: 'sources_drawer' };
+  }
+  return { kind: 'none' };
+}
+
 function cleanTopicLabel(rawLabel: string): string | null {
   const name = splitSourcePath(rawLabel || '').name || rawLabel || '';
   const stripped = name

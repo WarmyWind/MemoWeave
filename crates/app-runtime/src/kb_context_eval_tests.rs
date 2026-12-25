@@ -1504,6 +1504,63 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         recent_4d,
     ));
 
+    // --- Dim 21: Multi-Facet Comparative Balance (verbose dominant entity vs concise entity) ---
+    nodes.push(mk_node(
+        "d21-xinghe-main",
+        "project",
+        "星河支付架构总览",
+        &noisy_long_doc(
+            "星河支付架构总览",
+            "星河支付采用分布式账本双活架构，年度架构与预算核定为420万元，峰值吞吐8万TPS。",
+            8,
+        ),
+        recent_2d,
+    ));
+    nodes.push(mk_node(
+        "d21-xinghe-gw",
+        "topic",
+        "星河支付网关路由规范",
+        "星河支付网关架构支持多活熔断与预算告警策略，隶属星河支付核心体系。",
+        recent_2d,
+    ));
+    nodes.push(mk_node(
+        "d21-xinghe-budget",
+        "decision",
+        "星河支付年度预算明细",
+        "星河支付架构与预算拆解涵盖算力扩容、审计合规与清结算演练。",
+        recent_2d,
+    ));
+    nodes.push(mk_node(
+        "d21-qingluan",
+        "project",
+        "青鸾风控",
+        "青鸾风控采用流式图引擎架构，年度预算120万元，端到端延迟8ms。",
+        recent_2d,
+    ));
+
+    // --- Dim 23: 3-Stage Decision Evolution Chain (v1 Kafka -> v2 Pulsar -> v3 NATS JetStream) ---
+    nodes.push(mk_node(
+        "d23-mq-v1",
+        "decision",
+        "天穹消息总线架构方案",
+        "初期决议采用 Kafka 集群作为天穹消息总线底层队列。",
+        march_2026_ms,
+    ));
+    nodes.push(mk_node(
+        "d23-mq-v2",
+        "decision",
+        "天穹消息总线架构方案二期",
+        "二期评审调整为改用 Pulsar 存算分离方案替代 Kafka。",
+        recent_4d,
+    ));
+    nodes.push(mk_node(
+        "d23-mq-v3",
+        "decision",
+        "天穹消息总线架构方案终版",
+        "最新会议拍板确定改用 NATS JetStream，全面替代 Pulsar 方案。",
+        recent_2d,
+    ));
+
     kb.bulk_upsert_nodes_and_edges(&nodes, &edges).unwrap();
 
     // Seed Dim 9 Cross-Modal Timeline Entries (Document + Voice + Screen OCR + Audio Bookmark)
@@ -1671,8 +1728,10 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         ("Dim14-BilingualAlias", "StarBridge 的切流与容灾方案", "d14-starbridge"),
         ("Dim15-MaskSafeCosta", "Costa咖啡成本核算", "d15-costa"),
         ("Dim19-EvolutionComp", "星桥架构之前和现在有哪些变化？", "d2-recent-dec"),
+        ("Dim21-CompConcise", "对比星河支付和青鸾风控的架构与预算差异", "d21-qingluan"),
+        ("Dim23-3StageEvo", "天穹消息总线架构方案现在采用什么方案？", "d23-mq-v3"),
     ];
-    let hard_traps: [&str; 12] = [
+    let hard_traps: [&str; 14] = [
         "星桥数据库迁移的GPU采购清单",
         "灯塔计划2027年海外扩张预算",
         "星桥迁移的量子加密芯片价格",
@@ -1685,6 +1744,8 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         "南极洲冰芯钻探项目组直升机租赁方案",
         "木卫二冰下海洋探测器天线增益规格",
         "可控核聚变托卡马克超导线圈冷却液配比",
+        "对比月球南极科研站和深海载人潜艇的预算差异",
+        "对比星河支付和青鸾风控的GPU采购清单",
     ];
 
     let mut hits_at_5 = 0usize;
@@ -1726,7 +1787,7 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     }
 
     // --- Deep Structural Assertions on Algorithmic Leaps ---
-    // 1. Dim 7: Spreading Activation beat 18 noisy hub neighbors!
+    // 1. Dim 7 & Dim 22: Spreading Activation + Typed Relational-Target Rank-1 Precision!
     let d7_sub = query_kb_context_with_embedder(
         &kb,
         "沈清辞负责的昆仑项目依赖什么多活专线基础设施？",
@@ -1741,9 +1802,32 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         .iter()
         .position(|n| n.id == "d7-target-infra")
         .expect("Dim 7 target infra evicted by noisy hub!");
-    assert!(d7_pos < 5, "Dim 7 target infra ranked {d7_pos} >= 5");
+    assert_eq!(d7_pos, 0, "Dim 22 typed depends_on target infra must rank #1, got {d7_pos}");
 
-    // 2. Dim 8: Multi-seed bridge node marked `graph_bridge = Some(true)`!
+    let d7_owner_sub = query_kb_context_with_embedder(
+        &kb,
+        "南岳多活专线关联哪位负责人？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert_eq!(
+        d7_owner_sub.nodes.first().map(|n| n.id.as_str()),
+        Some("d7-owner"),
+        "Dim 22 typed owner-hop query must rank 沈清辞 #1, got {:?}",
+        d7_owner_sub.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+    // Bare entity lookup must NOT mis-promote a neighbor ahead of the queried entity itself!
+    let bare_owner_sub = query_kb_context_with_embedder(&kb, "沈清辞", 2, 10, 24, Some(&emb)).unwrap();
+    assert_eq!(
+        bare_owner_sub.nodes.first().map(|n| n.id.as_str()),
+        Some("d7-owner"),
+        "Dim 22 bare entity lookup must keep queried entity 沈清辞 at #1"
+    );
+
+    // 2. Dim 8 & Dim 22: Multi-seed bridge node marked `graph_bridge = Some(true)` AND ranked #1!
     let d8_sub = query_kb_context_with_embedder(
         &kb,
         "顾寒川和太白推理算力池通过哪个核心项目关联？",
@@ -1759,6 +1843,79 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
         .find(|n| n.id == "d8-bridge-proj")
         .expect("Dim 8 bridge project missing");
     assert_eq!(bridge.graph_bridge, Some(true), "Dim 8 bridge project must be marked graph_bridge=true");
+    assert_eq!(
+        d8_sub.nodes.first().map(|n| n.id.as_str()),
+        Some("d8-bridge-proj"),
+        "Dim 22 bridge-intent query must rank bridge project #1, got {:?}",
+        d8_sub.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+
+    // 2b. Dim 21: Multi-Facet Comparative Balance (BOTH verbose 星河支付 AND concise 青鸾风控 in Top-3!)
+    let d21_sub = query_kb_context_with_embedder(
+        &kb,
+        "对比星河支付和青鸾风控的架构与预算差异",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    let d21_top3: Vec<&str> = d21_sub.nodes.iter().take(3).map(|n| n.id.as_str()).collect();
+    assert!(
+        d21_top3.iter().any(|id| id.starts_with("d21-xinghe")) && d21_top3.contains(&"d21-qingluan"),
+        "Dim 21 comparative query must surface BOTH 星河支付 and concise 青鸾风控 in Top-3, got {d21_top3:?}"
+    );
+
+    // 2c. Dim 23: 3-Stage Decision Evolution Chain (Kafka -> Pulsar -> NATS JetStream)
+    let d23_sub = query_kb_context_with_embedder(
+        &kb,
+        "天穹消息总线架构方案之前和现在有哪些变化？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert!(
+        d23_sub.decision_evolutions.iter().any(|e| {
+            e.status == "superseded"
+                && e.latest.value.to_lowercase().contains("nats")
+                && e.previous.value.to_lowercase().contains("pulsar")
+        }),
+        "Dim 23 3-stage evolution must track latest Pulsar -> NATS JetStream transition: {:?}",
+        d23_sub.decision_evolutions
+    );
+    assert_eq!(
+        d23_sub.nodes.first().map(|n| n.id.as_str()),
+        Some("d23-mq-v3"),
+        "Dim 23 latest authoritative v3 decision must rank #1"
+    );
+
+    // 2d. Dim 24: Direct `query_kb_context_scoped` CrossModalScope Privacy Isolation
+    let deny_all_tl = |_: &StoredTimelineEntry| false;
+    let deny_all_bm = |_: Option<&str>, _: Option<&str>, _: &BTreeSet<String>| false;
+    let strict_scope = cross_modal::CrossModalScope {
+        allow_screen_visuals: false,
+        allow_sqlite_screen_fallback: false,
+        allow_timeline: Some(&deny_all_tl),
+        allow_bookmark: Some(&deny_all_bm),
+    };
+    let d24_sub = query_kb_context_scoped(
+        &kb,
+        None,
+        Some(&strict_scope),
+        "极星边缘网关的会议结论、屏幕指标和待办承诺是什么？",
+        2,
+        10,
+        24,
+        Some(&emb),
+    )
+    .unwrap();
+    assert!(
+        d24_sub.cross_modal_evidence.is_empty(),
+        "Dim 24 strict CrossModalScope must block all denied timeline/screen/bookmark evidence: {:?}",
+        d24_sub.cross_modal_evidence
+    );
 
     // 3. Dim 9 & Dim 12: Cross-Modal Fusion (doc + voice + screen OCR + bookmark) + Temporal Link + Commitment Reconciliation
     let d9_sub = query_kb_context_with_embedder(
@@ -2036,12 +2193,12 @@ fn r70_eval_hard_20dim_flagship_adversarial_suite() {
     let mrr = mrr_sum / hard_answerable.len() as f64;
     let fp_rate = fp_count as f64 / hard_traps.len() as f64;
     println!(
-        "EVAL_HARD_V2_METRICS dims=20 answerable={} traps={} recall_at_5={recall_at_5:.4} mrr={mrr:.4} fp_rate={fp_rate:.4} p95_ms={p95_ms:.2}",
+        "EVAL_HARD_V2_METRICS dims=24 answerable={} traps={} recall_at_5={recall_at_5:.4} mrr={mrr:.4} fp_rate={fp_rate:.4} p95_ms={p95_ms:.2}",
         hard_answerable.len(),
         hard_traps.len()
     );
     assert!(recall_at_5 >= 0.99, "EVAL-Hard v2 Recall@5 {recall_at_5:.4} < 0.99");
-    assert!(mrr >= 0.88, "EVAL-Hard v2 MRR {mrr:.4} < 0.88");
+    assert!(mrr >= 0.96, "EVAL-Hard v2 MRR {mrr:.4} < 0.96");
     assert_eq!(fp_count, 0, "EVAL-Hard v2 FP count {fp_count} != 0");
     assert!(p95_ms < 50.0, "EVAL-Hard v2 p95 {p95_ms:.2}ms >= 50ms");
 }

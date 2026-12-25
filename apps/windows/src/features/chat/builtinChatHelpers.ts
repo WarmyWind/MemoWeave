@@ -171,6 +171,10 @@ export function buildBuiltinSavedTurns(
       question: t.question.slice(0, 2000),
       answer: resolvedAnswer.slice(0, 12000),
       citations: filterVisibleCitations(t.citations || []).slice(0, 8),
+      cross_modal_evidence: t.cross_modal_evidence?.length ? t.cross_modal_evidence.slice(0, 8) : undefined,
+      cross_modal_links: t.cross_modal_links?.length ? t.cross_modal_links.slice(0, 8) : undefined,
+      decision_evolutions: t.decision_evolutions?.length ? t.decision_evolutions.slice(0, 6) : undefined,
+      open_commitments: t.open_commitments?.length ? t.open_commitments.slice(0, 8) : undefined,
       state: t.state,
       tool_steps: (t.steps ?? []).map(s => ({
         id: s.id,

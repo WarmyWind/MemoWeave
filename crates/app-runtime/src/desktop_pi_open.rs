@@ -28,9 +28,11 @@ impl DesktopPi {
         let recall = question.clone();
         let sources = self.sources.clone();
         let evidence = Arc::new(Mutex::new(vec![]));
+        let turn_insights = Arc::new(Mutex::new(TurnInsights::default()));
         let originals=crate::pi_originals::PiOriginals::new(self.profile.clone(),self.llm.clone(),self.sources.clone(),evidence.clone());
         let original_reader=originals.clone();
         let captured = evidence.clone();
+        let captured_insights = turn_insights.clone();
         let memory_llm = self.llm.clone();
         let source_llm = self.llm.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -41,6 +43,7 @@ impl DesktopPi {
         let versions = crate::pi_versions::PiVersions::new(self.sources.clone(), cancel.clone());
         let version_tool = versions.clone();
         let kb_slot = self.kb.clone();
+        let pcp_slot = self.perception.clone();
         let kb_llm = self.llm.clone();
         #[cfg(test)]
         let test_barriers=self.test_barriers.clone();
@@ -89,7 +92,22 @@ impl DesktopPi {
                 {
                     return Err(ToolError::Stale);
                 }
-                let text=hit.exact_text.chars().take(1200).collect::<String>();let citation=ChatCitation{id:crate::pi_originals::citation_id(&hit.reference),label:record.display_name,text:text.clone(),truncated:hit.exact_text.chars().count()>1200,source_kind:serde_json::to_value(record.kind).ok().and_then(|v|v.as_str().map(str::to_owned))};
+                let text=hit.exact_text.chars().take(1200).collect::<String>();
+                let (modality, occurred_date, occurred_time, occurred_at, citation_tag) =
+                    source_record_citation_fields(&record);
+                let citation=ChatCitation{
+                    id:crate::pi_originals::citation_id(&hit.reference),
+                    label:record.display_name,
+                    text:text.clone(),
+                    truncated:hit.exact_text.chars().count()>1200,
+                    source_kind:serde_json::to_value(record.kind).ok().and_then(|v|v.as_str().map(str::to_owned)),
+                    modality,
+                    occurred_date,
+                    occurred_time,
+                    occurred_at,
+                    citation_tag,
+                    correlation_reasons:vec![],
+                };
                 let token=original_reader.issue(&hit.reference)?;
                 let day = occurrence_day(&resolved.time.occurred);
                 let dates: Vec<_> = calendar_mentions(&text, day).into_iter().take(6).collect();
@@ -115,15 +133,73 @@ impl DesktopPi {
             if !live(){return Err(ToolError::Denied)}
             let targets=if version_selection.is_none(){preparation_targets.offer()}else{json!([])};
             let mut context=if version_selection.is_none(){result.context}else{json!({"note":"Use only the selected literal source hits. Structured background is withheld here to preserve the chosen document versions."})};
+            let mut pending_insights: Option<TurnInsights> = None;
             if version_selection.is_none()
                 && matches!(scope.choice, BuiltinScopeChoice::Automatic)
                 && memory_access(&profile, &kb_llm)
                 && let Some(kb) = kb_slot.get()
             {
                 let recency_intent = crate::kb_context::query_has_recency_intent(&request.query);
-                let sub = crate::kb_context::query_kb_context(kb, &request.query, 2, 8, 20);
+                let pcp_ref = pcp_slot.get().map(Arc::as_ref);
+                let allow_visuals = pcp_ref.is_some_and(|p| p.policy().allow_visual_chat_context);
+                let permit_record = |rec: &memoweave_ingestion::SourceRecord| -> bool {
+                    source_egress(&profile, &kb_llm, rec)
+                };
+                let allow_tl = |entry: &crate::kb_store::StoredTimelineEntry| -> bool {
+                    let refs = entry.all_source_refs();
+                    if refs.is_empty() {
+                        return true;
+                    }
+                    refs.iter().all(|sr| {
+                        sources
+                            .current(sr, &UseScope::LongTerm)
+                            .ok()
+                            .is_some_and(|rec| {
+                                rec.use_scope == UseScope::LongTerm && permit_record(&rec)
+                            })
+                    })
+                };
+                let allow_bm = |source_id: Option<&str>,
+                                timeline_entry_id: Option<&str>,
+                                allowed_tls: &BTreeSet<String>|
+                 -> bool {
+                    pi_bookmark_permitted(
+                        kb,
+                        &sources,
+                        &permit_record,
+                        &allow_tl,
+                        source_id,
+                        timeline_entry_id,
+                        allowed_tls,
+                    )
+                };
+                let cm_scope = crate::kb_context::cross_modal::CrossModalScope {
+                    allow_screen_visuals: allow_visuals,
+                    allow_sqlite_screen_fallback: false,
+                    allow_timeline: Some(&allow_tl),
+                    allow_bookmark: Some(&allow_bm),
+                };
+                let emb = kb.active_embedder();
+                let sub = crate::kb_context::query_kb_context_scoped(
+                    kb,
+                    if cm_scope.allow_screen_visuals {
+                        pcp_ref
+                    } else {
+                        None
+                    },
+                    Some(&cm_scope),
+                    &request.query,
+                    2,
+                    8,
+                    20,
+                    emb.as_deref(),
+                );
                 if let Some(obj) = context.as_object_mut() {
                     if let Some(ref sub) = sub {
+                        let mapped = map_kb_subgraph_insights(sub);
+                        if !mapped.is_empty() {
+                            pending_insights = Some(mapped);
+                        }
                         let kb_nodes: Vec<serde_json::Value> = sub.nodes.iter().map(|n| {
                             let mut item = json!({
                                 "id": n.id,
@@ -145,6 +221,24 @@ impl DesktopPi {
                         obj.insert("kb_nodes".into(), json!(kb_nodes));
                         if !sub.edges.is_empty() {
                             obj.insert("kb_edges".into(), json!(sub.edges));
+                        }
+                        if !sub.cross_modal_evidence.is_empty() {
+                            obj.insert(
+                                "cross_modal_evidence".into(),
+                                json!(sub.cross_modal_evidence.iter().take(6).collect::<Vec<_>>()),
+                            );
+                        }
+                        if !sub.decision_evolutions.is_empty() {
+                            obj.insert(
+                                "decision_evolutions".into(),
+                                json!(sub.decision_evolutions.iter().take(4).collect::<Vec<_>>()),
+                            );
+                        }
+                        if !sub.open_commitments.is_empty() {
+                            obj.insert(
+                                "open_commitments".into(),
+                                json!(sub.open_commitments.iter().take(6).collect::<Vec<_>>()),
+                            );
                         }
                     }
                     if recency_intent {
@@ -181,6 +275,11 @@ impl DesktopPi {
                 if !retained.iter().any(|(reference, _)| reference == &citation.0) {
                     retained.push(citation);
                 }
+            }
+            if let Some(mapped) = pending_insights
+                && let Ok(mut ins) = captured_insights.lock()
+            {
+                ins.merge_from(mapped);
             }
             Ok(value)
         })};
@@ -349,6 +448,7 @@ impl DesktopPi {
             cancel,
             epochs: Mutex::new(self.epochs()?),
             evidence,
+            turn_insights,
             model_revision: Mutex::new(self.llm.snapshot()?.0.revision),
             authentication_stamp: Mutex::new(self.llm.authentication_stamp()?),
             files,

@@ -18,6 +18,7 @@ use memoweave_policy::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -127,6 +128,268 @@ pub(crate) fn model_context_current(
             && sources.resolve(reference, &UseScope::LongTerm).is_ok()
     })
 }
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TurnInsights {
+    pub cross_modal_evidence: Vec<memoweave_desktop::CrossModalEvidenceItem>,
+    pub cross_modal_links: Vec<memoweave_desktop::CrossModalLink>,
+    pub decision_evolutions: Vec<memoweave_desktop::DecisionEvolution>,
+    pub open_commitments: Vec<memoweave_desktop::OpenCommitment>,
+}
+
+impl Drop for TurnInsights {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl TurnInsights {
+    pub(crate) fn clear(&mut self) {
+        for ev in &mut self.cross_modal_evidence {
+            ev.excerpt.zeroize();
+        }
+        self.cross_modal_evidence.clear();
+        self.cross_modal_links.clear();
+        for evo in &mut self.decision_evolutions {
+            evo.summary.zeroize();
+            evo.previous.excerpt.zeroize();
+            evo.latest.excerpt.zeroize();
+        }
+        self.decision_evolutions.clear();
+        for oc in &mut self.open_commitments {
+            oc.text.zeroize();
+            oc.evidence_quote.zeroize();
+        }
+        self.open_commitments.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cross_modal_evidence.is_empty()
+            && self.cross_modal_links.is_empty()
+            && self.decision_evolutions.is_empty()
+            && self.open_commitments.is_empty()
+    }
+
+    pub(crate) fn merge_from(&mut self, mut other: TurnInsights) {
+        for item in std::mem::take(&mut other.cross_modal_evidence) {
+            if self.cross_modal_evidence.len() >= 16 {
+                break;
+            }
+            if !self.cross_modal_evidence.iter().any(|e| e.id == item.id) {
+                self.cross_modal_evidence.push(item);
+            }
+        }
+        for link in std::mem::take(&mut other.cross_modal_links) {
+            if self.cross_modal_links.len() >= 16 {
+                break;
+            }
+            if !self.cross_modal_links.iter().any(|l| {
+                l.item_a_id == link.item_a_id
+                    && l.item_b_id == link.item_b_id
+                    && l.reason == link.reason
+            }) {
+                self.cross_modal_links.push(link);
+            }
+        }
+        for evo in std::mem::take(&mut other.decision_evolutions) {
+            if self.decision_evolutions.len() >= 8 {
+                break;
+            }
+            if !self.decision_evolutions.iter().any(|e| {
+                e.subject == evo.subject && e.dimension == evo.dimension && e.status == evo.status
+            }) {
+                self.decision_evolutions.push(evo);
+            }
+        }
+        for comm in std::mem::take(&mut other.open_commitments) {
+            if self.open_commitments.len() >= 12 {
+                break;
+            }
+            if !self.open_commitments.iter().any(|c| c.id == comm.id) {
+                self.open_commitments.push(comm);
+            }
+        }
+    }
+}
+
+/// Fail-closed bookmark permission check for Built-in Pi cross-modal retrieval.
+/// Rejects unparseable non-empty `source_id`, non-`LongTerm`/egress-denied sources,
+/// and bookmarks linked to deleted, tombstone, archived, or disallowed timeline entries.
+pub(crate) fn pi_bookmark_permitted(
+    kb: &crate::kb_store::KbStore,
+    sources: &SourceStore,
+    permit_record: &dyn Fn(&memoweave_ingestion::SourceRecord) -> bool,
+    allow_tl: &dyn Fn(&crate::kb_store::StoredTimelineEntry) -> bool,
+    sid: Option<&str>,
+    tid: Option<&str>,
+    allowed_tls: &BTreeSet<String>,
+) -> bool {
+    if let Some(sid) = sid.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(sr) = crate::kb_retrieval_bridge::parse_source_ref_key(sid) else {
+            return false;
+        };
+        let ok = sources
+            .current(&sr, &UseScope::LongTerm)
+            .ok()
+            .is_some_and(|rec| rec.use_scope == UseScope::LongTerm && permit_record(&rec));
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(tid) = tid.map(str::trim).filter(|s| !s.is_empty())
+        && !allowed_tls.contains(tid)
+    {
+        let Some(eid) = uuid::Uuid::parse_str(tid)
+            .ok()
+            .and_then(|u| EntityId::try_from(u).ok())
+        else {
+            return false;
+        };
+        let Ok(Some(entry)) = kb.get_timeline_entry(eid) else {
+            return false;
+        };
+        let archived = kb
+            .list_archives()
+            .ok()
+            .and_then(|a| {
+                a.get(&("timeline".into(), tid.to_owned()))
+                    .map(|v| v.archived)
+            })
+            .unwrap_or(false);
+        if entry.deleted || entry.entry_type == "tombstone" || archived || !allow_tl(&entry) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn source_record_citation_fields(
+    record: &memoweave_ingestion::SourceRecord,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let mod_str = match record.kind {
+        memoweave_domain::SourceKind::Microphone
+        | memoweave_domain::SourceKind::SystemAudio
+        | memoweave_domain::SourceKind::ImportedAudio => "voice",
+        memoweave_domain::SourceKind::Screen | memoweave_domain::SourceKind::ImportedImage => {
+            "screen"
+        }
+        memoweave_domain::SourceKind::ImportedDocument
+        | memoweave_domain::SourceKind::UserCorrection
+        | memoweave_domain::SourceKind::AgentArtifact => "document",
+    };
+    let ts_ms = match &record.time.occurred {
+        memoweave_domain::OccurrenceTime::Known { at } => at.utc.timestamp_millis(),
+        memoweave_domain::OccurrenceTime::Interval { range } => range.start.utc.timestamp_millis(),
+        memoweave_domain::OccurrenceTime::Unknown { .. } => {
+            record.time.captured_at.utc.timestamp_millis()
+        }
+    };
+    let (occurred_date, occurred_time, occurred_at) =
+        if let Some((_, _, _, date, time)) = crate::folder_organizer::shanghai_ymd_hm(ts_ms) {
+            let at = format!("{date} {time}");
+            (Some(date), Some(time), Some(at))
+        } else {
+            (None, None, None)
+        };
+    let citation_tag = Some(crate::kb_context::cross_modal::format_citation_tag(
+        mod_str,
+        occurred_date.as_deref(),
+        occurred_time.as_deref(),
+    ));
+    (
+        Some(mod_str.to_owned()),
+        occurred_date,
+        occurred_time,
+        occurred_at,
+        citation_tag,
+    )
+}
+
+pub(crate) fn map_kb_subgraph_insights(
+    sub: &crate::kb_context::KbContextSubgraph,
+) -> TurnInsights {
+    TurnInsights {
+        cross_modal_evidence: sub
+            .cross_modal_evidence
+            .iter()
+            .map(|e| memoweave_desktop::CrossModalEvidenceItem {
+                id: e.id.clone(),
+                modality: e.modality.clone(),
+                title: e.title.clone(),
+                excerpt: e.excerpt.clone(),
+                occurred_date: e.occurred_date.clone(),
+                occurred_time: e.occurred_time.clone(),
+                occurred_ms: e.occurred_ms,
+                source_label: e.source_label.clone(),
+                citation_tag: e.citation_tag.clone(),
+                linked_node_ids: e.linked_node_ids.clone(),
+                correlation_reasons: e.correlation_reasons.clone(),
+                relevance_score: e.relevance_score,
+            })
+            .collect(),
+        cross_modal_links: sub
+            .cross_modal_links
+            .iter()
+            .map(|l| memoweave_desktop::CrossModalLink {
+                modality_a: l.modality_a.clone(),
+                item_a_id: l.item_a_id.clone(),
+                modality_b: l.modality_b.clone(),
+                item_b_id: l.item_b_id.clone(),
+                reason: l.reason.clone(),
+                time_delta_minutes: l.time_delta_minutes,
+            })
+            .collect(),
+        decision_evolutions: sub
+            .decision_evolutions
+            .iter()
+            .map(|d| memoweave_desktop::DecisionEvolution {
+                subject: d.subject.clone(),
+                dimension: d.dimension.clone(),
+                status: d.status.clone(),
+                previous: memoweave_desktop::DecisionSnapshot {
+                    id: d.previous.id.clone(),
+                    title: d.previous.title.clone(),
+                    date: d.previous.date.clone(),
+                    modality: d.previous.modality.clone(),
+                    value: d.previous.value.clone(),
+                    excerpt: d.previous.excerpt.clone(),
+                },
+                latest: memoweave_desktop::DecisionSnapshot {
+                    id: d.latest.id.clone(),
+                    title: d.latest.title.clone(),
+                    date: d.latest.date.clone(),
+                    modality: d.latest.modality.clone(),
+                    value: d.latest.value.clone(),
+                    excerpt: d.latest.excerpt.clone(),
+                },
+                summary: d.summary.clone(),
+            })
+            .collect(),
+        open_commitments: sub
+            .open_commitments
+            .iter()
+            .map(|c| memoweave_desktop::OpenCommitment {
+                id: c.id.clone(),
+                text: c.text.clone(),
+                owner: c.owner.clone(),
+                due_hint: c.due_hint.clone(),
+                subject: c.subject.clone(),
+                source_id: c.source_id.clone(),
+                source_label: c.source_label.clone(),
+                modality: c.modality.clone(),
+                occurred_date: c.occurred_date.clone(),
+                evidence_quote: c.evidence_quote.clone(),
+                confidence: c.confidence,
+            })
+            .collect(),
+    }
+}
+
 struct Session {
     deadline:Mutex<Option<Instant>>,
     finalization:Mutex<()>,
@@ -145,6 +408,7 @@ struct Session {
     cancel: Arc<AtomicBool>,
     epochs: Mutex<Epochs>,
     evidence: Arc<Mutex<Vec<(memoweave_ingestion::EvidenceRef, ChatCitation)>>>,
+    turn_insights: Arc<Mutex<TurnInsights>>,
     model_revision: Mutex<u64>,
     authentication_stamp: Mutex<String>,
     files: Option<Arc<crate::pi_files::PiFiles>>,
@@ -572,6 +836,9 @@ impl DesktopPi {
         }
         if let Ok(mut refs) = session.evidence.lock() {
             refs.clear();
+        }
+        if let Ok(mut ins) = session.turn_insights.lock() {
+            ins.clear();
         }
         if let Ok(mut decision) = session.decision.lock() {
             *decision = None;

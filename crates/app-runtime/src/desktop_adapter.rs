@@ -341,7 +341,10 @@ impl DesktopCore for TimelineDesktopAdapter {
             | DesktopAction::AddVoiceBookmark { .. }
             | DesktopAction::ListVoiceBookmarks { .. }
             | DesktopAction::DeleteVoiceBookmark { .. }
-            | DesktopAction::ReassignAudioProject { .. } => Err(memoweave_desktop::error(
+            | DesktopAction::ReassignAudioProject { .. }
+            | DesktopAction::KbGetDailyDigest { .. }
+            | DesktopAction::KbListOpenCommitments { .. }
+            | DesktopAction::KbCompleteCommitment { .. } => Err(memoweave_desktop::error(
                 "settings_not_ready",
                 "资料设置服务尚未连接。",
             )),

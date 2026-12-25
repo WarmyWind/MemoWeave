@@ -127,7 +127,8 @@ mod host {
             | DesktopAction::CleanupShortNoiseAudio {}
             | DesktopAction::KbLinkMention { .. }
             | DesktopAction::AddVoiceBookmark { .. }
-            | DesktopAction::DeleteVoiceBookmark { .. } => &["data"],
+            | DesktopAction::DeleteVoiceBookmark { .. }
+            | DesktopAction::KbCompleteCommitment { .. } => &["data"],
             DesktopAction::DismissPostMeetingSummary { .. }
             | DesktopAction::MaterializePostMeetingSummary { .. }
             | DesktopAction::GenerateWorkBriefing { .. }

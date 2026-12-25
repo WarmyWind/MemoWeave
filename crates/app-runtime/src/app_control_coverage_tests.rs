@@ -75,7 +75,9 @@ fn classify_desktop_action(action: &DesktopAction) -> ActionControlMapping {
         | DesktopAction::KbGetNodeBacklinks { .. }
         | DesktopAction::KbGetHealthReport {}
         | DesktopAction::ListWatchedFolders {}
-        | DesktopAction::ListVoiceBookmarks { .. } => CoveredByTool("memoweave_kb_query"),
+        | DesktopAction::ListVoiceBookmarks { .. }
+        | DesktopAction::KbGetDailyDigest { .. }
+        | DesktopAction::KbListOpenCommitments { .. } => CoveredByTool("memoweave_kb_query"),
 
         // ---- Knowledge Base Management (ReversibleLocal + kb_undo) ----
         DesktopAction::KbCreateNode { .. }
@@ -93,6 +95,7 @@ fn classify_desktop_action(action: &DesktopAction) -> ActionControlMapping {
         | DesktopAction::KbUpdateTimelineEntry { .. }
         | DesktopAction::KbDeleteTimelineEntry { .. }
         | DesktopAction::KbRestoreTimelineEntry { .. }
+        | DesktopAction::KbCompleteCommitment { .. }
         | DesktopAction::KbSmartCurateGraph {}
         | DesktopAction::KbSmartCurateTimeline { .. }
         | DesktopAction::KbArchiveItems { .. }
@@ -3360,4 +3363,255 @@ fn p1_p2_verifier_guards_source_policy_multiref_bookmarks_merges_and_ascii_bound
     assert!(allow_bm_ids.contains("bm-ok"));
     assert!(!allow_bm_ids.contains("bm-secret"));
     assert!(!allow_bm_ids.contains("bm-pending"), "pending unlinked bookmark must be excluded under restricted allowlist");
+}
+
+#[test]
+fn phase2_typed_ipc_daily_digest_commitments_and_builtin_pi_insights_roundtrip() {
+    let (_dir, root) = open_enabled_root();
+    let kb = root.kb_store_for_test();
+    let now = crate::kb_store::now_ms();
+    let today = crate::kb_context::current_shanghai_date();
+
+    kb.upsert_node(&crate::kb_store::StoredKbNode {
+        id: "proj-p2".into(),
+        kind: "project".into(),
+        title: "织记二期协同".into(),
+        summary: "桌面端与内置助手实时洞察协同".into(),
+        tags: vec![],
+        aliases: vec![],
+        project_id: None,
+        role: None,
+        identity: None,
+        verified: true,
+        origin: "manual".into(),
+        evidence_ids: vec![],
+        created_ms: now,
+        updated_ms: now,
+        deleted: false,
+    })
+    .unwrap();
+
+    let created = root
+        .kb_create_timeline_entry_impl(&memoweave_desktop::KbCreateTimelineEntryInput {
+            entry_type: "todo".into(),
+            title: "联调桌面端 DailyPulse 与待办完成接口".into(),
+            body: "确认撤销支持与紧急停止拦截".into(),
+            occurred_date: "2026-01-10".into(),
+            occurred_time: "09:30".into(),
+            tags: vec!["二期".into()],
+            project_id: Some("proj-p2".into()),
+            person_ids: vec![],
+            todo_status: Some("open".into()),
+        })
+        .unwrap();
+
+    // 1. DesktopAction::KbListOpenCommitments returns typed KbOpenCommitmentsView
+    let DesktopView::KbOpenCommitments { result: open_res } = ask(
+        &root,
+        DesktopAction::KbListOpenCommitments {
+            status: Some("open".into()),
+            query: None,
+            project_id: Some("proj-p2".into()),
+            date_from: None,
+            date_to: None,
+            limit: Some(20),
+        },
+    )
+    .unwrap() else {
+        panic!("expected DesktopView::KbOpenCommitments");
+    };
+    assert_eq!(open_res.total_matched, 1);
+    assert_eq!(open_res.overdue_count, 1);
+    assert_eq!(open_res.commitments[0].id, created.id);
+    assert_eq!(open_res.commitments[0].overdue, true);
+
+    // 2. DesktopAction::KbGetDailyDigest returns typed KbDailyDigestView
+    let DesktopView::KbDailyDigest { digest } = ask(
+        &root,
+        DesktopAction::KbGetDailyDigest {
+            date: Some(today.clone()),
+            days: Some(1),
+            limit: Some(20),
+        },
+    )
+    .unwrap() else {
+        panic!("expected DesktopView::KbDailyDigest");
+    };
+    assert_eq!(digest.current_date, today);
+    assert_eq!(digest.days, 1);
+    assert!(digest.active_nodes.iter().any(|n| n.id == "proj-p2"));
+    assert!(digest.open_commitments.iter().any(|c| c.id == created.id));
+
+    // 3. DesktopAction::KbCompleteCommitment marks done, returns previous_status & undo_available
+    let DesktopView::KbCommitmentCompleted { result: comp } = ask(
+        &root,
+        DesktopAction::KbCompleteCommitment {
+            entry_id: created.id,
+            todo_status: "done".into(),
+            note: Some("已通过联调测试".into()),
+        },
+    )
+    .unwrap() else {
+        panic!("expected DesktopView::KbCommitmentCompleted");
+    };
+    assert_eq!(comp.previous_status.as_deref(), Some("open"));
+    assert_eq!(comp.current_status, "done");
+    assert!(comp.undo_available);
+    assert!(comp.entry.body.contains("已通过联调测试"));
+
+    // Confirm open list is now empty
+    let DesktopView::KbOpenCommitments { result: open_after } = ask(
+        &root,
+        DesktopAction::KbListOpenCommitments {
+            status: Some("open".into()),
+            query: None,
+            project_id: Some("proj-p2".into()),
+            date_from: None,
+            date_to: None,
+            limit: Some(20),
+        },
+    )
+    .unwrap() else {
+        panic!("expected DesktopView::KbOpenCommitments");
+    };
+    assert_eq!(open_after.total_matched, 0);
+
+    // 4. MCP/FC complete_commitment accepts live "timeline:<uuid>" prefix & rejects non-timeline prefixes
+    let reopen_res = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({
+            "action": "complete_commitment",
+            "entry_id": format!("timeline:{}", created.id),
+            "todo_status": "open",
+        }),
+        false,
+    );
+    assert!(
+        reopen_res.ok,
+        "timeline:<uuid> prefix must succeed: {:?}",
+        reopen_res.error
+    );
+    let reopen_val = reopen_res.result.unwrap();
+    assert_eq!(reopen_val["current_status"], "open");
+    assert_eq!(reopen_val["previous_status"], "done");
+    let bad_prefix = AppControlRegistry::execute_from_bridge(
+        &root,
+        "memoweave_kb_manage",
+        &json!({
+            "action": "complete_commitment",
+            "entry_id": format!("bookmark:{}", created.id),
+            "todo_status": "done",
+        }),
+        false,
+    );
+    assert!(!bad_prefix.ok, "bookmark:<uuid> must be rejected");
+    assert_eq!(
+        bad_prefix.error.as_ref().map(|e| e.code.as_str()),
+        Some("invalid_arguments")
+    );
+
+    // 5. Built-in Pi fail-closed bookmark permission guard + TurnInsights dedup/merge/zeroize
+    let deleted_tl = root
+        .kb_create_timeline_entry_impl(&memoweave_desktop::KbCreateTimelineEntryInput {
+            entry_type: "note".into(),
+            title: "将被删除的时间线记录".into(),
+            body: "敏感内容".into(),
+            occurred_date: today.clone(),
+            occurred_time: "10:00".into(),
+            tags: vec![],
+            project_id: None,
+            person_ids: vec![],
+            todo_status: None,
+        })
+        .unwrap();
+    root.kb_delete_timeline_entry_impl(deleted_tl.id).unwrap();
+    let empty_allowed = std::collections::BTreeSet::new();
+    let sources = root.build_app_control_retrieval_config().sources;
+    assert!(
+        !crate::desktop_pi::pi_bookmark_permitted(
+            kb,
+            &sources,
+            &|_| true,
+            &|_| true,
+            Some("malformed-non-sourceref-id"),
+            None,
+            &empty_allowed,
+        ),
+        "unparseable non-empty source_id must fail closed"
+    );
+    assert!(
+        !crate::desktop_pi::pi_bookmark_permitted(
+            kb,
+            &sources,
+            &|_| true,
+            &|_| true,
+            None,
+            Some(&deleted_tl.id.to_string()),
+            &empty_allowed,
+        ),
+        "bookmark pointing to deleted timeline entry must fail closed"
+    );
+    assert!(
+        !crate::desktop_pi::pi_bookmark_permitted(
+            kb,
+            &sources,
+            &|_| true,
+            &|_| false,
+            None,
+            Some(&created.id.to_string()),
+            &empty_allowed,
+        ),
+        "bookmark pointing to denied timeline entry outside allowed_tls must fail closed"
+    );
+    assert!(
+        crate::desktop_pi::pi_bookmark_permitted(
+            kb,
+            &sources,
+            &|_| true,
+            &|_| true,
+            None,
+            Some(&created.id.to_string()),
+            &empty_allowed,
+        ),
+        "bookmark pointing to active permitted timeline entry must pass"
+    );
+
+    // 6. Emergency Stop immediately blocks DesktopAction::KbCompleteCommitment
+    ask(&root, DesktopAction::EmergencyStop {}).unwrap();
+    let blocked = ask(
+        &root,
+        DesktopAction::KbCompleteCommitment {
+            entry_id: created.id,
+            todo_status: "open".into(),
+            note: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(blocked.code, "global_work_stopped");
+
+    let sub = crate::kb_context::KbContextSubgraph {
+        cross_modal_evidence: vec![crate::kb_context::CrossModalEvidenceItem {
+            id: "cm-1".into(),
+            modality: "voice".into(),
+            title: "评审录音".into(),
+            excerpt: "确认上线日期".into(),
+            occurred_date: Some(today.clone()),
+            occurred_time: Some("11:00".into()),
+            occurred_ms: Some(now),
+            source_label: "麦克风".into(),
+            citation_tag: format!("[语音 · {today} 11:00]"),
+            linked_node_ids: vec!["proj-p2".into()],
+            correlation_reasons: vec!["同项目关联".into()],
+            relevance_score: 0.95,
+        }],
+        ..Default::default()
+    };
+    let mut acc = crate::desktop_pi::TurnInsights::default();
+    acc.merge_from(crate::desktop_pi::map_kb_subgraph_insights(&sub));
+    acc.merge_from(crate::desktop_pi::map_kb_subgraph_insights(&sub));
+    assert_eq!(acc.cross_modal_evidence.len(), 1, "duplicate evidence id must dedupe");
+    assert_eq!(acc.cross_modal_evidence[0].modality, "voice");
+    acc.clear();
+    assert!(acc.is_empty());
 }

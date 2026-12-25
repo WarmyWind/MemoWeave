@@ -191,6 +191,10 @@ struct Message {
     pending_approval: Option<CodexApprovalRequest>,
     approval_signal: Arc<(Mutex<Option<(String, bool)>>, Condvar)>,
     citations: Vec<ChatCitation>,
+    cross_modal_evidence: Vec<CrossModalEvidenceItem>,
+    cross_modal_links: Vec<CrossModalLink>,
+    decision_evolutions: Vec<DecisionEvolution>,
+    open_commitments: Vec<OpenCommitment>,
     status: String,
     detail: String,
     error_code: Option<String>,
@@ -210,6 +214,18 @@ impl Drop for Message {
         for citation in &mut self.citations {
             citation.text.zeroize();
         }
+        for ev in &mut self.cross_modal_evidence {
+            ev.excerpt.zeroize();
+        }
+        for evo in &mut self.decision_evolutions {
+            evo.summary.zeroize();
+            evo.previous.excerpt.zeroize();
+            evo.latest.excerpt.zeroize();
+        }
+        for oc in &mut self.open_commitments {
+            oc.text.zeroize();
+            oc.evidence_quote.zeroize();
+        }
     }
 }
 impl Message {
@@ -227,9 +243,188 @@ impl Message {
             citation.text.zeroize();
         }
         self.citations.clear();
+        for ev in &mut self.cross_modal_evidence {
+            ev.excerpt.zeroize();
+        }
+        self.cross_modal_evidence.clear();
+        self.cross_modal_links.clear();
+        for evo in &mut self.decision_evolutions {
+            evo.summary.zeroize();
+            evo.previous.excerpt.zeroize();
+            evo.latest.excerpt.zeroize();
+        }
+        self.decision_evolutions.clear();
+        for oc in &mut self.open_commitments {
+            oc.text.zeroize();
+            oc.evidence_quote.zeroize();
+        }
+        self.open_commitments.clear();
         self.error_code = None;
         self.error_detail = None;
     }
+}
+
+fn source_kind_modality(kind: &SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Microphone | SourceKind::SystemAudio | SourceKind::ImportedAudio => "voice",
+        SourceKind::Screen | SourceKind::ImportedImage => "screen",
+        SourceKind::ImportedDocument | SourceKind::UserCorrection | SourceKind::AgentArtifact => {
+            "document"
+        }
+    }
+}
+
+fn record_shanghai_date_time(
+    record: &SourceRecord,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let ts_ms = match &record.time.occurred {
+        OccurrenceTime::Known { at } => at.utc.timestamp_millis(),
+        OccurrenceTime::Interval { range } => range.start.utc.timestamp_millis(),
+        OccurrenceTime::Unknown { .. } => record.time.captured_at.utc.timestamp_millis(),
+    };
+    if let Some((_, _, _, date, time)) = crate::folder_organizer::shanghai_ymd_hm(ts_ms) {
+        let at = format!("{date} {time}");
+        (Some(date), Some(time), Some(at))
+    } else {
+        (None, None, None)
+    }
+}
+
+fn map_subgraph_insights(
+    sub: Option<&crate::kb_context::KbContextSubgraph>,
+) -> (
+    Vec<CrossModalEvidenceItem>,
+    Vec<CrossModalLink>,
+    Vec<DecisionEvolution>,
+    Vec<OpenCommitment>,
+) {
+    let Some(sub) = sub else {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    };
+    let cm_ev: Vec<CrossModalEvidenceItem> = sub
+        .cross_modal_evidence
+        .iter()
+        .map(|e| CrossModalEvidenceItem {
+            id: e.id.clone(),
+            modality: e.modality.clone(),
+            title: e.title.clone(),
+            excerpt: e.excerpt.clone(),
+            occurred_date: e.occurred_date.clone(),
+            occurred_time: e.occurred_time.clone(),
+            occurred_ms: e.occurred_ms,
+            source_label: e.source_label.clone(),
+            citation_tag: e.citation_tag.clone(),
+            linked_node_ids: e.linked_node_ids.clone(),
+            correlation_reasons: e.correlation_reasons.clone(),
+            relevance_score: e.relevance_score,
+        })
+        .collect();
+    let cm_links: Vec<CrossModalLink> = sub
+        .cross_modal_links
+        .iter()
+        .map(|l| CrossModalLink {
+            modality_a: l.modality_a.clone(),
+            item_a_id: l.item_a_id.clone(),
+            modality_b: l.modality_b.clone(),
+            item_b_id: l.item_b_id.clone(),
+            reason: l.reason.clone(),
+            time_delta_minutes: l.time_delta_minutes,
+        })
+        .collect();
+    let dec_evos: Vec<DecisionEvolution> = sub
+        .decision_evolutions
+        .iter()
+        .map(|d| DecisionEvolution {
+            subject: d.subject.clone(),
+            dimension: d.dimension.clone(),
+            status: d.status.clone(),
+            previous: DecisionSnapshot {
+                id: d.previous.id.clone(),
+                title: d.previous.title.clone(),
+                date: d.previous.date.clone(),
+                modality: d.previous.modality.clone(),
+                value: d.previous.value.clone(),
+                excerpt: d.previous.excerpt.clone(),
+            },
+            latest: DecisionSnapshot {
+                id: d.latest.id.clone(),
+                title: d.latest.title.clone(),
+                date: d.latest.date.clone(),
+                modality: d.latest.modality.clone(),
+                value: d.latest.value.clone(),
+                excerpt: d.latest.excerpt.clone(),
+            },
+            summary: d.summary.clone(),
+        })
+        .collect();
+    let open_commits: Vec<OpenCommitment> = sub
+        .open_commitments
+        .iter()
+        .map(|c| OpenCommitment {
+            id: c.id.clone(),
+            text: c.text.clone(),
+            owner: c.owner.clone(),
+            due_hint: c.due_hint.clone(),
+            subject: c.subject.clone(),
+            source_id: c.source_id.clone(),
+            source_label: c.source_label.clone(),
+            modality: c.modality.clone(),
+            occurred_date: c.occurred_date.clone(),
+            evidence_quote: c.evidence_quote.clone(),
+            confidence: c.confidence,
+        })
+        .collect();
+    (cm_ev, cm_links, dec_evos, open_commits)
+}
+
+/// Fail-closed egress-policy gate for voice bookmarks fed into `chat.rs` KBG context:
+/// 1. Any non-empty `source_id` MUST parse as a `SourceRef` and resolve to a `LongTerm` record
+///    permitted by `permit_record` (never fails open on unparseable/missing IDs).
+/// 2. Any non-empty `timeline_entry_id` not already in the active `allowed_tls` set MUST resolve
+///    via `kb.get_timeline_entry` to a non-deleted, non-archived entry permitted by `allow_tl`.
+fn chat_bookmark_permitted(
+    kb: &crate::kb_store::KbStore,
+    sources: &SourceStore,
+    permit_record: &dyn Fn(&SourceRecord) -> bool,
+    allow_tl: &dyn Fn(&crate::kb_store::StoredTimelineEntry) -> bool,
+    sid: Option<&str>,
+    tid: Option<&str>,
+    allowed_tls: &std::collections::BTreeSet<String>,
+) -> bool {
+    if let Some(sid) = sid.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(sref) = crate::kb_retrieval_bridge::parse_source_ref_key(sid) else {
+            return false;
+        };
+        let permitted = sources
+            .current(&sref, &UseScope::LongTerm)
+            .ok()
+            .is_some_and(|rec| rec.use_scope == UseScope::LongTerm && permit_record(&rec));
+        if !permitted {
+            return false;
+        }
+    }
+    if let Some(tid) = tid.map(str::trim).filter(|s| !s.is_empty())
+        && !allowed_tls.contains(tid)
+    {
+        let Some(eid) = uuid::Uuid::parse_str(tid)
+            .ok()
+            .and_then(|u| EntityId::try_from(u).ok())
+        else {
+            return false;
+        };
+        let Ok(Some(entry)) = kb.get_timeline_entry(eid) else {
+            return false;
+        };
+        let archived = kb
+            .list_archives()
+            .ok()
+            .and_then(|a| a.get(&("timeline".into(), tid.to_owned())).map(|v| v.archived))
+            .unwrap_or(false);
+        if entry.deleted || entry.entry_type == "tombstone" || archived || !allow_tl(&entry) {
+            return false;
+        }
+    }
+    true
 }
 pub struct RootChatService {
     sources: Arc<SourceStore>,
@@ -633,6 +828,10 @@ impl RootChatService {
                 pending_approval: None,
                 approval_signal: Arc::new((Mutex::new(None), Condvar::new())),
                 citations: vec![],
+                cross_modal_evidence: vec![],
+                cross_modal_links: vec![],
+                decision_evolutions: vec![],
+                open_commitments: vec![],
                 status: "retrieving".into(),
                 detail: "正在检索本机工作记忆…".into(),
                 error_code: None,
@@ -1272,9 +1471,59 @@ impl RootChatService {
             let kb_subgraph = if allow_kb {
                 kb_arc.as_ref().and_then(|kb| {
                     let emb = kb.active_embedder();
-                    crate::kb_context::query_kb_context_enriched(
+                    let permit_rec = |rec: &SourceRecord| -> bool {
+                        self.gateway.permits_resource(
+                            &rec.resource,
+                            &operation_scope,
+                            ContextPurpose::ReadOnlyQuestion.name(),
+                        )
+                    };
+                    let allow_tl = |entry: &crate::kb_store::StoredTimelineEntry| -> bool {
+                        let refs: Vec<&SourceRef> = entry
+                            .source_ref
+                            .iter()
+                            .chain(entry.extra_source_refs.iter())
+                            .collect();
+                        if refs.is_empty() {
+                            return true;
+                        }
+                        refs.iter().all(|r| {
+                            self.sources
+                                .current(r, &UseScope::LongTerm)
+                                .ok()
+                                .is_some_and(|rec| {
+                                    rec.use_scope == UseScope::LongTerm && permit_rec(&rec)
+                                })
+                        })
+                    };
+                    let allow_bm = |sid: Option<&str>,
+                                    tid: Option<&str>,
+                                    allowed_tls: &std::collections::BTreeSet<String>|
+                     -> bool {
+                        chat_bookmark_permitted(
+                            kb,
+                            &self.sources,
+                            &permit_rec,
+                            &allow_tl,
+                            sid,
+                            tid,
+                            allowed_tls,
+                        )
+                    };
+                    let cm_scope = crate::kb_context::cross_modal::CrossModalScope {
+                        allow_screen_visuals: allow_visual && pcp_arc.is_some(),
+                        allow_sqlite_screen_fallback: false,
+                        allow_timeline: Some(&allow_tl),
+                        allow_bookmark: Some(&allow_bm),
+                    };
+                    crate::kb_context::query_kb_context_scoped(
                         kb,
-                        pcp_arc.as_deref(),
+                        if cm_scope.allow_screen_visuals {
+                            pcp_arc.as_deref()
+                        } else {
+                            None
+                        },
+                        Some(&cm_scope),
                         &kb_query_text,
                         2,
                         10,
@@ -1285,6 +1534,12 @@ impl RootChatService {
             } else {
                 None
             };
+            let (
+                live_cm_evidence,
+                live_cm_links,
+                live_dec_evolutions,
+                live_open_commitments,
+            ) = map_subgraph_insights(kb_subgraph.as_ref());
             let kb_c1_summary = match &kb_subgraph {
                 Some(sub)
                     if !sub.nodes.is_empty()
@@ -1397,6 +1652,44 @@ impl RootChatService {
                                 .and_then(|v| v.as_str().map(str::to_owned))
                         })
                     };
+                    let is_evidence = s.artifact_id.starts_with('S')
+                        && source_kind.as_deref() != Some("context")
+                        && label != "本轮对话上下文";
+                    let (modality, occurred_date, occurred_time, occurred_at, citation_tag) =
+                        if is_evidence {
+                            if let Some(rec) = record.as_ref() {
+                                let mod_str = source_kind_modality(&rec.kind);
+                                let (od, ot, oat) = record_shanghai_date_time(rec);
+                                let tag = crate::kb_context::cross_modal::format_citation_tag(
+                                    mod_str,
+                                    od.as_deref(),
+                                    ot.as_deref(),
+                                );
+                                (Some(mod_str.to_owned()), od, ot, oat, Some(tag))
+                            } else {
+                                (None, None, None, None, None)
+                            }
+                        } else {
+                            (None, None, None, None, None)
+                        };
+                    let correlation_reasons: Vec<String> = if is_evidence
+                        && !live_cm_evidence.is_empty()
+                    {
+                        let lbl_lc = label.trim().to_lowercase();
+                        live_cm_evidence
+                            .iter()
+                            .find(|cm| {
+                                let t_lc = cm.title.trim().to_lowercase();
+                                !t_lc.is_empty()
+                                    && (t_lc == lbl_lc
+                                        || (lbl_lc.chars().count() >= 3 && t_lc.contains(&lbl_lc))
+                                        || (t_lc.chars().count() >= 3 && lbl_lc.contains(&t_lc)))
+                            })
+                            .map(|cm| cm.correlation_reasons.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     ChatCitation {
                         id: s.artifact_id.clone(),
                         label,
@@ -1404,6 +1697,12 @@ impl RootChatService {
                             && quote.chars().count() < display.chars().count(),
                         text: quote,
                         source_kind,
+                        modality,
+                        occurred_date,
+                        occurred_time,
+                        occurred_at,
+                        citation_tag,
+                        correlation_reasons,
                     }
                 })
                 .collect();
@@ -1416,6 +1715,10 @@ impl RootChatService {
                 m.handle = Some(handle.clone());
                 m.project = project;
                 m.execution_mode = exec_mode;
+                m.cross_modal_evidence = live_cm_evidence;
+                m.cross_modal_links = live_cm_links;
+                m.decision_evolutions = live_dec_evolutions;
+                m.open_commitments = live_open_commitments;
                 m.status = "answering".into();
                 m.detail = if exec_mode == CodexExecutionMode::ReadOnly {
                     "正在思考并组织回答…".into()
@@ -1423,12 +1726,25 @@ impl RootChatService {
                     "正在思考并准备回复…".into()
                 };
                 if let Some(cb) = &self.config.on_stream {
-                    cb(serde_json::json!({
+                    let mut evt = serde_json::json!({
                         "kind": "status",
                         "id": id,
                         "state": "answering",
                         "detail": m.detail,
-                    }));
+                    });
+                    if !m.cross_modal_evidence.is_empty() {
+                        evt["cross_modal_evidence"] = serde_json::json!(m.cross_modal_evidence);
+                    }
+                    if !m.cross_modal_links.is_empty() {
+                        evt["cross_modal_links"] = serde_json::json!(m.cross_modal_links);
+                    }
+                    if !m.decision_evolutions.is_empty() {
+                        evt["decision_evolutions"] = serde_json::json!(m.decision_evolutions);
+                    }
+                    if !m.open_commitments.is_empty() {
+                        evt["open_commitments"] = serde_json::json!(m.open_commitments);
+                    }
+                    cb(evt);
                 }
             }
             let turn_started = std::time::Instant::now();
@@ -1538,11 +1854,24 @@ impl RootChatService {
             }
             m.citations = citations;
             if let Some(cb) = &self.config.on_stream {
-                cb(serde_json::json!({
+                let mut done_evt = serde_json::json!({
                     "kind": "done",
                     "id": id,
                     "state": m.status,
-                }));
+                });
+                if !m.cross_modal_evidence.is_empty() {
+                    done_evt["cross_modal_evidence"] = serde_json::json!(m.cross_modal_evidence);
+                }
+                if !m.cross_modal_links.is_empty() {
+                    done_evt["cross_modal_links"] = serde_json::json!(m.cross_modal_links);
+                }
+                if !m.decision_evolutions.is_empty() {
+                    done_evt["decision_evolutions"] = serde_json::json!(m.decision_evolutions);
+                }
+                if !m.open_commitments.is_empty() {
+                    done_evt["open_commitments"] = serde_json::json!(m.open_commitments);
+                }
+                cb(done_evt);
             }
             Ok(())
         })();
@@ -1664,6 +1993,10 @@ impl RootChatService {
                 tool_steps: m.tool_steps.clone(),
                 pending_approval: m.pending_approval.clone(),
                 citations: m.citations.clone(),
+                cross_modal_evidence: m.cross_modal_evidence.clone(),
+                cross_modal_links: m.cross_modal_links.clone(),
+                decision_evolutions: m.decision_evolutions.clone(),
+                open_commitments: m.open_commitments.clone(),
                 query_revision: m.query_revision,
                 can_adjust: !m.working && m.request.is_some(),
                 scope_label: match m.project {
@@ -1889,5 +2222,344 @@ mod tests {
         }];
         let q2 = build_multiturn_kb_query("启明零信任网关供应商是谁？", &hist_date);
         assert_eq!(q2, "启明零信任网关供应商是谁？", "self-contained topic switch must stay clean");
+    }
+
+    #[test]
+    fn r71_chat_maps_subgraph_insights_and_enriches_citations() {
+        let sub = crate::kb_context::KbContextSubgraph {
+            nodes: vec![],
+            edges: vec![],
+            cross_modal_evidence: vec![crate::kb_context::CrossModalEvidenceItem {
+                id: "timeline:1".into(),
+                modality: "voice".into(),
+                title: "极星网关评审会".into(),
+                excerpt: "确认采用 Rust 数据面".into(),
+                occurred_date: Some("2026-12-24".into()),
+                occurred_time: Some("14:30".into()),
+                occurred_ms: Some(1_798_093_800_000),
+                source_label: "会议录音".into(),
+                citation_tag: "[语音 · 2026-12-24 14:30]".into(),
+                linked_node_ids: vec!["d9-polaris".into()],
+                correlation_reasons: vec!["同项目关联".into()],
+                relevance_score: 0.92,
+            }],
+            cross_modal_links: vec![crate::kb_context::CrossModalLink {
+                modality_a: "voice".into(),
+                item_a_id: "timeline:1".into(),
+                modality_b: "screen".into(),
+                item_b_id: "screen:2".into(),
+                reason: "同工作时段跨模态关联（相差5分钟）".into(),
+                time_delta_minutes: Some(5),
+            }],
+            decision_evolutions: vec![crate::kb_context::DecisionEvolution {
+                subject: "风行数据总线".into(),
+                dimension: "方案选型".into(),
+                status: "superseded".into(),
+                previous: crate::kb_context::intel::DecisionSnapshot {
+                    id: "old".into(),
+                    title: "初版方案".into(),
+                    date: Some("2026-03-10".into()),
+                    modality: "document".into(),
+                    value: "MySQL".into(),
+                    excerpt: "初期定为 MySQL".into(),
+                },
+                latest: crate::kb_context::intel::DecisionSnapshot {
+                    id: "new".into(),
+                    title: "最新决议".into(),
+                    date: Some("2026-12-20".into()),
+                    modality: "voice".into(),
+                    value: "PostgreSQL".into(),
+                    excerpt: "改为 PostgreSQL".into(),
+                },
+                summary: "风行数据总线由 MySQL 改为 PostgreSQL".into(),
+            }],
+            open_commitments: vec![crate::kb_context::OpenCommitment {
+                id: "commit:1".into(),
+                text: "周五前提交回滚清单".into(),
+                owner: Some("何志远".into()),
+                due_hint: Some("周五前".into()),
+                subject: Some("极星网关".into()),
+                source_id: "timeline:1".into(),
+                source_label: "会议录音".into(),
+                modality: "voice".into(),
+                occurred_date: Some("2026-12-24".into()),
+                evidence_quote: "何志远承诺周五前提交回滚清单".into(),
+                confidence: 0.91,
+            }],
+        };
+
+        let (ev, links, evos, commits) = map_subgraph_insights(Some(&sub));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].citation_tag, "[语音 · 2026-12-24 14:30]");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].time_delta_minutes, Some(5));
+        assert_eq!(evos.len(), 1);
+        assert_eq!(evos[0].status, "superseded");
+        assert_eq!(evos[0].latest.value, "PostgreSQL");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].owner.as_deref(), Some("何志远"));
+
+        // Verify JSON contract matches apps/windows/src/bridge/chat.ts field names
+        let msg = ChatMessage {
+            id: RunId::new(),
+            state: "answered".into(),
+            detail: "ok".into(),
+            error_code: None,
+            error_detail: None,
+            answer: None,
+            markdown: Some("已汇总。".into()),
+            execution_mode: Some(CodexExecutionMode::ReadOnly),
+            tool_steps: vec![],
+            pending_approval: None,
+            thinking_summary: None,
+            citations: vec![ChatCitation {
+                id: "S1".into(),
+                label: "极星网关评审会".into(),
+                text: "确认采用 Rust 数据面".into(),
+                truncated: false,
+                source_kind: Some("imported_audio".into()),
+                modality: Some(source_kind_modality(&SourceKind::ImportedAudio).into()),
+                occurred_date: Some("2026-12-24".into()),
+                occurred_time: Some("14:30".into()),
+                occurred_at: Some("2026-12-24 14:30".into()),
+                citation_tag: Some("[语音 · 2026-12-24 14:30]".into()),
+                correlation_reasons: vec!["同项目关联".into()],
+            }],
+            cross_modal_evidence: ev,
+            cross_modal_links: links,
+            decision_evolutions: evos,
+            open_commitments: commits,
+            query_revision: 1,
+            can_adjust: true,
+            scope_label: "已连接本机工作记忆".into(),
+        };
+        let val = serde_json::to_value(&msg).unwrap();
+        assert_eq!(val["citations"][0]["modality"], "voice");
+        assert_eq!(val["citations"][0]["citation_tag"], "[语音 · 2026-12-24 14:30]");
+        assert_eq!(val["cross_modal_evidence"][0]["modality"], "voice");
+        assert_eq!(val["cross_modal_links"][0]["modality_b"], "screen");
+        assert_eq!(val["decision_evolutions"][0]["latest"]["value"], "PostgreSQL");
+        assert_eq!(val["open_commitments"][0]["owner"], "何志远");
+        assert_eq!(source_kind_modality(&SourceKind::Screen), "screen");
+        assert_eq!(source_kind_modality(&SourceKind::ImportedDocument), "document");
+    }
+
+    #[test]
+    fn r71_chat_bookmark_egress_fails_closed_on_unparseable_source_and_deleted_or_denied_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::profile::LocalProfile::open(dir.path()).unwrap();
+        let sources = SourceStore::new(
+            profile.storage().module_writer("ING").unwrap(),
+            profile.storage().read_view(),
+            Arc::new(profile.blobs().unwrap()),
+            Arc::new(|_, _| true),
+        );
+        let kb = crate::kb_store::KbStore::new(profile.clone()).unwrap();
+        let snap = profile.policy().snapshot().unwrap();
+        let mut grants = snap.grants;
+        grants.push(memoweave_policy::Grant {
+            id: GrantId::new(),
+            permission: memoweave_policy::Permission::Memory,
+            resources: [crate::profile::memory_resource()].into_iter().collect(),
+            purposes: ["work_memory".into()].into_iter().collect(),
+            use_scope: UseScope::LongTerm,
+            external_providers: Default::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        profile
+            .policy()
+            .replace_grants(snap.epochs.policy, grants, "chat-bm-test")
+            .unwrap();
+        let epochs = profile.policy().cache_stamp().unwrap().epochs;
+        let now_mark = TimeMark {
+            utc: chrono::Utc::now(),
+            original_timezone: "Asia/Shanghai".into(),
+            uncertainty_ms: 0,
+        };
+        let unavailable = Availability::Unavailable {
+            reason: UnavailableReason::Pending,
+        };
+        let seed_source = |res_id: &str, name: &str| -> SourceRef {
+            let sr = SourceRef {
+                device_id: profile.identity().device,
+                stream_id: StreamId::new(),
+                sequence: 1,
+            };
+            let rec = SourceRecord {
+                schema_version: 1,
+                source: sr.clone(),
+                revision: RevisionRef {
+                    entity_id: EntityId::new(),
+                    revision_id: RevisionId::new(),
+                    number: 1,
+                },
+                kind: SourceKind::ImportedDocument,
+                resource: Resource {
+                    channel: Channel::File,
+                    id: res_id.into(),
+                },
+                display_name: name.into(),
+                mime_type: "text/markdown".into(),
+                content_sha256: format!("{:x}", Sha256::digest(name.as_bytes())),
+                content_bytes: name.len() as u64,
+                time: TemporalContext {
+                    occurred: OccurrenceTime::Known {
+                        at: now_mark.clone(),
+                    },
+                    captured_at: now_mark.clone(),
+                    received_at: now_mark.clone(),
+                    recorded_at: now_mark.clone(),
+                    valid: None,
+                    monotonic: None,
+                },
+                provenance: None,
+                purpose: ImportPurpose::Background,
+                use_scope: UseScope::LongTerm,
+                availability: SourceAvailability {
+                    raw: Availability::Available,
+                    excerpt: unavailable.clone(),
+                    transcript: unavailable.clone(),
+                    image: unavailable.clone(),
+                },
+                processing: ProcessingState::Received,
+                lifecycle: SourceLifecycle::Active,
+                epochs: epochs.clone(),
+            };
+            sources.accept(rec, name.as_bytes()).unwrap();
+            sr
+        };
+
+        let ref_ok = seed_source("pub-audio", "公开会议.wav");
+        let ref_deny = seed_source("secret-audio", "机密会议.wav");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let mk_tl = |id: EntityId, sr: Option<SourceRef>, deleted: bool| {
+            crate::kb_store::StoredTimelineEntry {
+                id,
+                entry_type: "voice".into(),
+                source_type: "audio".into(),
+                title: "会议记录".into(),
+                body: "会议正文".into(),
+                occurred_date: "2026-12-24".into(),
+                occurred_time: "10:00".into(),
+                occurred_ms: now_ms,
+                tags: vec![],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: None,
+                source_ref: sr,
+                extra_source_refs: vec![],
+                source_label: Some("录音".into()),
+                dedupe_key: None,
+                created_ms: now_ms,
+                updated_ms: now_ms,
+                deleted,
+            }
+        };
+
+        let tl_deleted = EntityId::new();
+        kb.upsert_timeline_entry(&mk_tl(tl_deleted, Some(ref_ok.clone()), true))
+            .unwrap();
+        let tl_denied = EntityId::new();
+        kb.upsert_timeline_entry(&mk_tl(tl_denied, Some(ref_deny.clone()), false))
+            .unwrap();
+        let tl_old_ok = EntityId::new();
+        kb.upsert_timeline_entry(&mk_tl(tl_old_ok, Some(ref_ok.clone()), false))
+            .unwrap();
+
+        let permit_rec = |rec: &SourceRecord| rec.resource.id != "secret-audio";
+        let allow_tl = |entry: &crate::kb_store::StoredTimelineEntry| {
+            entry.source_ref.iter().all(|r| {
+                sources
+                    .current(r, &UseScope::LongTerm)
+                    .ok()
+                    .is_some_and(|rec| permit_rec(&rec))
+            })
+        };
+        let empty_allowed = std::collections::BTreeSet::new();
+
+        // 1. Unparseable non-empty source_id MUST fail closed
+        assert!(
+            !chat_bookmark_permitted(
+                &kb,
+                &sources,
+                &permit_rec,
+                &allow_tl,
+                Some("unparseable-source-key"),
+                None,
+                &empty_allowed,
+            ),
+            "unparseable source_id must fail closed"
+        );
+        // 2. Denied SourceRef source_id MUST fail closed
+        let deny_key = ref_deny.idempotency_key();
+        assert!(
+            !chat_bookmark_permitted(
+                &kb,
+                &sources,
+                &permit_rec,
+                &allow_tl,
+                Some(&deny_key),
+                None,
+                &empty_allowed,
+            ),
+            "policy-denied source_id must fail closed"
+        );
+        // 3. Bookmark on a deleted timeline entry (source_id=None) MUST fail closed
+        let del_tid = tl_deleted.to_string();
+        assert!(
+            !chat_bookmark_permitted(
+                &kb,
+                &sources,
+                &permit_rec,
+                &allow_tl,
+                None,
+                Some(&del_tid),
+                &empty_allowed,
+            ),
+            "bookmark on deleted timeline entry must fail closed"
+        );
+        // 4. Bookmark on an out-of-window policy-denied timeline entry MUST fail closed
+        let deny_tid = tl_denied.to_string();
+        assert!(
+            !chat_bookmark_permitted(
+                &kb,
+                &sources,
+                &permit_rec,
+                &allow_tl,
+                None,
+                Some(&deny_tid),
+                &empty_allowed,
+            ),
+            "bookmark on policy-denied out-of-window timeline entry must fail closed"
+        );
+        // 5. Bookmark on an unparseable/pending timeline_entry_id MUST fail closed
+        assert!(
+            !chat_bookmark_permitted(
+                &kb,
+                &sources,
+                &permit_rec,
+                &allow_tl,
+                None,
+                Some("mobile-bm-pending:12345"),
+                &empty_allowed,
+            ),
+            "unparseable pending timeline_entry_id must fail closed"
+        );
+        // 6. Bookmark on an older non-deleted permitted timeline entry remains allowed
+        let ok_tid = tl_old_ok.to_string();
+        assert!(
+            chat_bookmark_permitted(
+                &kb,
+                &sources,
+                &permit_rec,
+                &allow_tl,
+                None,
+                Some(&ok_tid),
+                &empty_allowed,
+            ),
+            "older non-deleted permitted timeline entry should remain accessible"
+        );
     }
 }

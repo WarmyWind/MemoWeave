@@ -894,9 +894,130 @@ pub struct VoiceBookmarkItem {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbDailyDigestStats {
+    pub timeline_count: usize,
+    pub active_node_count: usize,
+    pub open_commitment_count: usize,
+    pub voice_bookmark_count: usize,
+    #[serde(default)]
+    pub by_entry_type: std::collections::BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbDailyDigestTimelineItem {
+    pub id: EntityId,
+    pub entry_type: String,
+    pub title: String,
+    pub body_preview: String,
+    pub occurred_date: String,
+    pub occurred_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_status: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    pub work_date: String,
+    pub recency_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbDailyDigestNodeItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub work_date: String,
+    pub recency_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbDailyDigestCommitmentItem {
+    pub id: EntityId,
+    pub title: String,
+    pub occurred_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub todo_status: String,
+    pub overdue: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbDailyDigestView {
+    pub current_date: String,
+    pub date_from: String,
+    pub date_to: String,
+    pub days: u8,
+    pub stats: KbDailyDigestStats,
+    #[serde(default)]
+    pub timeline_entries: Vec<KbDailyDigestTimelineItem>,
+    #[serde(default)]
+    pub active_nodes: Vec<KbDailyDigestNodeItem>,
+    #[serde(default)]
+    pub open_commitments: Vec<KbDailyDigestCommitmentItem>,
+    #[serde(default)]
+    pub voice_bookmarks: Vec<VoiceBookmarkItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbCommitmentItem {
+    pub id: EntityId,
+    /// `"timeline_todo" | "work_task"`
+    pub source: String,
+    pub title: String,
+    pub body_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub person_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_original: Option<String>,
+    pub todo_status: String,
+    pub overdue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recency_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbOpenCommitmentsView {
+    pub current_date: String,
+    pub status_filter: String,
+    pub total_matched: usize,
+    pub overdue_count: usize,
+    #[serde(default)]
+    pub commitments: Vec<KbCommitmentItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbCommitmentCompletedView {
+    pub entry: KbTimelineEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<String>,
+    pub current_status: String,
+    pub undo_available: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::*;
 
     #[test]
     fn kb_update_node_input_distinguishes_missing_null_and_value_for_double_options() {
@@ -967,5 +1088,153 @@ mod tests {
         .unwrap();
         assert_eq!(tl_set.project_id, Some(Some("p2".to_owned())));
         assert_eq!(tl_set.todo_status, Some(Some("done".to_owned())));
+    }
+
+    #[test]
+    fn phase2_chat_insights_and_citation_fields_are_backward_compatible() {
+        let legacy_turn: SavedChatTurn = serde_json::from_str(
+            r#"{
+                "id": "t-1",
+                "question": "星桥进度如何？",
+                "answer": "已按计划推进。",
+                "citations": [{"id": "S1", "label": "纪要.md", "text": "摘要", "truncated": false}],
+                "state": "answered",
+                "created_at_ms": 1766620000000
+            }"#,
+        )
+        .expect("legacy SavedChatTurn must deserialize");
+        assert!(legacy_turn.cross_modal_evidence.is_empty());
+        assert!(legacy_turn.cross_modal_links.is_empty());
+        assert!(legacy_turn.decision_evolutions.is_empty());
+        assert!(legacy_turn.open_commitments.is_empty());
+        assert_eq!(legacy_turn.citations[0].modality, None);
+        assert!(legacy_turn.citations[0].correlation_reasons.is_empty());
+
+        let serialized = serde_json::to_value(&legacy_turn).unwrap();
+        assert!(serialized.get("cross_modal_evidence").is_none());
+        assert!(serialized.get("decision_evolutions").is_none());
+        assert!(serialized.get("open_commitments").is_none());
+
+        let enriched = SavedChatTurn {
+            cross_modal_evidence: vec![CrossModalEvidenceItem {
+                id: "ev-1".into(),
+                modality: "voice".into(),
+                title: "项目评审录音".into(),
+                excerpt: "改为 PostgreSQL".into(),
+                occurred_date: Some("2026-12-24".into()),
+                occurred_time: Some("14:30".into()),
+                occurred_ms: Some(1798093800000),
+                source_label: "会议录音".into(),
+                citation_tag: "[语音 · 2026-12-24 14:30]".into(),
+                linked_node_ids: vec!["proj-starbridge".into()],
+                correlation_reasons: vec!["同项目关联".into()],
+                relevance_score: 0.92,
+            }],
+            decision_evolutions: vec![DecisionEvolution {
+                subject: "星桥数据库".into(),
+                dimension: "方案选型".into(),
+                status: "superseded".into(),
+                previous: DecisionSnapshot {
+                    id: "d1".into(),
+                    title: "初版方案".into(),
+                    date: Some("2026-11-10".into()),
+                    modality: "document".into(),
+                    value: "MySQL".into(),
+                    excerpt: "原定 MySQL".into(),
+                },
+                latest: DecisionSnapshot {
+                    id: "d2".into(),
+                    title: "评审结论".into(),
+                    date: Some("2026-12-24".into()),
+                    modality: "voice".into(),
+                    value: "PostgreSQL".into(),
+                    excerpt: "改为 PostgreSQL".into(),
+                },
+                summary: "由 MySQL 调整为 PostgreSQL".into(),
+            }],
+            open_commitments: vec![OpenCommitment {
+                id: "c1".into(),
+                text: "周五前提交压测报告".into(),
+                owner: Some("林彻".into()),
+                due_hint: Some("周五前".into()),
+                subject: Some("星桥".into()),
+                source_id: "ev-1".into(),
+                source_label: "会议录音".into(),
+                modality: "voice".into(),
+                occurred_date: Some("2026-12-24".into()),
+                evidence_quote: "林彻周五前提交压测报告".into(),
+                confidence: 0.91,
+            }],
+            ..legacy_turn
+        };
+        let roundtrip: SavedChatTurn =
+            serde_json::from_value(serde_json::to_value(&enriched).unwrap()).unwrap();
+        assert_eq!(roundtrip.cross_modal_evidence.len(), 1);
+        assert_eq!(roundtrip.decision_evolutions[0].status, "superseded");
+        assert_eq!(roundtrip.open_commitments[0].owner.as_deref(), Some("林彻"));
+    }
+
+    #[test]
+    fn phase2_daily_digest_and_commitment_actions_validate_cleanly() {
+        let core = DisconnectedCore::new(None);
+        let mk_req = |action: DesktopAction| IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action,
+        };
+        let err = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(DesktopAction::KbGetDailyDigest {
+                date: None,
+                days: Some(9),
+                limit: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+
+        let err2 = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(DesktopAction::KbListOpenCommitments {
+                status: Some("invalid_state".into()),
+                query: None,
+                project_id: None,
+                date_from: None,
+                date_to: None,
+                limit: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err2.code, "invalid_request");
+
+        let err3 = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(DesktopAction::KbCompleteCommitment {
+                entry_id: EntityId::new(),
+                todo_status: "deleted".into(),
+                note: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err3.code, "invalid_request");
+
+        let ok_pass = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(DesktopAction::KbGetDailyDigest {
+                date: Some("2026-12-25".into()),
+                days: Some(3),
+                limit: Some(20),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(ok_pass.code, "core_not_ready");
     }
 }

@@ -1,5 +1,5 @@
 import { Fragment, memo } from 'react';
-import type { ChatCitation } from '../../bridge';
+import type { ChatCitation, OpenCommitment } from '../../bridge';
 import { AnswerInsightsStrip } from './AnswerInsightsStrip';
 import { BuiltinAnswer } from './BuiltinAnswer';
 import { astToText, readAnswerAst, StructuredAstAnswer } from './ChatAnswerView';
@@ -35,6 +35,9 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
   onToggleSources,
   onAdjust,
   onSelectFollowup,
+  completedCommitmentIds,
+  onCompleteCommitment,
+  onInspectSource,
   onModelSettings,
 }: {
   entry: ChatEntry;
@@ -52,6 +55,9 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
   onToggleSources: (messageId: string, citations: ChatCitation[], activeId?: string | null) => void;
   onAdjust: (entryId: string) => void;
   onSelectFollowup?: (prompt: string) => void;
+  completedCommitmentIds?: ReadonlySet<string>;
+  onCompleteCommitment?: (commitment: OpenCommitment) => Promise<void> | void;
+  onInspectSource?: (turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => void;
   onModelSettings?: () => void;
 }) {
   const answered = e.message.state === 'answered' && !e.stopping;
@@ -155,11 +161,20 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
                   question={e.question}
                   answer={copyText}
                   citations={visibleCitations}
+                  crossModalEvidence={e.message.cross_modal_evidence}
+                  crossModalLinks={e.message.cross_modal_links}
                   decisionEvolutions={e.message.decision_evolutions}
                   openCommitments={e.message.open_commitments}
+                  completedCommitmentIds={completedCommitmentIds}
                   showFollowups={isLatestTurn && !submitting && !hasPending}
                   disabled={submitting || hasPending}
                   onSelectFollowup={onSelectFollowup}
+                  onCompleteCommitment={onCompleteCommitment}
+                  onInspectSource={
+                    onInspectSource
+                      ? (sourceId, label) => onInspectSource(e.id, e.message.citations || visibleCitations, sourceId, label)
+                      : undefined
+                  }
                 />
               </>
             )}

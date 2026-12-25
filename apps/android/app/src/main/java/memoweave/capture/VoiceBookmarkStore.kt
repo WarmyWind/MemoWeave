@@ -13,6 +13,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
 import java.time.ZoneId
+import java.util.Locale
 import java.util.UUID
 
 enum class VoiceBookmarkCategory(
@@ -49,6 +50,24 @@ fun formatVoiceBookmarkCardTitle(bookmark: VoiceBookmark): String {
     }
 }
 
+/**
+ * Keeps default auto-generated labels (e.g. `"重点 · 01:23"`) in sync when the user switches
+ * bookmark category in `VoiceBookmarkDetailSheet`, while preserving any custom user-entered title.
+ */
+fun resolveBookmarkLabelOnCategorySwitch(
+    currentLabel: String,
+    previousCategory: VoiceBookmarkCategory,
+    nextCategory: VoiceBookmarkCategory,
+    offsetMs: Long,
+): String {
+    val offset = formatBookmarkOffset(offsetMs)
+    val trimmed = currentLabel.trim()
+    val isAutoDefault = trimmed.isEmpty() ||
+        trimmed == previousCategory.label ||
+        trimmed == "${previousCategory.label} · $offset"
+    return if (isAutoDefault) "${nextCategory.label} · $offset" else currentLabel
+}
+
 @Serializable
 data class VoiceBookmark(
     val id: String,
@@ -74,9 +93,9 @@ fun formatBookmarkOffset(offsetMs: Long): String {
     val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L
     return if (hours > 0L) {
-        "%d:%02d:%02d".format(hours, mins, secs)
+        String.format(Locale.ROOT, "%d:%02d:%02d", hours, mins, secs)
     } else {
-        "%02d:%02d".format(mins, secs)
+        String.format(Locale.ROOT, "%02d:%02d", mins, secs)
     }
 }
 
@@ -156,6 +175,30 @@ class VoiceBookmarkStore(
         if (key.isEmpty()) return emptyList()
         val zone = zoneId()
         return mutableState.value.filter { dayKeyOf(it.createdMs, zone) == key }
+    }
+
+    fun update(
+        id: String,
+        category: String,
+        label: String,
+        note: String,
+    ): VoiceBookmark? = synchronized(lock) {
+        val cur = mutableState.value
+        val existing = cur.firstOrNull { it.id == id } ?: return@synchronized null
+        val cat = VoiceBookmarkCategory.fromKey(category)
+        val cleanLabel = label.trim().take(MAX_LABEL_CHARS).ifEmpty {
+            "${cat.label} · ${formatBookmarkOffset(existing.offsetMs)}"
+        }
+        val cleanNote = note.trim().take(MAX_NOTE_CHARS)
+        val updatedBookmark = existing.copy(
+            category = cat.key,
+            label = cleanLabel,
+            note = cleanNote,
+        )
+        val next = cur.map { if (it.id == id) updatedBookmark else it }
+        mutableState.value = next
+        persistAtomic(next)
+        updatedBookmark
     }
 
     fun delete(id: String): Boolean = synchronized(lock) {
@@ -273,5 +316,27 @@ object VoiceBookmarkRepository {
         val mutation = memoweave.sync.MobileKbRepository.get(app).enqueueVoiceBookmark(bookmark)
         memoweave.sync.SyncCoordinator.mutateKb(app, mutation.id, mutation.op, mutation.payloadJson)
         return bookmark
+    }
+
+    /**
+     * Updates an existing voice bookmark locally and guarantees Desktop convergence:
+     * - If an offline `add_voice_bookmark` is still pending, updates its payload in-place
+     *   (preserving mutation ID & FIFO order) and triggers async sync.
+     * - If the bookmark was already synced to Desktop, re-enqueues an idempotent
+     *   `add_voice_bookmark` carrying the same `client_bookmark_id` so Desktop updates in place.
+     */
+    fun updateAndRefreshPending(
+        context: Context,
+        id: String,
+        category: String,
+        label: String,
+        note: String,
+    ): VoiceBookmark? {
+        val app = context.applicationContext
+        val updated = get(app).update(id = id, category = category, label = label, note = note)
+            ?: return null
+        val mutation = memoweave.sync.MobileKbRepository.get(app).upsertVoiceBookmarkMutation(updated)
+        memoweave.sync.SyncCoordinator.mutateKb(app, mutation.id, mutation.op, mutation.payloadJson)
+        return updated
     }
 }

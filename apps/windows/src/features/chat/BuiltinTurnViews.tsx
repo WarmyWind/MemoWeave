@@ -1,5 +1,5 @@
 import { Fragment, memo, Suspense } from 'react';
-import type { BuiltinSession, BuiltinTurn, ChatCitation, SavedChatSession, SavedChatTurn } from '../../bridge';
+import type { BuiltinSession, BuiltinTurn, ChatCitation, OpenCommitment, SavedChatSession, SavedChatTurn } from '../../bridge';
 import { AnswerInsightsStrip } from './AnswerInsightsStrip';
 import { AppControlCard } from './AppControlCard';
 import type { AppControlHost } from './appControlTypes';
@@ -31,6 +31,9 @@ export function BuiltinArchiveTurnArticle({
   onPreparationTask,
   onToggleSources,
   onRetryPrompt,
+  completedCommitmentIds,
+  onCompleteCommitment,
+  onInspectSource,
 }: {
   turn: SavedChatTurn;
   originBackend?: string | null;
@@ -42,6 +45,9 @@ export function BuiltinArchiveTurnArticle({
   onPreparationTask: (id: string) => void;
   onToggleSources: (turnId: string, list: ChatCitation[], activeId?: string | null) => void;
   onRetryPrompt?: (question: string, turnId?: string) => void;
+  completedCommitmentIds?: ReadonlySet<string>;
+  onCompleteCommitment?: (commitment: OpenCommitment) => Promise<void> | void;
+  onInspectSource?: (turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => void;
 }) {
   const localHydrated = hydrateSavedTurnToLocal(turn);
   const visibleCitations = filterVisibleCitations(turn.citations || []);
@@ -97,6 +103,23 @@ export function BuiltinArchiveTurnArticle({
                 onOpenSources={() => onToggleSources(turn.id, visibleCitations)}
                 metaLabel={[turn.model || fallbackModel || '内置助手', timeStr].filter(Boolean).join(' · ')}
               />
+              <AnswerInsightsStrip
+                question={turn.question}
+                answer={turn.answer}
+                citations={visibleCitations}
+                crossModalEvidence={turn.cross_modal_evidence}
+                crossModalLinks={turn.cross_modal_links}
+                decisionEvolutions={turn.decision_evolutions}
+                openCommitments={turn.open_commitments}
+                completedCommitmentIds={completedCommitmentIds}
+                showFollowups={false}
+                onCompleteCommitment={onCompleteCommitment}
+                onInspectSource={
+                  onInspectSource
+                    ? (sourceId, label) => onInspectSource(turn.id, turn.citations || visibleCitations, sourceId, label)
+                    : undefined
+                }
+              />
             </>
           )}
         </div>
@@ -115,6 +138,9 @@ export function BuiltinArchiveThread({
   onToggleSources,
   onRetryPrompt,
   onCloseArchive,
+  completedCommitmentIds,
+  onCompleteCommitment,
+  onInspectSource,
 }: {
   archive: SavedChatSession;
   active: boolean;
@@ -125,6 +151,9 @@ export function BuiltinArchiveThread({
   onToggleSources: (turnId: string, list: ChatCitation[], activeId?: string | null) => void;
   onRetryPrompt?: (question: string, turnId?: string) => void;
   onCloseArchive: () => void;
+  completedCommitmentIds?: ReadonlySet<string>;
+  onCompleteCommitment?: (commitment: OpenCommitment) => Promise<void> | void;
+  onInspectSource?: (turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => void;
 }) {
   return (
     <>
@@ -145,6 +174,9 @@ export function BuiltinArchiveThread({
           onPreparationTask={onPreparationTask}
           onToggleSources={onToggleSources}
           onRetryPrompt={onRetryPrompt}
+          completedCommitmentIds={completedCommitmentIds}
+          onCompleteCommitment={onCompleteCommitment}
+          onInspectSource={onInspectSource}
         />
       ))}
     </>
@@ -164,6 +196,9 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
   onSessionUpdated,
   onError,
   onToggleSources,
+  completedCommitmentIds,
+  onCompleteCommitment,
+  onInspectSource,
   onModelSettings,
 }: {
   session: BuiltinSession;
@@ -178,6 +213,9 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
   onSessionUpdated: (next: BuiltinSession) => void;
   onError: (msg: string) => void;
   onToggleSources: (turnId: string, list: ChatCitation[], activeId?: string | null) => void;
+  completedCommitmentIds?: ReadonlySet<string>;
+  onCompleteCommitment?: (commitment: OpenCommitment) => Promise<void> | void;
+  onInspectSource?: (turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => void;
   onModelSettings?: () => void;
 }) {
   const visibleCitations = filterVisibleCitations(turn.citations || []);
@@ -236,11 +274,20 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
                   question={turn.question}
                   answer={turn.answer}
                   citations={visibleCitations}
+                  crossModalEvidence={turn.cross_modal_evidence}
+                  crossModalLinks={turn.cross_modal_links}
                   decisionEvolutions={turn.decision_evolutions}
                   openCommitments={turn.open_commitments}
+                  completedCommitmentIds={completedCommitmentIds}
                   showFollowups={isLatestTurn && !sending && !session.busy}
                   disabled={sending || Boolean(session.busy)}
                   onSelectFollowup={onSendPrompt}
+                  onCompleteCommitment={onCompleteCommitment}
+                  onInspectSource={
+                    onInspectSource
+                      ? (sourceId, label) => onInspectSource(turn.id, turn.citations || visibleCitations, sourceId, label)
+                      : undefined
+                  }
                 />
               </>
             )}

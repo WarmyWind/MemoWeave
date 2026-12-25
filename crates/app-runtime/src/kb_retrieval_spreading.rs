@@ -7,8 +7,8 @@
 use crate::{
     kb_context::{MIN_VALID_WORK_MS, node_is_historical},
     kb_index::{
-        compute_node_vector, compute_query_vector, contains_ascii_word, cosine_similarity,
-        count_matching_synonym_groups, extract_distinctive_terms, extract_terms,
+        compute_node_vector, compute_query_vector, contains_ascii_word, contains_exact_phrase,
+        cosine_similarity, count_matching_synonym_groups, extract_distinctive_terms, extract_terms,
         match_synonym_groups,
     },
     kb_store::StoredKbEdge,
@@ -470,4 +470,182 @@ pub(crate) fn prioritize_edges(
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     scored.into_iter().take(max_edges).map(|(_, e)| e).collect()
+}
+
+/// Structured relational target intent extracted from explicit wh-questions (`"依赖什么"`,
+/// `"哪位负责人"`, `"通过哪个项目关联"`). Empty for bare entity lookups or direct fact queries.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RelationalQueryIntent {
+    pub target_relations: Vec<&'static str>,
+    pub target_kinds: Vec<&'static str>,
+    pub bridge_intent: bool,
+}
+
+pub(crate) fn detect_relational_query_intent(query: &str) -> RelationalQueryIntent {
+    let active = query
+        .rsplit_once("当前追问：")
+        .or_else(|| query.rsplit_once("当前追问:"))
+        .map(|(_, tail)| tail.trim())
+        .unwrap_or_else(|| query.trim());
+    let lc = active.to_lowercase();
+    const WH_CUES: &[&str] = &["什么", "哪位", "哪个", "哪些", "谁", "what", "which", "who"];
+    if !WH_CUES.iter().any(|w| lc.contains(w)) {
+        return RelationalQueryIntent::default();
+    }
+
+    let mut intent = RelationalQueryIntent::default();
+    const BRIDGE_CUES: &[&str] = &[
+        "通过哪个", "通过什么", "通过哪", "共同关联", "共同项目", "如何关联", "怎么关联",
+        "共同负责", "共同依赖", "connected through", "bridged by",
+    ];
+    if BRIDGE_CUES.iter().any(|c| lc.contains(c))
+        || (lc.contains("关联") && (lc.contains("通过") || lc.contains("之间")))
+    {
+        intent.bridge_intent = true;
+        if ["项目", "工程", "系统", "计划"].iter().any(|k| lc.contains(k)) {
+            intent.target_kinds.push("project");
+        } else if ["负责人", "谁", "哪位", "工程师", "同学"].iter().any(|k| lc.contains(k)) {
+            intent.target_kinds.push("person");
+        } else if ["基础设施", "底层", "集群", "专线", "平台"].iter().any(|k| lc.contains(k)) {
+            intent.target_kinds.push("topic");
+        }
+    }
+
+    const DEPENDS_CUES: &[&str] = &[
+        "依赖什么", "依赖哪", "底层基础设施", "依赖的基础设施", "依赖的底层",
+        "什么基础设施", "什么多活", "什么集群", "depends on what", "what infrastructure",
+    ];
+    if DEPENDS_CUES.iter().any(|c| lc.contains(c)) {
+        intent.target_relations.push("depends_on");
+        for k in ["topic", "project"] {
+            if !intent.target_kinds.contains(&k) {
+                intent.target_kinds.push(k);
+            }
+        }
+    }
+
+    const OWNER_CUES: &[&str] = &[
+        "哪位负责人", "谁负责", "谁主导", "负责人是谁", "由谁负责", "由谁主导",
+        "由哪位", "关联哪位负责人", "关联谁", "who owns", "who leads",
+    ];
+    if !intent.target_relations.contains(&"depends_on") && OWNER_CUES.iter().any(|c| lc.contains(c))
+    {
+        intent.target_relations.push("owner");
+        if !intent.target_kinds.contains(&"person") {
+            intent.target_kinds.push("person");
+        }
+    }
+
+    intent
+}
+
+/// Computes principled Rank-1 promotion scores for grounded relational/bridge answer nodes when
+/// the user explicitly asks a wh-relational question (e.g. `"X依赖什么基础设施？"`,
+/// `"X关联哪位负责人？"`, `"A和B通过哪个核心项目关联？"`). Strictly excludes explicitly named
+/// anchor entities already mentioned verbatim in the query and is a no-op on non-relational queries.
+pub(crate) fn compute_relational_target_promotions(
+    query: &str,
+    visited: &BTreeMap<String, usize>,
+    edges: &[StoredKbEdge],
+    nodes: &BTreeMap<String, SpreadingNodeView<'_>>,
+    spreading: &SpreadingOutput,
+) -> BTreeMap<String, f64> {
+    let intent = detect_relational_query_intent(query);
+    if !intent.bridge_intent && intent.target_relations.is_empty() {
+        return BTreeMap::new();
+    }
+    let q_lc = query.trim().to_lowercase();
+    let is_named_anchor = |n: &SpreadingNodeView<'_>| -> bool {
+        let t_lc = n.title.trim().to_lowercase();
+        if t_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc, &t_lc) {
+            return true;
+        }
+        n.aliases.iter().any(|al| {
+            let al_lc = al.trim().to_lowercase();
+            al_lc.chars().count() >= 2 && contains_exact_phrase(&q_lc, &al_lc)
+        })
+    };
+
+    let mut scores: BTreeMap<String, f64> = BTreeMap::new();
+
+    // 1. Multi-seed bridge answer promotion (`"A 和 B 通过哪个核心项目关联？"`)
+    if intent.bridge_intent {
+        for id in &spreading.bridge_nodes {
+            if !visited.contains_key(id) {
+                continue;
+            }
+            let Some(nv) = nodes.get(id) else {
+                continue;
+            };
+            if is_named_anchor(nv) {
+                continue;
+            }
+            let kind_ok =
+                intent.target_kinds.is_empty() || intent.target_kinds.contains(&nv.kind);
+            if !kind_ok {
+                continue;
+            }
+            let act = spreading.activation.get(id).copied().unwrap_or(0.0);
+            let aff = spreading.neighbor_query_affinity.get(id).copied().unwrap_or(0.0);
+            let sc = 2.0 + act + aff * 0.5;
+            scores
+                .entry(id.clone())
+                .and_modify(|old| *old = old.max(sc))
+                .or_insert(sc);
+        }
+    }
+
+    // 2. Typed relation-hop endpoint promotion (`depends_on` target / `owner` person)
+    if !intent.target_relations.is_empty() {
+        for e in edges {
+            if e.deleted || !visited.contains_key(&e.from_id) || !visited.contains_key(&e.to_id) {
+                continue;
+            }
+            let rel = e.relation.trim().to_ascii_lowercase();
+            if intent.target_relations.contains(&"depends_on") && rel == "depends_on" {
+                let target_id = &e.to_id;
+                if let Some(nv) = nodes.get(target_id)
+                    && !is_named_anchor(nv)
+                    && nv.kind != "person"
+                    && (intent.target_kinds.is_empty() || intent.target_kinds.contains(&nv.kind))
+                {
+                    let act = spreading.activation.get(target_id).copied().unwrap_or(0.0);
+                    let aff = spreading
+                        .neighbor_query_affinity
+                        .get(target_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let sc = 1.6 + act + aff * 0.8;
+                    scores
+                        .entry(target_id.clone())
+                        .and_modify(|old| *old = old.max(sc))
+                        .or_insert(sc);
+                }
+            }
+            if intent.target_relations.contains(&"owner")
+                && matches!(rel.as_str(), "owner" | "assigned_to" | "lead")
+            {
+                for cand_id in [&e.from_id, &e.to_id] {
+                    if let Some(nv) = nodes.get(cand_id)
+                        && nv.kind == "person"
+                        && !is_named_anchor(nv)
+                    {
+                        let act = spreading.activation.get(cand_id).copied().unwrap_or(0.0);
+                        let aff = spreading
+                            .neighbor_query_affinity
+                            .get(cand_id)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let sc = 1.6 + act + aff * 0.8;
+                        scores
+                            .entry(cand_id.clone())
+                            .and_modify(|old| *old = old.max(sc))
+                            .or_insert(sc);
+                    }
+                }
+            }
+        }
+    }
+
+    scores
 }

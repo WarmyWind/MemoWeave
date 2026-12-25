@@ -234,10 +234,11 @@ impl ScreenSink {
         if text_dup && (!capture_images || !visual_delta) {
             return;
         }
-        let session_key = format!("{}::{}", proc_name.to_ascii_lowercase(), win_title);
+        let work_ctx =
+            memoweave_capture_screen_windows::episode::normalize_work_context(proc_name, win_title);
         let save_text = if text_dup { "" } else { &full_text };
-        let Some(event_id) = coalescer.record_screen_frame(
-            &session_key,
+        let Some(event_id) = coalescer.record_screen_frame_with_context(
+            &work_ctx.canonical_key,
             &identity.label,
             win_title,
             save_text,
@@ -245,6 +246,7 @@ impl ScreenSink {
             Some(current.source.clone()),
             anchor_ms,
             capture_images && visual_delta,
+            Some(&work_ctx),
         ) else {
             return;
         };

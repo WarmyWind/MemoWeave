@@ -1892,6 +1892,44 @@ impl DesktopCore for DesktopRoot {
                     new_project_title.as_deref(),
                 );
             }
+            DesktopAction::KbGetDailyDigest { date, days, limit } => {
+                return crate::app_control_tools_kb::kb_get_daily_digest_ipc(
+                    self,
+                    date.as_deref(),
+                    *days,
+                    *limit,
+                );
+            }
+            DesktopAction::KbListOpenCommitments {
+                status,
+                query,
+                project_id,
+                date_from,
+                date_to,
+                limit,
+            } => {
+                return crate::app_control_tools_kb::kb_list_open_commitments_ipc(
+                    self,
+                    status.as_deref(),
+                    query.as_deref(),
+                    project_id.as_deref(),
+                    date_from.as_deref(),
+                    date_to.as_deref(),
+                    *limit,
+                );
+            }
+            DesktopAction::KbCompleteCommitment {
+                entry_id,
+                todo_status,
+                note,
+            } => {
+                return crate::app_control_tools_kb::kb_complete_commitment_ipc(
+                    self,
+                    *entry_id,
+                    todo_status,
+                    note.as_deref(),
+                );
+            }
             _ => {}
         }
         if matches!(request.action, DesktopAction::GetStatus {}) {

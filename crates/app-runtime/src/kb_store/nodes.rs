@@ -76,27 +76,60 @@ impl KbStore {
         };
         self.reader
             .query(|db| {
-                db.query_map(sql, [], |r| {
-                    Ok(StoredKbNode {
-                        id: r.get(0)?,
-                        kind: r.get(1)?,
-                        title: r.get(2)?,
-                        summary: r.get(3)?,
-                        tags: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-                        aliases: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
-                        project_id: r.get(6)?,
-                        role: r.get(7)?,
-                        identity: r.get(8)?,
-                        verified: r.get::<_, i32>(9)? != 0,
-                        origin: r.get(10)?,
-                        evidence_ids: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
-                        created_ms: r.get(12)?,
-                        updated_ms: r.get(13)?,
-                        deleted: r.get::<_, i32>(14)? != 0,
-                    })
-                })
+                db.query_map(sql, [], Self::map_node_row)
             })
             .map_err(|_| kb_err())
+    }
+
+    /// Indexed query using `kbg_nodes_kind_active_idx` (`WHERE deleted=0 AND kind=?1 ORDER BY updated_ms DESC LIMIT ?2`)
+    /// so project/person lookups never scan document/fact/topic rows.
+    pub fn list_active_nodes_by_kind(
+        &self,
+        kinds: &[&str],
+        limit_per_kind: usize,
+    ) -> Result<Vec<StoredKbNode>, UiError> {
+        if kinds.is_empty() || limit_per_kind == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = limit_per_kind.min(i64::MAX as usize) as i64;
+        self.reader
+            .query(|db| {
+                let mut out = Vec::new();
+                for &kind in kinds {
+                    let rows = db.query_map(
+                        "SELECT id,kind,title,summary,tags_json,aliases_json,project_id,role,identity,verified,origin,evidence_json,created_ms,updated_ms,deleted
+                         FROM kbg_nodes
+                         WHERE deleted=0 AND kind=?1
+                         ORDER BY updated_ms DESC
+                         LIMIT ?2",
+                        rusqlite::params![kind, lim],
+                        Self::map_node_row,
+                    )?;
+                    out.extend(rows);
+                }
+                Ok(out)
+            })
+            .map_err(|_| kb_err())
+    }
+
+    fn map_node_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredKbNode> {
+        Ok(StoredKbNode {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            title: r.get(2)?,
+            summary: r.get(3)?,
+            tags: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+            aliases: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+            project_id: r.get(6)?,
+            role: r.get(7)?,
+            identity: r.get(8)?,
+            verified: r.get::<_, i32>(9)? != 0,
+            origin: r.get(10)?,
+            evidence_ids: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+            created_ms: r.get(12)?,
+            updated_ms: r.get(13)?,
+            deleted: r.get::<_, i32>(14)? != 0,
+        })
     }
 
     pub fn upsert_override(&self, ov: &StoredNodeOverride) -> Result<(), UiError> {

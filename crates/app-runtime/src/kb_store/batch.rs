@@ -173,7 +173,8 @@ impl KbStore {
         Ok(())
     }
 
-    /// Upserts timeline entries in bounded transactional chunks.
+    /// Upserts timeline entries in bounded transactional chunks, preserving existing row IDs
+    /// and `created_ms` when a non-null `dedupe_key` already exists (idempotent re-sync).
     pub fn upsert_timeline_entries_batch(
         &self,
         entries: &[StoredTimelineEntry],
@@ -193,12 +194,25 @@ impl KbStore {
                         1 => serde_json::to_string(&all_refs[0]).ok(),
                         _ => serde_json::to_string(&all_refs).ok(),
                     };
+                    let mut effective_id = entry.id.to_string();
+                    let mut effective_created = entry.created_ms;
+                    if let Some(ref dk) = entry.dedupe_key {
+                        let existing: Vec<(String, i64)> = tx.query_map(
+                            "SELECT id, created_ms FROM kbg_timeline_entries WHERE dedupe_key=?1 LIMIT 1",
+                            rusqlite::params![dk],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        if let Some((eid, c_ms)) = existing.into_iter().next() {
+                            effective_id = eid;
+                            effective_created = c_ms;
+                        }
+                    }
                     tx.execute(
                         "INSERT INTO kbg_timeline_entries(id,entry_type,source_type,title,body,occurred_date,occurred_time,occurred_ms,tags_json,project_id,person_ids_json,todo_status,source_ref_json,source_label,dedupe_key,created_ms,updated_ms,deleted)
                          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                          ON CONFLICT(id) DO UPDATE SET entry_type=excluded.entry_type,source_type=excluded.source_type,title=excluded.title,body=excluded.body,occurred_date=excluded.occurred_date,occurred_time=excluded.occurred_time,occurred_ms=excluded.occurred_ms,tags_json=excluded.tags_json,project_id=excluded.project_id,person_ids_json=excluded.person_ids_json,todo_status=excluded.todo_status,source_ref_json=excluded.source_ref_json,source_label=excluded.source_label,updated_ms=excluded.updated_ms,deleted=excluded.deleted",
                         rusqlite::params![
-                            entry.id.to_string(),
+                            effective_id,
                             entry.entry_type,
                             entry.source_type,
                             entry.title,
@@ -213,7 +227,7 @@ impl KbStore {
                             source_ref_json,
                             entry.source_label,
                             entry.dedupe_key,
-                            entry.created_ms,
+                            effective_created,
                             entry.updated_ms,
                             i32::from(entry.deleted),
                         ],
@@ -228,6 +242,40 @@ impl KbStore {
             }
         }
         Ok(())
+    }
+
+    /// Soft-deletes timeline entries matched by `dedupe_key` (via `kbg_timeline_dedupe_idx`)
+    /// in bounded transactional chunks.
+    pub fn soft_delete_timeline_entries_by_dedupe_keys_batch(
+        &self,
+        dedupe_keys: &[String],
+        ts: i64,
+        background: bool,
+    ) -> Result<u32, UiError> {
+        if dedupe_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted_total = 0u32;
+        for chunk in dedupe_keys.chunks(KB_BATCH_CHUNK_SIZE) {
+            let mut chunk_deleted = 0u32;
+            let apply = |tx: &memoweave_storage::TxContext<'_>| -> memoweave_storage::Result<serde_json::Value> {
+                for dk in chunk {
+                    let changed = tx.execute(
+                        "UPDATE kbg_timeline_entries SET deleted=1, updated_ms=?2 WHERE dedupe_key=?1 AND deleted=0",
+                        rusqlite::params![dk, ts],
+                    )?;
+                    chunk_deleted += changed as u32;
+                }
+                Ok(serde_json::json!({"deleted_timeline": chunk_deleted}))
+            };
+            if background {
+                self.commit_background("soft_delete_timeline_dedupe_batch", &chunk, apply)?;
+            } else {
+                self.commit("soft_delete_timeline_dedupe_batch", &chunk, apply)?;
+            }
+            deleted_total += chunk_deleted;
+        }
+        Ok(deleted_total)
     }
 
     /// Soft-deletes a batch of KB nodes (and removes their FTS/vector index rows)

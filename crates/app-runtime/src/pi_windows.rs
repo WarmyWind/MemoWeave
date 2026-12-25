@@ -494,6 +494,12 @@ impl PiWindows {
             text,
             truncated,
             source_kind: Some("screen".into()),
+            modality: Some("screen".into()),
+            occurred_date: None,
+            occurred_time: None,
+            occurred_at: None,
+            citation_tag: Some("[屏幕 · 本次窗口观察]".into()),
+            correlation_reasons: vec![],
         };
         let mut state = self.state.lock().map_err(|_| ToolError::Unavailable)?;
         if state

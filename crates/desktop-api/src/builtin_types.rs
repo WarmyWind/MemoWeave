@@ -40,6 +40,14 @@ pub struct SavedChatTurn {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_evidence: Vec<CrossModalEvidenceItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_links: Vec<CrossModalLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_evolutions: Vec<DecisionEvolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_commitments: Vec<OpenCommitment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +122,14 @@ pub struct BuiltinTurn {
     pub answer: String,
     pub state: String,
     pub citations: Vec<ChatCitation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_evidence: Vec<CrossModalEvidenceItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_links: Vec<CrossModalLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_evolutions: Vec<DecisionEvolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_commitments: Vec<OpenCommitment>,
     pub tool_calls: u32,
     #[serde(default)]
     pub model_requests: u32,

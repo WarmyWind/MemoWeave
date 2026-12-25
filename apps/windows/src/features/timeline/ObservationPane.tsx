@@ -1,5 +1,5 @@
-import {useEffect,useRef,useState} from 'react';
-import {ChevronRight,Mic} from 'lucide-react';
+import {useEffect,useMemo,useRef,useState} from 'react';
+import {ChevronRight,Mic,Search,X} from 'lucide-react';
 import {request,type ObservationList,type ObservationDetail} from '../../bridge';
 import '../tasks/tasks.css';
 import './timeline-kb.css';
@@ -20,6 +20,7 @@ export function ObservationPane({connected,refreshRevision=0,initialEpisode=null
  const detailRegion=useRef<HTMLElement|null>(null);
  const [controlEpisode,setControlEpisode]=useState(initialEpisode);
  const [page,setPage]=useState<ObservationList|null>(null),[detail,setDetail]=useState<ObservationDetail|null>(null),[after,setAfter]=useState<string|null>(null),[refresh,setRefresh]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const [filterText,setFilterText]=useState('');
  const [previews,setPreviews]=useState<Record<string,string>>({});
  const fetchedPreviewsRef=useRef<Set<string>>(new Set());
  const generation=useRef(0),selected=useRef<string|null>(null);
@@ -44,9 +45,21 @@ export function ObservationPane({connected,refreshRevision=0,initialEpisode=null
  },[connected,page]);
  useEffect(()=>{if(detail)detailRegion.current?.scrollIntoView({block:'start'})},[detail?.episode]);
  async function open(id:string){if(busy)return;const current=generation.current;selected.current=id;setControlEpisode(id);setDetail(null);setBusy(true);setError('');try{const value=await request({kind:'read_work_observation',episode:id});if(current===generation.current&&selected.current===id&&value.kind==='work_observation_detail'){setDetail(value);const text=formatExcerptPreview(value);if(text)setPreviews(prev=>prev[id]===text?prev:{...prev,[id]:text})}}catch(e){if(current===generation.current)setError((e as Error).message)}finally{if(current===generation.current)setBusy(false)}}
- return <section className="task-queue observation-pane" aria-labelledby="observations-title"><div className="task-heading"><h2 id="observations-title">原话与窗口记录</h2></div><p className="muted">汇总来自本机音频、工作窗口与手机同步的原始文字片段，便于逐条核对发言人与来源依据。</p>
-  {error&&<p className="settings-error" role="alert">{error}</p>}{!connected&&<p className="muted">开启工作记忆后可读取已采集的原始片段。</p>}{page&&!page.items.length&&<div className="reading-empty" style={{margin:'32px auto'}}><div className="reading-empty-icon"><Mic size={20} strokeWidth={1.65} aria-hidden="true"/></div><h2>暂无语音转录或窗口观察片段</h2><p>开启本机音频、工作窗口或手机同步后，采集到的原始文字片段将按时间汇总于此。</p>{onOpenCaptureSettings&&<div className="reading-empty-actions"><button type="button" onClick={onOpenCaptureSettings}>前往采集设置</button></div>}</div>}
-  <ul className="obs-card-list">{page?.items.map(item=>{
+ const filteredItems=useMemo(()=>{
+  const items=page?.items??[];
+  const q=filterText.trim().toLowerCase();
+  if(!q)return items;
+  return items.filter(item=>{
+   const excerpt=(previews[item.id]||'').toLowerCase();
+   return item.label.toLowerCase().includes(q)||excerpt.includes(q)||item.time_label.toLowerCase().includes(q);
+  });
+ },[page?.items,filterText,previews]);
+ return <section className="task-queue observation-pane" aria-labelledby="observations-title"><div className="task-heading"><div><h2 id="observations-title">原话与窗口记录</h2><p className="task-subtitle">汇总来自本机音频、工作窗口与手机同步的原始文字片段，便于逐条核对发言人与来源依据。</p></div>{page&&page.items.length>0&&<div className="tl-inline-search obs-filter-box"><Search size={13} strokeWidth={1.85} style={{color:'var(--muted)',flexShrink:0}} aria-hidden="true"/><input type="search" aria-label="筛选原话或窗口片段" placeholder="筛选片段标题或原话…" value={filterText} onChange={e=>setFilterText(e.target.value)} onKeyDown={e=>{if(e.key==='Escape'&&filterText&&!e.nativeEvent.isComposing&&e.keyCode!==229){e.preventDefault();e.stopPropagation();setFilterText('')}}}/>{filterText&&<button type="button" aria-label="清空片段筛选" onClick={()=>setFilterText('')}><X size={12} strokeWidth={2} aria-hidden="true"/></button>}</div>}</div>
+  {error&&<p className="task-error-banner" role="alert">{error}</p>}{!connected&&<p className="muted">开启工作记忆后可读取已采集的原始片段。</p>}
+  {connected&&!page&&!error&&<div className="task-skeleton-list" data-testid="obs-loading-skeleton" role="status" aria-busy="true" aria-label="正在读取原始片段"><div className="task-skeleton-card is-short"/><div className="task-skeleton-card is-short"/><div className="task-skeleton-card is-short"/></div>}
+  {page&&!page.items.length&&<div className="reading-empty" style={{margin:'32px auto'}}><div className="reading-empty-icon"><Mic size={20} strokeWidth={1.65} aria-hidden="true"/></div><h2>暂无语音转录或窗口观察片段</h2><p>开启本机音频、工作窗口或手机同步后，采集到的原始文字片段将按时间汇总于此。</p>{onOpenCaptureSettings&&<div className="reading-empty-actions"><button type="button" className="btn-primary" onClick={onOpenCaptureSettings}>前往采集设置</button></div>}</div>}
+  {page&&page.items.length>0&&filteredItems.length===0&&<div className="task-empty-card"><Search size={18} strokeWidth={1.7} aria-hidden="true"/><strong>当前筛选下暂无匹配片段</strong><button type="button" className="btn-secondary" onClick={()=>setFilterText('')}>清空筛选</button></div>}
+  <ul className="obs-card-list">{filteredItems.map(item=>{
    const active=detail?.episode===item.id;
    const excerpt=previews[item.id];
    return <li key={item.id}>

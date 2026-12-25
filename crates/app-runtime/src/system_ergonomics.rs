@@ -4,7 +4,10 @@ use crate::{
     desktop_root::DesktopRoot,
     kb_store::{KbStore, now_ms},
 };
-use memoweave_desktop::{PostMeetingSummary, SystemErgonomicsSettings, UiError, WindowCloseBehavior, error};
+use memoweave_desktop::{
+    PostMeetingSummary, SystemErgonomicsSettings, UiError, VoiceBookmarkItem, WindowCloseBehavior,
+    error,
+};
 use memoweave_domain::RunId;
 use memoweave_storage::rusqlite;
 use std::{
@@ -13,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub const DEFAULT_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -436,6 +439,46 @@ impl SystemErgonomicsStore {
     }
 }
 
+const MAX_MEETING_UTTERANCES: usize = 600;
+const PRESERVE_MEETING_OPENING_LINES: usize = 30;
+const LATE_REMOTE_TAIL_GRACE_MS: i64 = 45_000;
+
+const MEETING_KEY_POINT_CUES: &[&str] = &[
+    "决定", "结论", "确认", "待办", "安排", "截止", "周", "点", "负责", "发布", "风险", "验收", "同步",
+];
+const MEETING_ACTION_CUES: &[&str] = &[
+    "待办", "负责", "前确认", "需要", "计划", "跟进", "前完成", "安排", "截止", "提交", "推进", "核对",
+];
+
+fn has_salient_meeting_cue(text: &str) -> bool {
+    MEETING_KEY_POINT_CUES.iter().any(|c| text.contains(c))
+        || MEETING_ACTION_CUES.iter().any(|c| text.contains(c))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingUtterance {
+    pub ts_ms: i64,
+    pub speaker: String,
+    pub text: String,
+}
+
+pub(crate) struct FinalizedMeetingTail {
+    ended_at_ms: i64,
+    summary_id: Option<String>,
+    profile: Option<Arc<crate::profile::LocalProfile>>,
+    pending_late: Vec<MeetingUtterance>,
+}
+
+impl std::fmt::Debug for FinalizedMeetingTail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FinalizedMeetingTail")
+            .field("ended_at_ms", &self.ended_at_ms)
+            .field("summary_id", &self.summary_id)
+            .field("pending_late_len", &self.pending_late.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FinishedMeetingSession {
     pub meeting_app: String,
@@ -444,11 +487,14 @@ pub struct FinishedMeetingSession {
     pub segment_count: u32,
     pub speakers: Vec<String>,
     pub utterances: Vec<String>,
+    pub detailed_utterances: Vec<MeetingUtterance>,
+    pub(crate) tail_hook: Option<Arc<Mutex<Option<FinalizedMeetingTail>>>>,
 }
 
 #[derive(Default)]
 pub struct MeetingSessionRecorder {
     active: Mutex<Option<ActiveMeeting>>,
+    finalized_tail: Arc<Mutex<Option<FinalizedMeetingTail>>>,
 }
 
 struct ActiveMeeting {
@@ -456,11 +502,14 @@ struct ActiveMeeting {
     started_at_ms: i64,
     segment_count: u32,
     speakers: BTreeSet<String>,
-    utterances: Vec<String>,
+    utterances: Vec<MeetingUtterance>,
 }
 
 impl MeetingSessionRecorder {
     pub fn on_meeting_active(&self, meeting_app: &str, now: i64) {
+        if let Ok(mut tail) = self.finalized_tail.lock() {
+            *tail = None;
+        }
         if let Ok(mut g) = self.active.lock() {
             if g.is_none() {
                 *g = Some(ActiveMeeting {
@@ -475,21 +524,82 @@ impl MeetingSessionRecorder {
     }
 
     pub fn record_segment(&self, speaker: &str, text: &str) {
+        self.record_segment_at(speaker, text, now_ms());
+    }
+
+    pub fn record_segment_at(&self, speaker: &str, text: &str, ts_ms: i64) {
         let clean = text.trim();
         if clean.is_empty() {
             return;
         }
+        let spk = speaker.trim();
+        let mut recorded_active = false;
         if let Ok(mut g) = self.active.lock()
             && let Some(act) = g.as_mut()
         {
+            recorded_active = true;
             act.segment_count = act.segment_count.saturating_add(1);
-            let spk = speaker.trim();
             if !spk.is_empty() {
                 act.speakers.insert(spk.to_owned());
             }
-            if act.utterances.len() < 200 {
-                act.utterances.push(clean.to_owned());
+            let item = MeetingUtterance {
+                ts_ms,
+                speaker: spk.to_owned(),
+                text: clean.to_owned(),
+            };
+            if act.utterances.len() < MAX_MEETING_UTTERANCES {
+                act.utterances.push(item);
+            } else {
+                // Salient-preserving eviction: keep opening lines & decision/action cues across
+                // long (>40 min) meetings by evicting the oldest non-salient middle line.
+                let evict_idx = act
+                    .utterances
+                    .iter()
+                    .enumerate()
+                    .skip(PRESERVE_MEETING_OPENING_LINES)
+                    .find(|(_, u)| !has_salient_meeting_cue(&u.text))
+                    .map(|(i, _)| i);
+                if let Some(idx) = evict_idx {
+                    act.utterances.remove(idx);
+                    act.utterances.push(item);
+                } else if has_salient_meeting_cue(&item.text)
+                    && act.utterances.len() > PRESERVE_MEETING_OPENING_LINES
+                {
+                    act.utterances.remove(PRESERVE_MEETING_OPENING_LINES);
+                    act.utterances.push(item);
+                }
             }
+        }
+        if recorded_active {
+            return;
+        }
+        // Late graceful-tail utterance arriving after `on_meeting_ended()`: buffer if summary is
+        // not yet inserted, or weave directly into the persisted `PostMeetingSummary` within 45s.
+        let late_target = if let Ok(mut tail_guard) = self.finalized_tail.lock()
+            && let Some(tail) = tail_guard.as_mut()
+            && ts_ms.saturating_sub(tail.ended_at_ms) <= LATE_REMOTE_TAIL_GRACE_MS
+        {
+            if let (Some(summary_id), Some(profile)) =
+                (tail.summary_id.clone(), tail.profile.clone())
+            {
+                Some((summary_id, profile))
+            } else {
+                if tail.pending_late.len() < 32 {
+                    tail.pending_late.push(MeetingUtterance {
+                        ts_ms,
+                        speaker: spk.to_owned(),
+                        text: clean.to_owned(),
+                    });
+                }
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((summary_id, profile)) = late_target
+            && let Ok(kb) = KbStore::new(profile)
+        {
+            let _ = kb.append_late_meeting_tail_segment(&summary_id, spk, clean);
         }
     }
 
@@ -498,19 +608,30 @@ impl MeetingSessionRecorder {
         if act.segment_count == 0 {
             return None;
         }
+        let ended = ended_at_ms.max(act.started_at_ms);
+        if let Ok(mut tail) = self.finalized_tail.lock() {
+            *tail = Some(FinalizedMeetingTail {
+                ended_at_ms: ended,
+                summary_id: None,
+                profile: None,
+                pending_late: Vec::new(),
+            });
+        }
+        let utterances: Vec<String> = act.utterances.iter().map(|u| u.text.clone()).collect();
         Some(FinishedMeetingSession {
             meeting_app: act.meeting_app,
             started_at_ms: act.started_at_ms,
-            ended_at_ms: ended_at_ms.max(act.started_at_ms),
+            ended_at_ms: ended,
             segment_count: act.segment_count,
             speakers: act.speakers.into_iter().collect(),
-            utterances: act.utterances,
+            utterances,
+            detailed_utterances: act.utterances,
+            tail_hook: Some(self.finalized_tail.clone()),
         })
     }
 }
 
 pub fn extract_deterministic_action_items(lines: &[String]) -> Vec<String> {
-    let cues = ["待办", "负责", "前确认", "需要", "计划", "跟进", "前完成", "安排", "截止", "提交", "推进", "核对"];
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in lines {
@@ -518,7 +639,7 @@ pub fn extract_deterministic_action_items(lines: &[String]) -> Vec<String> {
         if trimmed.chars().count() < 4 {
             continue;
         }
-        if cues.iter().any(|c| trimmed.contains(c)) {
+        if MEETING_ACTION_CUES.iter().any(|c| trimmed.contains(c)) {
             let clipped: String = trimmed.chars().take(120).collect();
             if seen.insert(clipped.to_lowercase()) {
                 out.push(clipped);
@@ -531,9 +652,30 @@ pub fn extract_deterministic_action_items(lines: &[String]) -> Vec<String> {
     out
 }
 
-pub fn build_post_meeting_summary(session: &FinishedMeetingSession, created_at_ms: i64) -> PostMeetingSummary {
+pub fn build_post_meeting_summary(
+    session: &FinishedMeetingSession,
+    created_at_ms: i64,
+) -> PostMeetingSummary {
+    build_post_meeting_summary_with_bookmarks(session, &[], created_at_ms)
+}
+
+fn format_bookmark_recap_line(prefix: &str, bm: &VoiceBookmarkItem) -> String {
+    let label = bm.label.trim();
+    let note = bm.note.trim();
+    let combined = if note.is_empty() {
+        format!("{prefix}{label}")
+    } else {
+        format!("{prefix}{label}（{note}）")
+    };
+    combined.chars().take(120).collect()
+}
+
+pub fn build_post_meeting_summary_with_bookmarks(
+    session: &FinishedMeetingSession,
+    bookmarks: &[VoiceBookmarkItem],
+    created_at_ms: i64,
+) -> PostMeetingSummary {
     let duration_sec = ((session.ended_at_ms - session.started_at_ms).max(0) / 1000) as u64;
-    let cues = ["决定", "结论", "确认", "待办", "安排", "截止", "周", "点", "负责", "发布", "风险", "验收", "同步"];
     let mut ranked: Vec<(usize, usize, String)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (idx, raw) in session.utterances.iter().enumerate() {
@@ -546,15 +688,76 @@ pub fn build_post_meeting_summary(session: &FinishedMeetingSession, created_at_m
         if !seen.insert(norm) {
             continue;
         }
-        let cue_hits = cues.iter().filter(|&&c| clipped.contains(c)).count();
+        let cue_hits = MEETING_KEY_POINT_CUES
+            .iter()
+            .filter(|&&c| clipped.contains(c))
+            .count();
         let score = cue_hits * 10 + (clipped.chars().count().min(60) / 10);
         ranked.push((score, idx, clipped));
     }
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut top: Vec<(usize, String)> = ranked.into_iter().take(5).map(|(_, i, s)| (i, s)).collect();
+    let mut top: Vec<(usize, String)> = ranked
+        .into_iter()
+        .take(5)
+        .map(|(_, i, s)| (i, s))
+        .collect();
     top.sort_by_key(|(i, _)| *i);
-    let key_points: Vec<String> = top.into_iter().map(|(_, s)| s).collect();
-    let action_items = extract_deterministic_action_items(&session.utterances);
+
+    let mut key_points: Vec<String> = Vec::new();
+    let mut seen_kp: BTreeSet<String> = BTreeSet::new();
+    let mut action_items: Vec<String> = Vec::new();
+    let mut seen_ai: BTreeSet<String> = BTreeSet::new();
+
+    // Weave user-dropped voice bookmarks from the meeting span with highest priority.
+    for bm in bookmarks {
+        if bm.label.trim().is_empty() {
+            continue;
+        }
+        match bm.category.trim().to_ascii_lowercase().as_str() {
+            "action" | "todo" => {
+                let line = format_bookmark_recap_line("【书签待办】", bm);
+                if action_items.len() < 10 && seen_ai.insert(line.to_lowercase()) {
+                    action_items.push(line);
+                }
+            }
+            "decision" => {
+                let line = format_bookmark_recap_line("【书签决策】", bm);
+                if key_points.len() < 8 && seen_kp.insert(line.to_lowercase()) {
+                    key_points.push(line);
+                }
+            }
+            "question" => {
+                let line = format_bookmark_recap_line("【书签问题】", bm);
+                if key_points.len() < 8 && seen_kp.insert(line.to_lowercase()) {
+                    key_points.push(line);
+                }
+            }
+            _ => {
+                let line = format_bookmark_recap_line("【书签重点】", bm);
+                if key_points.len() < 8 && seen_kp.insert(line.to_lowercase()) {
+                    key_points.push(line);
+                }
+            }
+        }
+    }
+
+    for (_, pt) in top {
+        if key_points.len() >= 8 {
+            break;
+        }
+        if seen_kp.insert(pt.to_lowercase()) {
+            key_points.push(pt);
+        }
+    }
+    for act in extract_deterministic_action_items(&session.utterances) {
+        if action_items.len() >= 10 {
+            break;
+        }
+        if seen_ai.insert(act.to_lowercase()) {
+            action_items.push(act);
+        }
+    }
+
     PostMeetingSummary {
         id: format!("pms-{}", RunId::new()),
         meeting_app: session.meeting_app.clone(),
@@ -673,6 +876,78 @@ impl KbStore {
         Ok(())
     }
 
+    pub(crate) fn append_late_meeting_tail_segment(
+        &self,
+        id: &str,
+        speaker: &str,
+        text: &str,
+    ) -> Result<bool, UiError> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let spk = speaker.trim();
+        // Perform the read-modify-write atomically inside a single serialized SQLite writer
+        // transaction so concurrent late-tail writers (e.g. mic + remote loopback, or mid-insert
+        // drain racing a live late segment) can never clobber each other's updates.
+        let res = self.commit_kbg_background(
+            "append_late_meeting_tail",
+            &(id, spk, clean),
+            |tx| {
+                let rows: Vec<(i64, String, String, String)> = tx.query_map(
+                    "SELECT segment_count, speakers_json, key_points_json, action_items_json
+                     FROM kbg_meeting_summaries
+                     WHERE id=?1
+                     LIMIT 1",
+                    rusqlite::params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                let Some((seg_cnt_raw, spk_s, pts_s, act_s)) = rows.into_iter().next() else {
+                    return Ok(serde_json::json!({"updated": false}));
+                };
+                let next_count = (seg_cnt_raw.max(0) as u32).saturating_add(1);
+                let mut speakers: Vec<String> = serde_json::from_str(&spk_s).unwrap_or_default();
+                let mut key_points: Vec<String> = serde_json::from_str(&pts_s).unwrap_or_default();
+                let mut action_items: Vec<String> =
+                    serde_json::from_str(&act_s).unwrap_or_default();
+
+                if !spk.is_empty() && !speakers.iter().any(|s| s == spk) {
+                    speakers.push(spk.to_owned());
+                }
+                let clipped_kp: String = clean.chars().take(96).collect();
+                if key_points.len() < 8
+                    && MEETING_KEY_POINT_CUES.iter().any(|c| clipped_kp.contains(c))
+                    && !key_points.iter().any(|p| p.eq_ignore_ascii_case(&clipped_kp))
+                {
+                    key_points.push(clipped_kp);
+                }
+                let clipped_ai: String = clean.chars().take(120).collect();
+                if action_items.len() < 10
+                    && MEETING_ACTION_CUES.iter().any(|c| clipped_ai.contains(c))
+                    && !action_items
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&clipped_ai))
+                {
+                    action_items.push(clipped_ai);
+                }
+                let speakers_json =
+                    serde_json::to_string(&speakers).unwrap_or_else(|_| "[]".into());
+                let pts_json =
+                    serde_json::to_string(&key_points).unwrap_or_else(|_| "[]".into());
+                let act_json =
+                    serde_json::to_string(&action_items).unwrap_or_else(|_| "[]".into());
+                tx.execute(
+                    "UPDATE kbg_meeting_summaries
+                     SET segment_count=?2, speakers_json=?3, key_points_json=?4, action_items_json=?5
+                     WHERE id=?1",
+                    rusqlite::params![id, next_count as i64, speakers_json, pts_json, act_json],
+                )?;
+                Ok(serde_json::json!({"updated": true, "segment_count": next_count}))
+            },
+        )?;
+        Ok(res["updated"].as_bool().unwrap_or(false))
+    }
+
     pub(crate) fn update_post_meeting_summary_materialized(
         &self,
         id: &str,
@@ -736,17 +1011,62 @@ impl DesktopRoot {
 
     pub(crate) fn record_finished_meeting_summary_if_enabled(
         &self,
-        session: FinishedMeetingSession,
+        mut session: FinishedMeetingSession,
     ) -> Option<PostMeetingSummary> {
         if !self.ergonomics_store().settings().post_meeting_summary_enabled
             || session.segment_count == 0
         {
             return None;
         }
-        let summary = build_post_meeting_summary(&session, now_ms());
-        if self.kb_store_ref().insert_post_meeting_summary(&summary).is_ok() {
+        // Drain any remote-tail utterances flushed between `on_meeting_ended()` and here.
+        if let Some(ref hook) = session.tail_hook
+            && let Ok(mut guard) = hook.lock()
+            && let Some(tail) = guard.as_mut()
+            && !tail.pending_late.is_empty()
+        {
+            for late in tail.pending_late.drain(..) {
+                session.segment_count = session.segment_count.saturating_add(1);
+                if !late.speaker.is_empty() && !session.speakers.iter().any(|s| s == &late.speaker) {
+                    session.speakers.push(late.speaker.clone());
+                }
+                session.utterances.push(late.text.clone());
+                session.detailed_utterances.push(late);
+            }
+        }
+        let kb = self.kb_store_ref();
+        let bookmarks = kb
+            .list_audio_bookmarks_in_range(
+                session.started_at_ms.saturating_sub(5_000),
+                session.ended_at_ms.saturating_add(30_000),
+            )
+            .unwrap_or_default();
+        let summary = build_post_meeting_summary_with_bookmarks(&session, &bookmarks, now_ms());
+        if kb.insert_post_meeting_summary(&summary).is_ok() {
+            // Atomically install `summary_id`/`profile` AND drain any mid-insert utterances that
+            // arrived into `pending_late` while `insert_post_meeting_summary` was committing.
+            let mid_flight: Vec<MeetingUtterance> = if let Some(ref hook) = session.tail_hook
+                && let Ok(mut guard) = hook.lock()
+                && let Some(tail) = guard.as_mut()
+            {
+                tail.summary_id = Some(summary.id.clone());
+                tail.profile = Some(self.profile().clone());
+                std::mem::take(&mut tail.pending_late)
+            } else {
+                Vec::new()
+            };
+            let final_summary = if !mid_flight.is_empty() {
+                for u in mid_flight {
+                    let _ = kb.append_late_meeting_tail_segment(&summary.id, &u.speaker, &u.text);
+                }
+                kb.get_post_meeting_summary(&summary.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(summary)
+            } else {
+                summary
+            };
             self.notify_topics_changed(&["data", "notifications"]);
-            return Some(summary);
+            return Some(final_summary);
         }
         None
     }

@@ -836,6 +836,104 @@ fn exec_get_daily_digest(
     }))
 }
 
+/// Shared Desktop IPC adapter for `DesktopAction::KbGetDailyDigest` (Single Source of Truth
+/// with `AppControlRegistry`'s `memoweave_kb_query::get_daily_digest`).
+pub(crate) fn kb_get_daily_digest_ipc(
+    root: &DesktopRoot,
+    date: Option<&str>,
+    days: Option<u8>,
+    limit: Option<u32>,
+) -> Result<DesktopView, UiError> {
+    if !root.profile().memory_allowed(Stage::QueryDisplay) {
+        return Err(error(
+            "memory_disabled",
+            "本机工作记忆当前未开启，无法生成工作日报。",
+        ));
+    }
+    let cfg = root.build_app_control_retrieval_config();
+    let val = exec_get_daily_digest(
+        root,
+        &json!({
+            "date": date,
+            "days": days,
+            "limit": limit,
+        }),
+        &cfg,
+    )?;
+    let digest: memoweave_desktop::KbDailyDigestView = serde_json::from_value(val)
+        .map_err(|_| error("serialize_failed", "序列化工作日报结果失败。"))?;
+    Ok(DesktopView::KbDailyDigest { digest })
+}
+
+/// Shared Desktop IPC adapter for `DesktopAction::KbListOpenCommitments` (Single Source of Truth
+/// with `AppControlRegistry`'s `memoweave_kb_query::list_open_commitments`).
+pub(crate) fn kb_list_open_commitments_ipc(
+    root: &DesktopRoot,
+    status: Option<&str>,
+    query: Option<&str>,
+    project_id: Option<&str>,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+    limit: Option<u32>,
+) -> Result<DesktopView, UiError> {
+    if !root.profile().memory_allowed(Stage::QueryDisplay) {
+        return Err(error(
+            "memory_disabled",
+            "本机工作记忆当前未开启，无法读取待办与承诺清单。",
+        ));
+    }
+    let cfg = root.build_app_control_retrieval_config();
+    let val = exec_list_open_commitments(
+        root,
+        &json!({
+            "status": status,
+            "query": query,
+            "project_id": project_id,
+            "date_from": date_from,
+            "date_to": date_to,
+            "limit": limit,
+        }),
+        &cfg,
+    )?;
+    let result: memoweave_desktop::KbOpenCommitmentsView = serde_json::from_value(val)
+        .map_err(|_| error("serialize_failed", "序列化待办清单结果失败。"))?;
+    Ok(DesktopView::KbOpenCommitments { result })
+}
+
+/// Shared Desktop IPC adapter for `DesktopAction::KbCompleteCommitment` (Single Source of Truth
+/// with `AppControlRegistry`'s `memoweave_kb_manage::complete_commitment`).
+pub(crate) fn kb_complete_commitment_ipc(
+    root: &DesktopRoot,
+    entry_id: EntityId,
+    todo_status: &str,
+    note: Option<&str>,
+) -> Result<DesktopView, UiError> {
+    if root.is_globally_stopped() {
+        return Err(error(
+            "global_work_stopped",
+            "已处于全局紧急停止状态，当前禁止修改待办与承诺状态。",
+        ));
+    }
+    if !root.profile().memory_allowed(Stage::QueryDisplay) {
+        return Err(error(
+            "memory_disabled",
+            "本机工作记忆当前未开启，无法修改待办状态。",
+        ));
+    }
+    let val = exec_kb_manage(
+        root,
+        &json!({
+            "action": "complete_commitment",
+            "entry_id": entry_id.to_string(),
+            "todo_status": todo_status,
+            "note": note,
+        }),
+    )?;
+    let result: memoweave_desktop::KbCommitmentCompletedView = serde_json::from_value(val)
+        .map_err(|_| error("serialize_failed", "序列化待办更新结果失败。"))?;
+    Ok(DesktopView::KbCommitmentCompleted { result })
+}
+
 fn exec_kb_query(root: &DesktopRoot, args: &Value) -> Result<Value, UiError> {
     exec_kb_query_with_cfg(root, args, None)
 }
@@ -1395,10 +1493,13 @@ fn exec_kb_manage(root: &DesktopRoot, args: &Value) -> Result<Value, UiError> {
             let raw_id = args
                 .get("entry_id")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     error("invalid_arguments", "complete_commitment 需要提供 entry_id。")
                 })?;
-            let entry_id: EntityId = serde_json::from_value(json!(raw_id))
+            let normalized_id = raw_id.strip_prefix("timeline:").unwrap_or(raw_id);
+            let entry_id: EntityId = serde_json::from_value(json!(normalized_id))
                 .map_err(|_| error("invalid_arguments", "entry_id 不是有效的 UUID。"))?;
             let target_status = args
                 .get("todo_status")

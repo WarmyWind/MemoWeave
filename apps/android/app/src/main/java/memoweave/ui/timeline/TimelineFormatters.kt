@@ -119,11 +119,15 @@ fun MobileTimelineItem.matchesFilter(filter: TimelineFilter, queryLower: String)
     val archiveOk = if (filter == TimelineFilter.ARCHIVED) archived else !archived
     if (!archiveOk) return false
     val isVoice = isVoiceTimelineItem(this)
+    val isScreen = isScreenTimelineItem(this)
+    val isMeeting = isMeetingTimelineItem(this)
+    val isBookmark = isVoiceBookmarkTimelineItem(this)
     val typeOk = when (filter) {
         TimelineFilter.ALL, TimelineFilter.ARCHIVED -> true
-        TimelineFilter.MANUAL -> !isVoice && (source_type == "mobile" || entry_type == "note" || entry_type == "decision" || entry_type == "milestone")
-        TimelineFilter.DESKTOP -> source_type != "mobile" && !isVoice
-        TimelineFilter.AUDIO -> isVoice
+        TimelineFilter.MANUAL -> !isVoice && !isScreen && !isBookmark &&
+            (source_type == "mobile" || entry_type in setOf("note", "decision", "milestone"))
+        TimelineFilter.DESKTOP -> isScreen || isMeeting || (source_type != "mobile" && !isVoice && !isBookmark)
+        TimelineFilter.AUDIO -> isVoice || isMeeting || isBookmark
         TimelineFilter.TODO -> entry_type == "todo"
     }
     if (!typeOk) return false

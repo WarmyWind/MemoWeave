@@ -12,6 +12,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,8 +52,24 @@ fun parseTaskHeadline(raw: String): ParsedTaskHeadline {
     }
 }
 
-private val VOICE_SOURCE_TYPES = setOf("audio", "voice", "microphone", "system_audio", "imported_audio", "mobile_audio")
-private val VOICE_ENTRY_TYPES = setOf("audio", "voice", "voice_note")
+private val VOICE_SOURCE_TYPES = setOf("audio", "voice", "microphone", "system_audio", "imported_audio", "mobile_audio", "meeting", "voice_bookmark")
+private val VOICE_ENTRY_TYPES = setOf("audio", "voice", "voice_note", "voice_bookmark", "bookmark")
+private val SCREEN_SOURCE_TYPES = setOf("screen", "screen_ocr", "window_observation")
+private val SCREEN_ENTRY_TYPES = setOf("screen", "screen_episode", "screen_ocr")
+private val MEETING_ENTRY_TYPES = setOf("meeting", "meeting_recap", "meeting_summary")
+private val BOOKMARK_ENTRY_TYPES = setOf("voice_bookmark", "bookmark")
+
+fun isScreenTimelineItem(item: MobileTimelineItem): Boolean =
+    item.source_type.lowercase() in SCREEN_SOURCE_TYPES ||
+        item.entry_type.lowercase() in SCREEN_ENTRY_TYPES
+
+fun isVoiceBookmarkTimelineItem(item: MobileTimelineItem): Boolean =
+    item.entry_type.lowercase() in BOOKMARK_ENTRY_TYPES ||
+        item.source_type.equals("voice_bookmark", ignoreCase = true)
+
+fun isMeetingTimelineItem(item: MobileTimelineItem): Boolean =
+    item.entry_type.lowercase() in MEETING_ENTRY_TYPES ||
+        item.source_type.equals("meeting", ignoreCase = true)
 
 fun isVoiceTimelineItem(item: MobileTimelineItem): Boolean {
     val src = item.source_type.lowercase()
@@ -63,10 +81,11 @@ fun isVoiceTimelineItem(item: MobileTimelineItem): Boolean {
 fun entryTypeLabel(entryType: String): String = when (entryType.lowercase()) {
     "decision" -> "决策"
     "milestone" -> "里程碑"
-    "meeting" -> "会议"
+    "meeting", "meeting_recap", "meeting_summary" -> "会议纪要"
     "todo" -> "待办"
+    "voice_bookmark", "bookmark" -> "语音重点"
     "audio", "voice", "voice_note" -> "语音"
-    "screen" -> "屏幕"
+    "screen", "screen_episode", "screen_ocr" -> "屏幕"
     "import", "import_doc", "import_batch", "document" -> "资料导入"
     "digest", "curated_digest" -> "梳理摘要"
     "work_event" -> "工作记录"
@@ -77,8 +96,10 @@ fun timelineEntryBadgeLabel(item: MobileTimelineItem): String {
     val et = item.entry_type.lowercase()
     val src = item.source_type.lowercase()
     if (et == "todo" && (item.todo_status == "done" || item.todo_status == "completed")) return "已完成"
+    if (isVoiceBookmarkTimelineItem(item)) return "语音重点"
+    if (isMeetingTimelineItem(item)) return "会议纪要"
+    if (isScreenTimelineItem(item)) return "屏幕"
     if (isVoiceTimelineItem(item)) return "语音"
-    if (src == "screen" || et == "screen") return "屏幕"
     if (src == "curated" || et == "curated_digest") return "梳理摘要"
     return entryTypeLabel(item.entry_type)
 }
@@ -86,11 +107,31 @@ fun timelineEntryBadgeLabel(item: MobileTimelineItem): String {
 fun sourceTypeLabel(sourceType: String): String = when (sourceType.lowercase()) {
     "mobile" -> "手机记录"
     "mobile_audio" -> "手机语音"
+    "voice_bookmark" -> "语音重点"
+    "meeting" -> "会议录制"
     "desktop", "import", "document" -> "电脑同步"
     "audio", "voice", "microphone", "system_audio", "imported_audio" -> "语音转写"
-    "screen" -> "窗口观察"
+    "screen", "screen_ocr", "window_observation" -> "窗口观察"
     "curated" -> "智能梳理"
     else -> "知识库"
+}
+
+@Composable
+fun timelineEntryBadgeColors(item: MobileTimelineItem): Pair<Color, Color> {
+    val colors = MemoWeaveTheme.colors
+    val isDone = item.entry_type.equals("todo", ignoreCase = true) &&
+        (item.todo_status == "done" || item.todo_status == "completed")
+    return when {
+        isDone -> colors.greenSurface to colors.green
+        isVoiceBookmarkTimelineItem(item) -> colors.amberSurface to colors.amberText
+        item.entry_type.equals("decision", ignoreCase = true) -> colors.amberSurface to colors.amberText
+        isMeetingTimelineItem(item) -> colors.indigoSoft to colors.indigo
+        isScreenTimelineItem(item) -> colors.indigoSoft to colors.indigo
+        isVoiceTimelineItem(item) -> colors.cyanSoft to colors.cyan
+        item.entry_type.equals("milestone", ignoreCase = true) -> colors.violetSoft to colors.violet
+        item.entry_type.lowercase() in setOf("import", "import_doc", "import_batch", "document") -> colors.cyanSoft to colors.cyan
+        else -> colors.brandSoft to colors.brandDark
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -107,17 +148,8 @@ fun KbTimelineCard(
     val colors = MemoWeaveTheme.colors
     val isTodo = item.entry_type == "todo"
     val isDone = item.todo_status == "done" || item.todo_status == "completed"
-    val isVoice = isVoiceTimelineItem(item)
-    val (badgeBg, badgeFg) = when {
-        isVoice -> colors.cyanSoft to colors.cyan
-        item.source_type.equals("screen", ignoreCase = true) -> colors.indigoSoft to colors.indigo
-        item.entry_type == "decision" -> colors.amberSurface to colors.amberText
-        item.entry_type == "milestone" -> colors.violetSoft to colors.violet
-        item.entry_type == "todo" -> if (isDone) colors.greenSurface to colors.green else colors.brandSoft to colors.brandDark
-        item.entry_type in setOf("import", "import_doc", "import_batch", "document") -> colors.cyanSoft to colors.cyan
-        item.entry_type == "meeting" -> colors.indigoSoft to colors.indigo
-        else -> colors.brandSoft to colors.brandDark
-    }
+    val isBookmark = isVoiceBookmarkTimelineItem(item)
+    val (badgeBg, badgeFg) = timelineEntryBadgeColors(item)
 
     Card(
         onClick = onClick,
@@ -158,12 +190,25 @@ fun KbTimelineCard(
                     modifier = Modifier.weight(1f),
                 )
                 Surface(shape = RoundedCornerShape(99.dp), color = badgeBg) {
-                    Text(
-                        timelineEntryBadgeLabel(item),
-                        style = MaterialTheme.typography.labelSmall.copy(color = badgeFg),
+                    Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        maxLines = 1,
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        if (isBookmark) {
+                            Icon(
+                                MemoWeaveIcons.StarFilled,
+                                contentDescription = null,
+                                tint = colors.amber,
+                                modifier = Modifier.size(11.dp),
+                            )
+                        }
+                        Text(
+                            timelineEntryBadgeLabel(item),
+                            style = MaterialTheme.typography.labelSmall.copy(color = badgeFg),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
@@ -494,24 +539,22 @@ fun VoiceBookmarkTimelineCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
     searchTokens: List<String> = emptyList(),
+    onClick: (() -> Unit)? = null,
 ) {
     val colors = MemoWeaveTheme.colors
+    val cat = bookmark.categoryEnum
+    val (catBg, catFg) = voiceBookmarkCategoryColors(cat)
     val timeText = runCatching {
         Instant.ofEpochMilli(bookmark.createdMs).atZone(zone).format(DateTimeFormatter.ofPattern("HH:mm:ss"))
     }.getOrDefault("")
     val titleText = formatVoiceBookmarkCardTitle(bookmark)
 
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.surface),
-        border = BorderStroke(1.dp, colors.amberBorder),
-    ) {
+    val cardContent: @Composable ColumnScope.() -> Unit = {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Icon(
                     MemoWeaveIcons.StarFilled,
@@ -530,6 +573,14 @@ fun VoiceBookmarkTimelineCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                Surface(shape = RoundedCornerShape(99.dp), color = catBg) {
+                    Text(
+                        cat.label,
+                        style = MaterialTheme.typography.labelSmall.copy(color = catFg, fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        maxLines = 1,
+                    )
+                }
                 IconButton(
                     onClick = onDelete,
                     modifier = Modifier.size(28.dp),
@@ -551,11 +602,59 @@ fun VoiceBookmarkTimelineCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text(
-                text = if (timeText.isNotBlank()) "$timeText · 现场一键标记" else "现场一键标记",
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = colors.textMuted,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (timeText.isNotBlank()) "$timeText · 现场一键标记" else "现场一键标记",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onClick != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            "编辑与定位",
+                            style = MaterialTheme.typography.labelSmall.copy(color = colors.brandDark),
+                            maxLines = 1,
+                        )
+                        Icon(
+                            MemoWeaveIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.brand,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    if (onClick != null) {
+        Card(
+            onClick = onClick,
+            modifier = modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = "打开语音重点标记「$titleText」详情，支持编辑与定位关联录音" },
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = colors.surface),
+            border = BorderStroke(1.dp, colors.amberBorder),
+            content = cardContent,
+        )
+    } else {
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = colors.surface),
+            border = BorderStroke(1.dp, colors.amberBorder),
+            content = cardContent,
+        )
     }
 }

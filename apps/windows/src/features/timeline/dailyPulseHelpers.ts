@@ -1,4 +1,9 @@
-import type { KbArchiveMode, KbTimelineEntry } from '../../bridge';
+import type {
+  KbArchiveMode,
+  KbDailyDigestView,
+  KbOpenCommitmentsView,
+  KbTimelineEntry,
+} from '../../bridge';
 
 export type DailyPulseModalityKind = 'voice' | 'screen' | 'document' | 'note';
 
@@ -26,6 +31,15 @@ export interface DailyPulseSummary {
   doneTodoCount: number;
   allTodosCleared: boolean;
   entityChips: DailyPulseEntityChip[];
+  globalOpenCommitmentCount: number;
+  overdueCommitmentCount: number;
+  voiceBookmarkCount: number;
+}
+
+export function isLegacyCommitmentIpcFallbackError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'unexpected_view' || code === 'unknown_action';
 }
 
 export const MODALITY_LABEL_BY_KIND: Record<DailyPulseModalityKind, string> = {
@@ -107,15 +121,27 @@ export function computeDesktopDailyPulse(input: {
   allDatesMode: boolean;
   archiveMode: KbArchiveMode;
   personLabelById?: ReadonlyMap<string, string>;
+  digest?: KbDailyDigestView | null;
+  globalCommitments?: KbOpenCommitmentsView | null;
 }): DailyPulseSummary {
-  const { entries, date, today, allDatesMode, archiveMode, personLabelById } = input;
+  const { entries, date, today, allDatesMode, archiveMode, personLabelById, digest, globalCommitments } = input;
   const heading = allDatesMode
     ? '活跃脉络与待办'
     : !today || !date || date === today
       ? '今日脉络与待办'
       : `${date} 脉络与待办`;
 
-  if (archiveMode === 'archived' || entries.length === 0) {
+  const globalOpenCommitmentCount = Math.max(
+    0,
+    globalCommitments?.total_matched ?? digest?.stats.open_commitment_count ?? 0,
+  );
+  const overdueCommitmentCount = Math.max(0, globalCommitments?.overdue_count ?? 0);
+  const voiceBookmarkCount = Math.max(0, digest?.stats.voice_bookmark_count ?? 0);
+
+  if (
+    archiveMode === 'archived' ||
+    (entries.length === 0 && globalOpenCommitmentCount === 0 && voiceBookmarkCount === 0)
+  ) {
     return {
       shouldShow: false,
       heading,
@@ -126,6 +152,9 @@ export function computeDesktopDailyPulse(input: {
       doneTodoCount: 0,
       allTodosCleared: false,
       entityChips: [],
+      globalOpenCommitmentCount: 0,
+      overdueCommitmentCount: 0,
+      voiceBookmarkCount: 0,
     };
   }
 
@@ -179,7 +208,12 @@ export function computeDesktopDailyPulse(input: {
   const totalMoments =
     modalityCounts.voice + modalityCounts.screen + modalityCounts.document + modalityCounts.note;
 
-  if (totalMoments === 0 && openTodos.length === 0) {
+  if (
+    totalMoments === 0 &&
+    openTodos.length === 0 &&
+    globalOpenCommitmentCount === 0 &&
+    voiceBookmarkCount === 0
+  ) {
     return {
       shouldShow: false,
       heading,
@@ -190,6 +224,9 @@ export function computeDesktopDailyPulse(input: {
       doneTodoCount: 0,
       allTodosCleared: false,
       entityChips: [],
+      globalOpenCommitmentCount: 0,
+      overdueCommitmentCount: 0,
+      voiceBookmarkCount: 0,
     };
   }
 
@@ -229,5 +266,8 @@ export function computeDesktopDailyPulse(input: {
     doneTodoCount,
     allTodosCleared: doneTodoCount > 0 && openTodos.length === 0,
     entityChips,
+    globalOpenCommitmentCount,
+    overdueCommitmentCount,
+    voiceBookmarkCount,
   };
 }

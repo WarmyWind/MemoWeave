@@ -1069,4 +1069,32 @@ pub enum DesktopAction {
         #[serde(default)]
         new_project_title: Option<String>,
     },
+    KbGetDailyDigest {
+        #[serde(default)]
+        date: Option<String>,
+        #[serde(default)]
+        days: Option<u8>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    KbListOpenCommitments {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        date_from: Option<String>,
+        #[serde(default)]
+        date_to: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    KbCompleteCommitment {
+        entry_id: EntityId,
+        todo_status: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
 }

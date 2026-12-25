@@ -1,8 +1,17 @@
-import {Fragment,useEffect,useRef,useState,type ReactNode} from 'react';
+import {Fragment,useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
+import {RotateCcw,RotateCw,Star} from 'lucide-react';
 import {kbListGraph,readSourceMediaChunk,request,type AudioSpeakerClaimResult,type AudioTranscriptUnitUpdatedResult,type DetailAvailability,type DetailSource} from '../../bridge';
 import {AudioRecordEnhancements} from '../events/AudioRecordEnhancements';
 import {VoiceEnrollment, type VoiceContext} from '../events/VoiceEnrollment';
+import {
+  clampAudioSeekSeconds,
+  findActiveUnitForTimeMs,
+  findCorrelatedUnitForBookmark,
+  formatAudioTimeMmSs,
+  nextPlaybackRate,
+  type AudioPlaybackRate,
+} from './audioPlaybackHelpers';
 import {formatSourceTrackPill,isAudioSourceKind,resolveUnitSpeakerBadge} from './speakerBadgeHelpers';
 import {
   ALLOWED_IMAGE_MIMES,
@@ -68,21 +77,46 @@ function FormattedSourceText({text,isMarkdown}:{text:string;isMarkdown:boolean})
  return <div className="source-unit-markdown">{nodes}</div>;
 }
 type ReviewSpeaker = (segmentKey: string, label: string) => void;
-export function SourceDrawer({source,timelineEntryId,currentProjectId=null,currentProjectName=null,onClose,readAction='read_source_media',onReviewSpeaker,reviewOpen=false,voiceContext,onSpeakerClaimed,onSourceMutated}:{source:DetailSource;timelineEntryId?:string;currentProjectId?:string|null;currentProjectName?:string|null;onClose:()=>void;readAction?:'read_source_media'|'read_graph_source_media';onReviewSpeaker?:ReviewSpeaker;reviewOpen?:boolean;voiceContext?:VoiceContext;onSpeakerClaimed?:()=>Promise<void>|void;onSourceMutated?:()=>Promise<void>|void}){
+export function SourceDrawer({source,timelineEntryId,currentProjectId=null,currentProjectName=null,initialSeekMs=null,onClose,readAction='read_source_media',onReviewSpeaker,reviewOpen=false,voiceContext,onSpeakerClaimed,onSourceMutated}:{source:DetailSource;timelineEntryId?:string;currentProjectId?:string|null;currentProjectName?:string|null;initialSeekMs?:number|null;onClose:()=>void;readAction?:'read_source_media'|'read_graph_source_media';onReviewSpeaker?:ReviewSpeaker;reviewOpen?:boolean;voiceContext?:VoiceContext;onSpeakerClaimed?:()=>Promise<void>|void;onSourceMutated?:()=>Promise<void>|void}){
  const [media,setMedia]=useState<string|null>(null),[busy,setBusy]=useState(false),[loadProgress,setLoadProgress]=useState<number|null>(null),[failure,setFailure]=useState(''),[zoom,setZoom]=useState(false);
  const [voice,setVoice]=useState<{selection:VoiceContext; segmentKey:string}|null>(null);
  const [claimingUnitId,setClaimingUnitId]=useState<string|null>(null);
  const [editingUnitId,setEditingUnitId]=useState<string|null>(null);
+ const [audioInlineOpen,setAudioInlineOpen]=useState(false);
  const [knownPeople,setKnownPeople]=useState<KnownPersonOption[]>([]);
  const [claimedMap,setClaimedMap]=useState<Record<string,string>>({});
  const [editedTextMap,setEditedTextMap]=useState<Record<string,string>>({});
+ const [playbackRate,setPlaybackRate]=useState<AudioPlaybackRate>(1);
+ const [playbackTimeMs,setPlaybackTimeMs]=useState<number|null>(null);
+ const [highlightedUnitId,setHighlightedUnitId]=useState<string|null>(null);
+ const [bookmarkAddNonce,setBookmarkAddNonce]=useState(0);
  const close=useRef<HTMLButtonElement>(null),audio=useRef<HTMLAudioElement>(null),generation=useRef(0);
+ const prevFocusRef=useRef<HTMLElement|null>(null);
+ const pendingSeekMsRef=useRef<number|null>(null);
+ const unitRefs=useRef<Map<string,HTMLElement>>(new Map());
  const audioSource=isAudioSourceKind(source.source_kind),imageSource=['screen','imported_image'].includes(source.source_kind);
  const sourceStableId=stableSourceKey(source);
  const notifyMutated=onSourceMutated??onSpeakerClaimed;
- useEffect(()=>{close.current?.focus();return()=>{generation.current++}},[]);
- useEffect(()=>{setMedia(null);setBusy(false);setLoadProgress(null);setFailure('');setZoom(false);setClaimingUnitId(null);setEditingUnitId(null);setClaimedMap({});setEditedTextMap({});generation.current++;},[sourceStableId]);
+ const handleClose=useCallback(()=>{
+  onClose();
+  const prev=prevFocusRef.current;
+  requestAnimationFrame(()=>{if(prev&&prev.isConnected)prev.focus({preventScroll:true})});
+ },[onClose]);
+ useEffect(()=>{
+  prevFocusRef.current=document.activeElement as HTMLElement|null;
+  close.current?.focus();
+  return()=>{generation.current++};
+ },[]);
+ useEffect(()=>{
+  setMedia(null);setBusy(false);setLoadProgress(null);setFailure('');setZoom(false);
+  setClaimingUnitId(null);setEditingUnitId(null);setClaimedMap({});setEditedTextMap({});
+  setPlaybackTimeMs(null);setHighlightedUnitId(null);pendingSeekMsRef.current=null;
+  generation.current++;
+ },[sourceStableId]);
  useEffect(()=>{setClaimedMap({});setEditedTextMap({});},[source]);
+ useEffect(()=>{
+  if(audio.current)audio.current.playbackRate=playbackRate;
+ },[playbackRate,media]);
  useEffect(()=>{
   if(!audioSource||!source.source_key)return;
   let active=true;
@@ -103,7 +137,18 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
  },[audioSource,source.source_key]);
  useEffect(()=>()=>{if(media)URL.revokeObjectURL(media)},[media]);
  useEffect(()=>{const hide=()=>{if(document.hidden){audio.current?.pause();setMedia(null);generation.current++}};document.addEventListener('visibilitychange',hide);return()=>document.removeEventListener('visibilitychange',hide)},[]);
- useEffect(()=>{const key=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!reviewOpen&&!voice&&!claimingUnitId&&!editingUnitId){e.stopPropagation();if(zoom)setZoom(false);else onClose()}};document.addEventListener('keydown',key);return()=>document.removeEventListener('keydown',key)},[onClose,zoom,reviewOpen,voice,claimingUnitId,editingUnitId]);
+ useEffect(()=>{
+  const key=(e:KeyboardEvent)=>{
+   if(e.isComposing||e.keyCode===229)return;
+   if(e.key==='Escape'&&!reviewOpen&&!voice&&!claimingUnitId&&!editingUnitId&&!audioInlineOpen){
+    e.preventDefault();
+    e.stopPropagation();
+    if(zoom)setZoom(false);else handleClose();
+   }
+  };
+  document.addEventListener('keydown',key,true);
+  return()=>document.removeEventListener('keydown',key,true);
+ },[handleClose,zoom,reviewOpen,voice,claimingUnitId,editingUnitId,audioInlineOpen]);
  async function load(){
   if(!source.media_handle||busy)return;
   setBusy(true);setFailure('');setLoadProgress(audioSource?0:null);
@@ -146,7 +191,7 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
  const replacements=source.hotword_replacements??[];
  const hasHotwordInfo=Boolean(source.raw_asr_text||replacements.length>0);
  // Deduplicate identical excerpt units by normalized text + timestamp + speaker (GTUI-R17-03)
- const dedupedUnits=(()=>{
+ const dedupedUnits=useMemo(()=>{
   const seen=new Set<string>();
   return source.units.filter(u=>{
    const normText=u.text.replace(/\s+/g,' ').trim();
@@ -155,7 +200,52 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
    seen.add(key);
    return true;
   });
- })();
+ },[source.units]);
+ const activeUnitId=useMemo(
+  ()=>(audioSource&&playbackTimeMs!==null?findActiveUnitForTimeMs(dedupedUnits,playbackTimeMs):null),
+  [audioSource,playbackTimeMs,dedupedUnits],
+ );
+ const scrollUnitIntoView=useCallback((unitId:string|null)=>{
+  if(!unitId)return;
+  const el=unitRefs.current.get(unitId);
+  if(!el)return;
+  const reduced=typeof window!=='undefined'&&window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  el.scrollIntoView({behavior:reduced?'auto':'smooth',block:'nearest'});
+ },[]);
+ const seekAudioToMs=useCallback((offsetMs:number)=>{
+  const matchedId=findCorrelatedUnitForBookmark(dedupedUnits,offsetMs);
+  if(matchedId){
+   setHighlightedUnitId(matchedId);
+   scrollUnitIntoView(matchedId);
+  }
+  const safeSec=clampAudioSeekSeconds(offsetMs/1000,audio.current?.duration);
+  if(media&&audio.current){
+   audio.current.playbackRate=playbackRate;
+   audio.current.currentTime=safeSec;
+   setPlaybackTimeMs(Math.round(safeSec*1000));
+   void audio.current.play().catch(()=>setFailure('请使用播放器继续回听。'));
+   return;
+  }
+  if(audioSource&&source.media_handle){
+   pendingSeekMsRef.current=offsetMs;
+   if(!busy)void load();
+  }
+ },[dedupedUnits,scrollUnitIntoView,media,playbackRate,audioSource,source.media_handle,busy]);
+ const appliedInitialSeekRef=useRef<string|null>(null);
+ useEffect(()=>{
+  if(initialSeekMs===null||initialSeekMs===undefined||!audioSource)return;
+  const key=`${sourceStableId}:${initialSeekMs}`;
+  if(appliedInitialSeekRef.current===key)return;
+  appliedInitialSeekRef.current=key;
+  seekAudioToMs(initialSeekMs);
+ },[initialSeekMs,audioSource,sourceStableId,seekAudioToMs]);
+ function nudgeAudio(deltaSeconds:number){
+  const el=audio.current;
+  if(!el)return;
+  const next=clampAudioSeekSeconds(el.currentTime+deltaSeconds,el.duration);
+  el.currentTime=next;
+  setPlaybackTimeMs(Math.round(next*1000));
+ }
  async function handleSpeakerClaimed(unitId:string,clusterId:string|undefined,res:AudioSpeakerClaimResult){
   setClaimingUnitId(null);
   setClaimedMap(prev=>{
@@ -170,23 +260,84 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
   setEditedTextMap(prev=>({...prev,[unitId]:res.text}));
   await notifyMutated?.();
  }
- return createPortal(<div className="source-drawer-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><aside className="source-drawer" aria-label="来源详情"><header><div><div className="source-header-eyebrow-row"><span className="eyebrow">来源依据</span>{trackPill&&<span className="source-track-pill" data-track={trackPill.tone}>{trackPill.text}</span>}</div><h3>{source.label}</h3></div><button ref={close} onClick={onClose} aria-label="关闭来源详情">×</button></header>
+ return createPortal(<div className="source-drawer-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)handleClose()}}><aside className="source-drawer" aria-label="来源详情"><header><div><div className="source-header-eyebrow-row"><span className="eyebrow">来源依据</span>{trackPill&&<span className="source-track-pill" data-track={trackPill.tone}>{trackPill.text}</span>}</div><h3>{source.label}</h3></div><button type="button" ref={close} onClick={handleClose} aria-label="关闭来源详情">×</button></header>
  <p className="source-time">{sourceTimeText(source.original_time)}</p>
  <dl className="availability-list">{audioSource&&<><dt>原音</dt><dd>{availabilityText(source.availability.raw)}</dd><dt>转录</dt><dd>{availabilityText(source.availability.transcript)}</dd></>}{imageSource&&<><dt>截图</dt><dd>{availabilityText(source.availability.image)}</dd><dt>保留文字</dt><dd>{availabilityText(source.availability.excerpt)}</dd></>}{!audioSource&&!imageSource&&<><dt>原件</dt><dd>{availabilityText(source.availability.raw)}</dd><dt>保留摘录</dt><dd>{availabilityText(source.availability.excerpt)}</dd></>}</dl>
- {source.media_handle&&<button className="evidence-action" disabled={busy} onClick={load}>{busy?(audioSource?formatAudioLoadLabel(loadProgress):'正在核验来源'):imageSource?'查看截图':'读取原音'}</button>}
+ {source.media_handle&&<button type="button" className="evidence-action" disabled={busy} onClick={load}>{busy?(audioSource?formatAudioLoadLabel(loadProgress):'正在核验来源'):imageSource?'查看截图':'读取原音'}</button>}
  {!source.media_handle&&(audioSource||imageSource)&&<p className="muted">{(imageSource?source.availability.image:source.availability.raw)?.state==='available'?'此原件需分段读取，当前未提供回看入口。':'可继续核对已保存的文字依据。'}</p>}
  {failure&&<p className="detail-error" role="alert">{failure}</p>}
- {media&&audioSource&&<audio ref={audio} controls preload="metadata" src={media} aria-label="已核验原音"/>}
+ {media&&audioSource&&(
+  <div className="source-audio-player">
+   <audio
+    ref={audio}
+    controls
+    preload="metadata"
+    src={media}
+    aria-label="已核验原音"
+    onLoadedMetadata={e=>{
+     const el=e.currentTarget;
+     el.playbackRate=playbackRate;
+     if(pendingSeekMsRef.current!==null){
+      const targetSec=clampAudioSeekSeconds(pendingSeekMsRef.current/1000,el.duration);
+      pendingSeekMsRef.current=null;
+      el.currentTime=targetSec;
+      setPlaybackTimeMs(Math.round(targetSec*1000));
+      void el.play().catch(()=>setFailure('请使用播放器继续回听。'));
+     }
+    }}
+    onTimeUpdate={e=>{
+     setPlaybackTimeMs(Math.round(e.currentTarget.currentTime*1000));
+    }}
+   />
+   <div className="source-audio-bar" data-testid="source-audio-controls" role="group" aria-label="原音回听控制">
+    <div className="source-audio-bar-group">
+     <button type="button" className="source-audio-ctrl-btn" onClick={()=>nudgeAudio(-10)} aria-label="后退 10 秒" title="后退 10 秒">
+      <RotateCcw size={12} strokeWidth={2} aria-hidden="true"/><span>-10s</span>
+     </button>
+     <button type="button" className="source-audio-ctrl-btn" onClick={()=>nudgeAudio(10)} aria-label="前进 10 秒" title="前进 10 秒">
+      <RotateCw size={12} strokeWidth={2} aria-hidden="true"/><span>+10s</span>
+     </button>
+     <button
+      type="button"
+      className="source-audio-ctrl-btn is-speed"
+      data-testid="source-audio-speed-btn"
+      onClick={()=>setPlaybackRate(r=>nextPlaybackRate(r))}
+      aria-label={`当前倍速 ${playbackRate}x，点击切换`}
+      title="切换回听倍速"
+     >
+      {playbackRate}x
+     </button>
+     <span className="source-audio-clock" aria-live="off">
+      {formatAudioTimeMmSs((playbackTimeMs??0)/1000)}
+     </span>
+    </div>
+    <button
+     type="button"
+     className="source-audio-ctrl-btn is-mark"
+     data-testid="source-audio-mark-here-btn"
+     onClick={()=>setBookmarkAddNonce(n=>n+1)}
+     title="在当前播放位置添加重点标记"
+    >
+     <Star size={12} strokeWidth={2} aria-hidden="true"/>
+     <span>在当前位置标记</span>
+    </button>
+   </div>
+  </div>
+ )}
  {audioSource&&(
   <AudioRecordEnhancements
    timelineEntryId={timelineEntryId}
    sourceId={source.source_key||source.id}
    currentProjectId={currentProjectId}
    currentProjectName={currentProjectName}
+   onSeekBookmark={seekAudioToMs}
+   currentPlaybackMs={playbackTimeMs}
+   externalAddNonce={bookmarkAddNonce}
+   onInlinePanelOpenChange={setAudioInlineOpen}
    onMutated={()=>{void notifyMutated?.()}}
   />
  )}
- {media&&imageSource&&<button className="keyframe" onClick={()=>setZoom(true)} aria-label="放大截图"><img src={media} alt={`${source.label}，已核验的保留截图`}/></button>}
+ {media&&imageSource&&<button type="button" className="keyframe" onClick={()=>setZoom(true)} aria-label="放大截图"><img src={media} alt={`${source.label}，已核验的保留截图`}/></button>}
  {hasHotwordInfo&&<details className="source-hotword-box"><summary><span>热词纠偏记录{replacements.length?` · ${replacements.length} 处`:''}</span><small>{source.raw_asr_text?'含原始识别文本':'查看纠偏明细'}</small></summary><div className="source-hotword-body">{replacements.length>0&&<ul className="source-hotword-chips" aria-label="热词替换项">{replacements.map((r,idx)=><li key={`${r.unit_index}-${r.start_char}-${idx}`} className="source-hotword-chip" title={r.reason||undefined}><del>{r.from}</del><span aria-hidden="true">→</span><ins>{r.to}</ins></li>)}</ul>}{source.raw_asr_text&&<div className="source-raw-asr"><span className="source-raw-asr-label">原始识别文本</span><p>{source.raw_asr_text}</p></div>}</div></details>}
  <div className="source-units">{dedupedUnits.map(u=>{
    const segmentKey=u.speaker_review_key;
@@ -196,8 +347,14 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
    const canClaim=Boolean(audioSource&&source.source_key&&u.unit_index!=null);
    const isClaiming=claimingUnitId===u.id;
    const isEditing=editingUnitId===u.id;
+   const isPlayingUnit=activeUnitId===u.id;
+   const isBookmarkHit=highlightedUnitId===u.id;
    const unitText=editedTextMap[u.id]??u.text;
-   return <section className="source-unit" key={u.id}>
+   return <section
+     className={`source-unit${isPlayingUnit?' is-playing':''}${isBookmarkHit?' is-bookmark-hit':''}`}
+     key={u.id}
+     ref={node=>{if(node)unitRefs.current.set(u.id,node);else unitRefs.current.delete(u.id)}}
+   >
      <div className="unit-heading">
        <span>{u.label}{u.start_ms!==null?` · ${timestamp(u.start_ms)}–${timestamp(u.end_ms??u.start_ms)}`:''}</span>
        {badge&&<span className="unit-speaker-pill" data-tone={badge.tone}>{badge.text}</span>}
@@ -223,11 +380,11 @@ export function SourceDrawer({source,timelineEntryId,currentProjectId=null,curre
          onSaved={res=>handleUnitEdited(u.id,res)}
        />
        :<FormattedSourceText text={unitText} isMarkdown={isMarkdown}/>}
-     {audioSource&&media&&u.start_ms!==null&&<button className="evidence-action" onClick={()=>{if(audio.current){audio.current.currentTime=u.start_ms!/1000;void audio.current.play().catch(()=>setFailure('请使用播放器继续回听。'))}}}>从此片段回听</button>}
-     {!canClaim&&segmentKey&&onReviewSpeaker&&<button className="evidence-action" onClick={()=>{audio.current?.pause();onReviewSpeaker(segmentKey,u.label)}}>{u.speaker?'修改发言人':'确认发言人'}</button>}
-     {segmentKey&&voiceContext&&u.identity_status==='user_confirmed'&&source.availability.raw?.state==='available'&&<button className="evidence-action" onClick={()=>{audio.current?.pause();setVoice({selection:voiceContext,segmentKey})}}>登记这段声音</button>}
+     {audioSource&&media&&u.start_ms!==null&&<button type="button" className="evidence-action" onClick={()=>seekAudioToMs(u.start_ms!)}>从此片段回听</button>}
+     {!canClaim&&segmentKey&&onReviewSpeaker&&<button type="button" className="evidence-action" onClick={()=>{audio.current?.pause();onReviewSpeaker(segmentKey,u.label)}}>{u.speaker?'修改发言人':'确认发言人'}</button>}
+     {segmentKey&&voiceContext&&u.identity_status==='user_confirmed'&&source.availability.raw?.state==='available'&&<button type="button" className="evidence-action" onClick={()=>{audio.current?.pause();setVoice({selection:voiceContext,segmentKey})}}>登记这段声音</button>}
    </section>})}{!dedupedUnits.length&&<p className="muted">当前没有可读取的保留文字。</p>}{source.truncated&&<p className="muted">当前显示选定片段的部分文字，请按片段核对完整来源。</p>}</div>
- {zoom&&media&&<div className="keyframe-zoom" role="dialog" aria-modal="true" aria-label="放大截图"><button onClick={()=>setZoom(false)} aria-label="关闭截图放大">关闭</button><img src={media} alt={`${source.label}，保留截图原图`}/></div>}
+ {zoom&&media&&<div className="keyframe-zoom" role="dialog" aria-modal="true" aria-label="放大截图"><button type="button" onClick={()=>setZoom(false)} aria-label="关闭截图放大">关闭</button><img src={media} alt={`${source.label}，保留截图原图`}/></div>}
  {voice&&<VoiceEnrollment selection={voice.selection} segmentKey={voice.segmentKey} onClose={()=>setVoice(null)}/>}
  </aside></div>,document.body);
 }

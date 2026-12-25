@@ -708,3 +708,32 @@
   border-top: 0 !important;
   background: transparent !important;
 }
+
+/* Phase 2: Clickable Voice Bookmark Jump-to-Moment Chip */
+.audio-bookmark-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+  text-align: left;
+}
+.audio-bookmark-jump:hover .audio-bookmark-text {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.audio-bookmark-play-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.audio-bookmark-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}

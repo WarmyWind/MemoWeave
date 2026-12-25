@@ -499,12 +499,7 @@ class FileMobileKbStore(private val stateFile: File) {
         return mutation
     }
 
-    /**
-     * Enqueues a persistent offline `add_voice_bookmark` KB mutation using the exact Desktop
-     * wire contract (`client_bookmark_id`, `created_at_ms`, `offset_ms`, `recording_started_ms`,
-     * `category`, `label`, `note`).
-     */
-    fun enqueueVoiceBookmark(bookmark: memoweave.capture.VoiceBookmark): QueuedKbMutation {
+    private fun buildVoiceBookmarkPayloadJson(bookmark: memoweave.capture.VoiceBookmark): String {
         val cat = bookmark.categoryEnum
         val wireCategory = mapVoiceBookmarkCategoryToWire(bookmark.category)
         val autoLabel = "${cat.label} · ${memoweave.capture.formatBookmarkOffset(bookmark.offsetMs)}"
@@ -522,10 +517,19 @@ class FileMobileKbStore(private val stateFile: File) {
             label = wireLabel,
             note = bookmark.note.trim(),
         )
+        return MobileKbPayloadJson.addVoiceBookmark(payload)
+    }
+
+    /**
+     * Enqueues a persistent offline `add_voice_bookmark` KB mutation using the exact Desktop
+     * wire contract (`client_bookmark_id`, `created_at_ms`, `offset_ms`, `recording_started_ms`,
+     * `category`, `label`, `note`).
+     */
+    fun enqueueVoiceBookmark(bookmark: memoweave.capture.VoiceBookmark): QueuedKbMutation {
         val mutation = QueuedKbMutation(
             id = UUID.randomUUID().toString(),
             op = "add_voice_bookmark",
-            payloadJson = MobileKbPayloadJson.addVoiceBookmark(payload),
+            payloadJson = buildVoiceBookmarkPayloadJson(bookmark),
             createdAtIso = Instant.ofEpochMilli(bookmark.createdMs).toString(),
             localItemId = bookmark.id,
         )
@@ -543,6 +547,43 @@ class FileMobileKbStore(private val stateFile: File) {
         }
         return effectiveMutation
     }
+
+    /**
+     * Refreshes an already-queued offline `add_voice_bookmark` payload in-place after the user
+     * edits category/label/note in `VoiceBookmarkDetailSheet`, preserving mutation ID and FIFO order.
+     */
+    fun refreshPendingVoiceBookmark(bookmark: memoweave.capture.VoiceBookmark): Boolean =
+        refreshPendingVoiceBookmarkMutation(bookmark) != null
+
+    /**
+     * Refreshes a pending `add_voice_bookmark` mutation in-place (preserving ID and FIFO order)
+     * and returns the updated mutation, or `null` if no pending mutation exists for this bookmark.
+     */
+    fun refreshPendingVoiceBookmarkMutation(bookmark: memoweave.capture.VoiceBookmark): QueuedKbMutation? {
+        var refreshed: QueuedKbMutation? = null
+        val nextPayload = buildVoiceBookmarkPayloadJson(bookmark)
+        updateState { cur ->
+            val nextList = cur.pendingMutations.map { m ->
+                if (m.op == "add_voice_bookmark" && m.localItemId == bookmark.id) {
+                    val updated = m.copy(payloadJson = nextPayload)
+                    refreshed = updated
+                    updated
+                } else {
+                    m
+                }
+            }
+            if (refreshed != null) cur.copy(pendingMutations = nextList) else cur
+        }
+        return refreshed
+    }
+
+    /**
+     * Ensures an edited bookmark propagates to Desktop both when still pending offline
+     * (in-place payload refresh preserving mutation ID & FIFO order) and when already synced
+     * (re-enqueuing an idempotent `add_voice_bookmark` with the same `client_bookmark_id`).
+     */
+    fun upsertVoiceBookmarkMutation(bookmark: memoweave.capture.VoiceBookmark): QueuedKbMutation =
+        refreshPendingVoiceBookmarkMutation(bookmark) ?: enqueueVoiceBookmark(bookmark)
 
     fun removeMutation(mutationId: String) = updateState { cur ->
         if (retryCounts.remove(mutationId) != null) persistRetryCountsLocked()

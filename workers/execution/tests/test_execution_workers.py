@@ -2493,6 +2493,55 @@ class NextGenPlatformTests(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_mcp_prompts_list_get_validation_and_regression_gate_timeout_guard(self):
+        # 1. initialize advertises prompts capability & v2.2.0
+        r_init = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05'}})
+        self.assertIn('prompts', r_init['result']['capabilities'])
+        self.assertEqual(r_init['result']['serverInfo']['version'], '2.2.0')
+
+        # 2. prompts/list returns all 4 curated Second Brain workflows
+        r_list = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 2, 'method': 'prompts/list'})
+        names = [p['name'] for p in r_list['result']['prompts']]
+        self.assertEqual(names, ['daily_review', 'commitment_audit', 'decision_evolution', 'project_briefing'])
+
+        # 3. prompts/get renders structured prompts with sanitized args
+        r_dr = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 3, 'method': 'prompts/get', 'params': {'name': 'daily_review', 'arguments': {'date': '2026-12-25', 'days': 3}}})
+        self.assertEqual(r_dr['result']['messages'][0]['role'], 'user')
+        dr_text = r_dr['result']['messages'][0]['content']['text']
+        self.assertIn('get_daily_digest', dr_text)
+        self.assertIn('days=3', dr_text)
+
+        r_ca = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 4, 'method': 'prompts/get', 'params': {'name': 'commitment_audit', 'arguments': {'project_id': 'proj-1', 'status': 'open'}}})
+        self.assertIn('list_open_commitments', r_ca['result']['messages'][0]['content']['text'])
+
+        r_de = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 5, 'method': 'prompts/get', 'params': {'name': 'decision_evolution', 'arguments': {'topic': '星桥二期'}}})
+        self.assertIn('星桥二期', r_de['result']['messages'][0]['content']['text'])
+        self.assertIn('query_kg', r_de['result']['messages'][0]['content']['text'])
+
+        r_pb = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 6, 'method': 'prompts/get', 'params': {'name': 'project_briefing', 'arguments': {'project': '灯塔计划', 'hops': 2}}})
+        self.assertIn('get_node_neighborhood', r_pb['result']['messages'][0]['content']['text'])
+
+        # 4. Missing required argument & unknown prompt return JSON-RPC -32602
+        r_miss = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 7, 'method': 'prompts/get', 'params': {'name': 'decision_evolution', 'arguments': {}}})
+        self.assertEqual(r_miss['error']['code'], -32602)
+        r_unk = memoweave_mcp.handle_message({'jsonrpc': '2.0', 'id': 8, 'method': 'prompts/get', 'params': {'name': 'nonexistent', 'arguments': {}}})
+        self.assertEqual(r_unk['error']['code'], -32602)
+
+        # 5. regression_gate._run_cmd handles TimeoutExpired cleanly (returncode 124, no crash)
+        import importlib.util
+        gate_path = ROOT / 'tools' / 'test' / 'regression_gate.py'
+        spec = importlib.util.spec_from_file_location('mw_regression_gate_test', str(gate_path))
+        gate_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate_mod)
+        timeout_res = gate_mod._run_cmd(
+            'synthetic_timeout',
+            [sys.executable, '-B', '-c', 'import time; time.sleep(5)'],
+            timeout=1,
+        )
+        self.assertFalse(timeout_res['passed'])
+        self.assertEqual(timeout_res['returncode'], 124)
+        self.assertIn('timed out', timeout_res['tail'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

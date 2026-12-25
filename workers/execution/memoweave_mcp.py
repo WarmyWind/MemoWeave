@@ -57,6 +57,40 @@ MCP_RESOURCES = [
     },
 ]
 
+MCP_PROMPTS = [
+    {
+        'name': 'daily_review',
+        'description': '基于织记工作摘要、活跃知识节点、语音重点标记与待办清单生成结构化复盘。',
+        'arguments': [
+            {'name': 'date', 'description': '可选锚点日期 YYYY-MM-DD（默认今日）', 'required': False},
+            {'name': 'days', 'description': '可选回看天数 1-7（默认 1）', 'required': False},
+        ],
+    },
+    {
+        'name': 'commitment_audit',
+        'description': '梳理织记中所有未完成承诺与待办事项、标出逾期风险并给出跟进建议。',
+        'arguments': [
+            {'name': 'project_id', 'description': '可选项目节点 ID', 'required': False},
+            {'name': 'status', 'description': '可选状态筛选 open/done/all（默认 open）', 'required': False},
+        ],
+    },
+    {
+        'name': 'decision_evolution',
+        'description': '围绕指定主题或项目回溯决策演进脉络、方案变更与跨模态依据（语音/屏幕/文档）。',
+        'arguments': [
+            {'name': 'topic', 'description': '要追踪决策变化的主题、项目或人物名称', 'required': True},
+        ],
+    },
+    {
+        'name': 'project_briefing',
+        'description': '基于知识图谱 1-2 跳邻域、关联时间线与证据引用生成结构化项目简报。',
+        'arguments': [
+            {'name': 'project', 'description': '项目名称或知识图谱节点 ID', 'required': True},
+            {'name': 'hops', 'description': '知识图谱邻域展开跳数 1-2（默认 2）', 'required': False},
+        ],
+    },
+]
+
 _TOOL_ENDPOINTS = {
     'memoweave_search_memory': '/v1/search_memory',
     'memoweave_query_kg': '/v1/query_kg',
@@ -680,6 +714,87 @@ def _build_temporal_text_block(raw_text):
     return '\n'.join(lines)
 
 
+def _clean_prompt_arg(raw, max_len=256):
+    if raw is None:
+        return ''
+    s = ''.join(ch for ch in str(raw) if ch == ' ' or not (ord(ch) < 32 or ord(ch) == 127))
+    return s.strip()[:max_len]
+
+
+def _get_prompt(name, arguments):
+    prompt_name = str(name or '').strip()
+    args = arguments if isinstance(arguments, dict) else {}
+    meta = next((p for p in MCP_PROMPTS if p['name'] == prompt_name), None)
+    if meta is None:
+        return None, {'code': -32602, 'message': f'Unknown prompt: {prompt_name}'}
+
+    if prompt_name == 'daily_review':
+        date_arg = _clean_prompt_arg(args.get('date'), 16)
+        raw_days = args.get('days')
+        try:
+            days_val = max(1, min(7, int(raw_days))) if raw_days not in (None, '') else 1
+        except (TypeError, ValueError):
+            days_val = 1
+        date_hint = f'date="{date_arg}"、' if date_arg else ''
+        text = (
+            f'请先调用 memoweave_kb_query（action="get_daily_digest"，{date_hint}days={days_val}）'
+            '和 memoweave_kb_query（action="list_open_commitments"，status="open"），'
+            '基于真实返回的数据生成结构化工作复盘：\n'
+            '1. 核心进展与关键事件（按语音/屏幕/文档/手记标注真实发生日期 work_date，切勿把历史阶段归档当成今日进行中工作）；\n'
+            '2. 活跃项目与关键知识节点变化；\n'
+            '3. 待跟进承诺与逾期提醒（逐条引用真实标题/日期，零臆造）；\n'
+            '4. 明日优先行动建议。'
+        )
+    elif prompt_name == 'commitment_audit':
+        project_id = _clean_prompt_arg(args.get('project_id'), 128)
+        status = _clean_prompt_arg(args.get('status'), 16).lower() or 'open'
+        if status not in ('open', 'done', 'all'):
+            status = 'open'
+        proj_hint = f'、project_id="{project_id}"' if project_id else ''
+        text = (
+            f'请调用 memoweave_kb_query（action="list_open_commitments"，status="{status}"{proj_hint}）'
+            '梳理承诺与待办事项：\n'
+            '1. 优先列出已逾期（overdue=true）条目并说明影响；\n'
+            '2. 按项目归类其余待办与跟进人/时间线索；\n'
+            '3. 仅基于工具返回结果输出，如用户确认完成某项，可再调用 memoweave_kb_manage（action="complete_commitment"）更新状态。'
+        )
+    elif prompt_name == 'decision_evolution':
+        topic = _clean_prompt_arg(args.get('topic'), 160)
+        if not topic:
+            return None, {'code': -32602, 'message': 'Prompt "decision_evolution" requires non-empty argument "topic".'}
+        text = (
+            f'请围绕主题「{topic}」依次调用：\n'
+            f'1. memoweave_kb_query（action="query_kg"，query="{topic}"，hops=2）获取关联节点、跨模态依据与决议演进；\n'
+            f'2. memoweave_kb_query（action="get_node_neighborhood"，query="{topic}"，hops=2，include_timeline=true）核对关联时间线与证据引用。\n'
+            '请按时间先后梳理「原定方案 -> 变更/争议 -> 最新结论」，每条结论必须附带真实日期与来源类型（语音/屏幕/文档），明确区分已失效的历史方案与当前生效决议。'
+        )
+    else:  # project_briefing
+        project = _clean_prompt_arg(args.get('project'), 160)
+        if not project:
+            return None, {'code': -32602, 'message': 'Prompt "project_briefing" requires non-empty argument "project".'}
+        raw_hops = args.get('hops')
+        try:
+            hops_val = max(1, min(2, int(raw_hops))) if raw_hops not in (None, '') else 2
+        except (TypeError, ValueError):
+            hops_val = 2
+        text = (
+            f'请为项目「{project}」生成结构化现状简报：\n'
+            f'1. 调用 memoweave_kb_query（action="get_node_neighborhood"，query="{project}"，hops={hops_val}，include_timeline=true）；\n'
+            f'2. 调用 memoweave_kb_query（action="list_open_commitments"，query="{project}"，status="open"）；\n'
+            '3. 按「项目定位与关键人员」「近期真实进展（区分近期活跃 vs 历史阶段）」「关键决策与风险」「未完成待办与下一步」四段输出，并附上证据引用。'
+        )
+
+    return {
+        'description': meta['description'],
+        'messages': [
+            {
+                'role': 'user',
+                'content': {'type': 'text', 'text': text},
+            }
+        ],
+    }, None
+
+
 def handle_message(msg, *, local_instance=False, discovery_file=None):
     if not isinstance(msg, dict):
         return None
@@ -698,12 +813,20 @@ def handle_message(msg, *, local_instance=False, discovery_file=None):
                 'capabilities': {
                     'tools': {},
                     'resources': {'subscribe': False, 'listChanged': False},
+                    'prompts': {'listChanged': False},
                 },
-                'serverInfo': {'name': 'memoweave-kb', 'version': '2.1.0'},
+                'serverInfo': {'name': 'memoweave-kb', 'version': '2.2.0'},
             },
         }
     if method == 'ping':
         return {'jsonrpc': '2.0', 'id': req_id, 'result': {}}
+    if method == 'prompts/list':
+        return {'jsonrpc': '2.0', 'id': req_id, 'result': {'prompts': list(MCP_PROMPTS)}}
+    if method == 'prompts/get':
+        res, err = _get_prompt(params.get('name'), params.get('arguments'))
+        if err is not None:
+            return {'jsonrpc': '2.0', 'id': req_id, 'error': err}
+        return {'jsonrpc': '2.0', 'id': req_id, 'result': res}
     if method == 'resources/list':
         return {'jsonrpc': '2.0', 'id': req_id, 'result': {'resources': list(MCP_RESOURCES)}}
     if method == 'resources/read':

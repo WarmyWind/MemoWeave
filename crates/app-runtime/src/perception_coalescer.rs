@@ -6,8 +6,9 @@ use memoweave_domain::{EntityId, RunId, SourceRef};
 use memoweave_memory::{EntityKind, MemoryRepository};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_PRE_ROLL_MS: u32 = 500;
@@ -403,10 +404,36 @@ pub(crate) struct RecordedAudioSegment {
     pub entities_extracted: u32,
 }
 
+const MAX_SCREEN_SEEN_LINES: usize = 2048;
+const HOTWORD_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedHotwords {
+    fetched_at: Instant,
+    kb_gen: u64,
+    terms: Vec<String>,
+}
+
 pub(crate) struct PerceptionCoalescer {
     kb: Arc<KbStore>,
     memory: Arc<MemoryRepository>,
     state: Mutex<CoalesceState>,
+    hotword_cache: Mutex<Option<CachedHotwords>>,
+}
+
+fn work_context_kind_tag(
+    kind: memoweave_capture_screen_windows::episode::WorkContextKind,
+) -> Option<&'static str> {
+    use memoweave_capture_screen_windows::episode::WorkContextKind;
+    match kind {
+        WorkContextKind::Ide => Some("开发"),
+        WorkContextKind::OfficeDoc => Some("文档"),
+        WorkContextKind::Meeting => Some("会议"),
+        WorkContextKind::Chat => Some("沟通"),
+        WorkContextKind::Browser => Some("浏览器"),
+        WorkContextKind::Terminal => Some("终端"),
+        WorkContextKind::Design => Some("设计"),
+        WorkContextKind::Other => None,
+    }
 }
 
 fn local_parts(timestamp_ms: i64) -> (String, String, String) {
@@ -618,6 +645,7 @@ impl PerceptionCoalescer {
             kb,
             memory,
             state: Mutex::new(CoalesceState::default()),
+            hotword_cache: Mutex::new(None),
         })
     }
 
@@ -659,173 +687,273 @@ impl PerceptionCoalescer {
     ) -> (Vec<String>, u32) {
         let ev_str = entry_id.to_string();
         let src_node_id = source_ref.map(|sr| format!("source:{}", sr.idempotency_key()));
-        if let Some(pid) = auto_project_id {
-            if let Some(ref snid) = src_node_id {
-                let eid = format!("kb-edge:pcp-project:{}:{pid}", short_pcp_hash(snid));
-                let _ = self.kb.upsert_edge(&StoredKbEdge {
-                    id: eid,
-                    from_id: snid.clone(),
-                    to_id: pid.to_owned(),
-                    relation: "project".into(),
-                    relation_label: "属于项目".into(),
-                    note: None,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
-            }
-            if let Ok(Some(mut proj)) = self.kb.get_node(pid)
-                && !proj.deleted
-                && !proj.evidence_ids.iter().any(|e| e == &ev_str)
-            {
-                proj.evidence_ids.push(ev_str.clone());
-                proj.updated_ms = ts;
-                let _ = self.kb.upsert_node(&proj);
-            }
-        }
+
         let mut person_ids = Vec::new();
         let mut seen_people = BTreeSet::new();
-        for m in memoweave_identity::person_mentions::extract_mentions(text).into_iter().take(12) {
+        let mut extracted_people = Vec::new();
+        for m in memoweave_identity::person_mentions::extract_mentions(text)
+            .into_iter()
+            .take(12)
+        {
             let pid_node = crate::desktop_root::people::stable_unconfirmed_person_id(&m.name, None);
             if !seen_people.insert(pid_node.clone()) {
                 continue;
             }
             person_ids.push(pid_node.clone());
-            if matches!(self.kb.get_node(&pid_node), Ok(None)) {
-                let _ = self.kb.upsert_node(&StoredKbNode {
-                    id: pid_node.clone(),
-                    kind: "person".into(),
-                    title: m.name.clone(),
-                    summary: String::new(),
-                    tags: vec!["自动提取".into()],
-                    aliases: m.address.into_iter().collect(),
-                    project_id: auto_project_id.map(str::to_owned),
-                    role: m.project_role.clone(),
-                    identity: m.identity.clone(),
-                    verified: false,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
-            }
-            if let Some(proj_id) = auto_project_id {
-                let eid = format!("kb-edge:pcp-person:{}:{}", short_pcp_hash(&pid_node), short_pcp_hash(proj_id));
-                let _ = self.kb.upsert_edge(&StoredKbEdge {
-                    id: eid,
-                    from_id: pid_node.clone(),
-                    to_id: proj_id.to_owned(),
-                    relation: "participant".into(),
-                    relation_label: m.project_role.unwrap_or_else(|| "参与项目".into()),
-                    note: None,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
-            }
-            if let Some(ref snid) = src_node_id {
-                let eid = format!("kb-edge:pcp-mention:{}:{}", short_pcp_hash(&pid_node), short_pcp_hash(snid));
-                let _ = self.kb.upsert_edge(&StoredKbEdge {
-                    id: eid,
-                    from_id: pid_node,
-                    to_id: snid.clone(),
-                    relation: "mentions".into(),
-                    relation_label: "提及".into(),
-                    note: None,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
-            }
+            extracted_people.push((pid_node, m));
         }
+
         let (facts, topics) = extract_budget_and_project_terms(text);
-        let items: Vec<(&str, &str, String)> = facts
+        let items: Vec<(String, &'static str, String)> = facts
             .into_iter()
-            .map(|f| ("kb-fact:pcp:", "fact", f))
-            .chain(topics.into_iter().map(|t| ("kb-topic:pcp:", "topic", t)))
+            .map(|f| (format!("kb-fact:pcp:{}", short_pcp_hash(&f.to_lowercase())), "fact", f))
+            .chain(topics.into_iter().map(|t| {
+                (
+                    format!("kb-topic:pcp:{}", short_pcp_hash(&t.to_lowercase())),
+                    "topic",
+                    t,
+                )
+            }))
             .collect();
         let extracted_count = (person_ids.len() + items.len()) as u32;
-        for (prefix, kind, title) in items {
-            let nid = format!("{prefix}{}", short_pcp_hash(&title.to_lowercase()));
-            if matches!(self.kb.get_node(&nid), Ok(None)) {
-                let _ = self.kb.upsert_node(&StoredKbNode {
-                    id: nid.clone(),
-                    kind: kind.into(),
-                    title,
-                    summary: String::new(),
-                    tags: vec!["自动提取".into()],
-                    aliases: Vec::new(),
-                    project_id: auto_project_id.map(str::to_owned),
-                    role: None,
-                    identity: None,
-                    verified: false,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
+
+        // Preload all candidate existing nodes in ONE indexed read instead of N per-item queries.
+        let mut candidate_ids: Vec<String> =
+            Vec::with_capacity(1 + extracted_people.len() + items.len());
+        if let Some(pid) = auto_project_id {
+            candidate_ids.push(pid.to_owned());
+        }
+        for (pid_node, _) in &extracted_people {
+            candidate_ids.push(pid_node.clone());
+        }
+        for (nid, _, _) in &items {
+            candidate_ids.push(nid.clone());
+        }
+        let existing_nodes: BTreeMap<String, StoredKbNode> = if candidate_ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.kb
+                .get_nodes_by_ids(&candidate_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| (n.id.clone(), n))
+                .collect()
+        };
+
+        // Stage all nodes & edges in memory and persist in ONE batched background transaction.
+        let mut staged_nodes: BTreeMap<String, StoredKbNode> = BTreeMap::new();
+        let mut staged_edges: BTreeMap<String, StoredKbEdge> = BTreeMap::new();
+
+        if let Some(pid) = auto_project_id {
+            if let Some(ref snid) = src_node_id {
+                let eid = format!("kb-edge:pcp-project:{}:{pid}", short_pcp_hash(snid));
+                staged_edges.insert(
+                    eid.clone(),
+                    StoredKbEdge {
+                        id: eid,
+                        from_id: snid.clone(),
+                        to_id: pid.to_owned(),
+                        relation: "project".into(),
+                        relation_label: "属于项目".into(),
+                        note: None,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    },
+                );
+            }
+            if let Some(proj) = existing_nodes.get(pid)
+                && !proj.deleted
+                && !proj.evidence_ids.iter().any(|e| e == &ev_str)
+            {
+                let mut updated = proj.clone();
+                updated.evidence_ids.push(ev_str.clone());
+                updated.updated_ms = ts;
+                staged_nodes.insert(updated.id.clone(), updated);
+            }
+        }
+
+        for (pid_node, m) in extracted_people {
+            if !existing_nodes.contains_key(&pid_node) {
+                staged_nodes
+                    .entry(pid_node.clone())
+                    .or_insert_with(|| StoredKbNode {
+                        id: pid_node.clone(),
+                        kind: "person".into(),
+                        title: m.name.clone(),
+                        summary: String::new(),
+                        tags: vec!["自动提取".into()],
+                        aliases: m.address.into_iter().collect(),
+                        project_id: auto_project_id.map(str::to_owned),
+                        role: m.project_role.clone(),
+                        identity: m.identity.clone(),
+                        verified: false,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    });
             }
             if let Some(proj_id) = auto_project_id {
-                let eid = format!("kb-edge:pcp-rel:{}:{}", short_pcp_hash(&nid), short_pcp_hash(proj_id));
-                let _ = self.kb.upsert_edge(&StoredKbEdge {
-                    id: eid,
-                    from_id: nid.clone(),
-                    to_id: proj_id.to_owned(),
-                    relation: "related".into(),
-                    relation_label: "关联项目".into(),
-                    note: None,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
+                let eid = format!(
+                    "kb-edge:pcp-person:{}:{}",
+                    short_pcp_hash(&pid_node),
+                    short_pcp_hash(proj_id)
+                );
+                staged_edges.insert(
+                    eid.clone(),
+                    StoredKbEdge {
+                        id: eid,
+                        from_id: pid_node.clone(),
+                        to_id: proj_id.to_owned(),
+                        relation: "participant".into(),
+                        relation_label: m.project_role.unwrap_or_else(|| "参与项目".into()),
+                        note: None,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    },
+                );
             }
             if let Some(ref snid) = src_node_id {
-                let eid = format!("kb-edge:pcp-src:{}:{}", short_pcp_hash(&nid), short_pcp_hash(snid));
-                let _ = self.kb.upsert_edge(&StoredKbEdge {
-                    id: eid,
-                    from_id: nid,
-                    to_id: snid.clone(),
-                    relation: "evidence".into(),
-                    relation_label: "来源于".into(),
-                    note: None,
-                    origin: "curated".into(),
-                    evidence_ids: vec![ev_str.clone()],
-                    created_ms: ts,
-                    updated_ms: ts,
-                    deleted: false,
-                });
+                let eid = format!(
+                    "kb-edge:pcp-mention:{}:{}",
+                    short_pcp_hash(&pid_node),
+                    short_pcp_hash(snid)
+                );
+                staged_edges.insert(
+                    eid.clone(),
+                    StoredKbEdge {
+                        id: eid,
+                        from_id: pid_node,
+                        to_id: snid.clone(),
+                        relation: "mentions".into(),
+                        relation_label: "提及".into(),
+                        note: None,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    },
+                );
             }
+        }
+
+        for (nid, kind, title) in items {
+            if !existing_nodes.contains_key(&nid) {
+                staged_nodes
+                    .entry(nid.clone())
+                    .or_insert_with(|| StoredKbNode {
+                        id: nid.clone(),
+                        kind: kind.into(),
+                        title,
+                        summary: String::new(),
+                        tags: vec!["自动提取".into()],
+                        aliases: Vec::new(),
+                        project_id: auto_project_id.map(str::to_owned),
+                        role: None,
+                        identity: None,
+                        verified: false,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    });
+            }
+            if let Some(proj_id) = auto_project_id {
+                let eid = format!(
+                    "kb-edge:pcp-rel:{}:{}",
+                    short_pcp_hash(&nid),
+                    short_pcp_hash(proj_id)
+                );
+                staged_edges.insert(
+                    eid.clone(),
+                    StoredKbEdge {
+                        id: eid,
+                        from_id: nid.clone(),
+                        to_id: proj_id.to_owned(),
+                        relation: "related".into(),
+                        relation_label: "关联项目".into(),
+                        note: None,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    },
+                );
+            }
+            if let Some(ref snid) = src_node_id {
+                let eid = format!(
+                    "kb-edge:pcp-src:{}:{}",
+                    short_pcp_hash(&nid),
+                    short_pcp_hash(snid)
+                );
+                staged_edges.insert(
+                    eid.clone(),
+                    StoredKbEdge {
+                        id: eid,
+                        from_id: nid,
+                        to_id: snid.clone(),
+                        relation: "evidence".into(),
+                        relation_label: "来源于".into(),
+                        note: None,
+                        origin: "curated".into(),
+                        evidence_ids: vec![ev_str.clone()],
+                        created_ms: ts,
+                        updated_ms: ts,
+                        deleted: false,
+                    },
+                );
+            }
+        }
+
+        if !staged_nodes.is_empty() || !staged_edges.is_empty() {
+            let final_nodes: Vec<StoredKbNode> = staged_nodes.into_values().collect();
+            let final_edges: Vec<StoredKbEdge> = staged_edges.into_values().collect();
+            let _ = self.kb.upsert_nodes_and_edges_batch(
+                &final_nodes,
+                &final_edges,
+                "pcp_link_entities",
+                true,
+            );
         }
         (person_ids, extracted_count)
     }
 
     pub fn active_project_names(&self) -> Vec<String> {
         self.kb
-            .list_nodes(false)
+            .list_active_nodes_by_kind(&["project"], 64)
             .unwrap_or_default()
             .into_iter()
-            .filter(|n| n.kind == "project" && !n.title.trim().is_empty())
+            .filter(|n| !n.title.trim().is_empty())
             .map(|n| n.title)
-            .take(64)
             .collect()
     }
 
     /// Collects validated hotword terms from confirmed KB persons and active projects
-    /// (both `kbg_nodes` and canonical `mem_entities`), capped at 500 deduplicated entries.
+    /// (both `kbg_nodes` via `kbg_nodes_kind_active_idx` and canonical `mem_entities`),
+    /// capped at 500 deduplicated entries and cached with instant KB mutation invalidation.
     pub fn kb_hotword_terms(&self) -> Vec<String> {
         const MAX_TERMS: usize = 500;
         if !self.kb.is_readable() {
             return Vec::new();
+        }
+        let kb_gen = self.kb.mutation_generation();
+        if let Ok(guard) = self.hotword_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.kb_gen == kb_gen
+            && !cached.terms.is_empty()
+            && cached.fetched_at.elapsed() < HOTWORD_CACHE_TTL
+        {
+            return cached.terms.clone();
         }
         let archives = self.kb.list_archives().unwrap_or_default();
         let merges = self.kb.list_merges().unwrap_or_default();
@@ -851,7 +979,29 @@ impl PerceptionCoalescer {
                 out.push(s.to_owned());
             }
         };
-        for node in self.kb.list_nodes(false).unwrap_or_default() {
+        let mut nodes = self
+            .kb
+            .list_active_nodes_by_kind(&["project", "person"], 1000)
+            .unwrap_or_default();
+        let mut seen_node_ids: BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        // Include any non-project/person base node promoted via override to `project`/`person`.
+        let promoted_ids: Vec<String> = overrides
+            .iter()
+            .filter(|(id, ov)| {
+                !ov.deleted
+                    && !seen_node_ids.contains(*id)
+                    && matches!(ov.kind.as_deref(), Some("project" | "person"))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !promoted_ids.is_empty() {
+            for extra in self.kb.get_nodes_by_ids(&promoted_ids).unwrap_or_default() {
+                if !extra.deleted && seen_node_ids.insert(extra.id.clone()) {
+                    nodes.push(extra);
+                }
+            }
+        }
+        for node in nodes {
             if is_archived(&node.id) || is_merged_away(&node.id) {
                 continue;
             }
@@ -882,6 +1032,13 @@ impl PerceptionCoalescer {
             }
             let title = ov.and_then(|o| o.title.as_deref()).unwrap_or(&entry.entity.name);
             push(title);
+        }
+        if let Ok(mut guard) = self.hotword_cache.lock() {
+            *guard = Some(CachedHotwords {
+                fetched_at: Instant::now(),
+                kb_gen,
+                terms: out.clone(),
+            });
         }
         out
     }
@@ -971,7 +1128,7 @@ impl PerceptionCoalescer {
             updated_ms: ts,
             deleted: false,
         };
-        self.kb.upsert_timeline_entry(&entry).ok()?;
+        self.kb.upsert_timeline_entry_background(&entry).ok()?;
         Some(entry_id)
     }
 
@@ -1063,13 +1220,14 @@ impl PerceptionCoalescer {
                 deleted: false,
             }
         };
-        self.kb.upsert_timeline_entry(&entry).ok()?;
+        self.kb.upsert_timeline_entry_background(&entry).ok()?;
         Some(RecordedAudioSegment {
             entry_id,
             entities_extracted,
         })
     }
 
+    #[allow(dead_code)]
     pub fn record_screen_frame(
         &self,
         session_key: &str,
@@ -1081,6 +1239,32 @@ impl PerceptionCoalescer {
         timestamp_ms: i64,
         allow_empty_for_keyframe: bool,
     ) -> Option<EntityId> {
+        self.record_screen_frame_with_context(
+            session_key,
+            display_label,
+            window_title,
+            text,
+            auto_project_id,
+            source_ref,
+            timestamp_ms,
+            allow_empty_for_keyframe,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_screen_frame_with_context(
+        &self,
+        session_key: &str,
+        display_label: &str,
+        window_title: &str,
+        text: &str,
+        auto_project_id: Option<&str>,
+        source_ref: Option<SourceRef>,
+        timestamp_ms: i64,
+        allow_empty_for_keyframe: bool,
+        work_context: Option<&memoweave_capture_screen_windows::episode::WorkContextKey>,
+    ) -> Option<EntityId> {
         let lines: Vec<String> = text
             .lines()
             .map(str::trim)
@@ -1090,10 +1274,14 @@ impl PerceptionCoalescer {
         if lines.is_empty() && !allow_empty_for_keyframe {
             return None;
         }
+        let effective_key = work_context
+            .map(|c| c.canonical_key.as_str())
+            .filter(|k| !k.is_empty())
+            .unwrap_or(session_key);
         let (date, hm, hms) = local_parts(timestamp_ms);
         let mut st = self.state.lock().ok()?;
         let can_merge = st.screen.as_ref().is_some_and(|s| {
-            s.session_key == session_key
+            s.session_key == effective_key
                 && timestamp_ms.saturating_sub(s.last_ms) <= SCREEN_COALESCE_IDLE_MS
                 && timestamp_ms >= s.last_ms.saturating_sub(5_000)
         });
@@ -1102,7 +1290,17 @@ impl PerceptionCoalescer {
             s.last_ms = timestamp_ms.max(s.last_ms);
             let added: Vec<String> = lines
                 .into_iter()
-                .filter(|l| s.seen_lines.insert(l.to_lowercase()))
+                .filter(|l| {
+                    let norm = l.to_lowercase();
+                    if s.seen_lines.contains(&norm) {
+                        false
+                    } else {
+                        if s.seen_lines.len() >= MAX_SCREEN_SEEN_LINES {
+                            s.seen_lines.clear();
+                        }
+                        s.seen_lines.insert(norm)
+                    }
+                })
                 .collect();
             (s.entry_id, s.dedupe_key.clone(), false, added)
         } else {
@@ -1111,10 +1309,10 @@ impl PerceptionCoalescer {
             let mut seen = BTreeSet::new();
             let added: Vec<String> = lines
                 .into_iter()
-                .filter(|l| seen.insert(l.to_lowercase()))
+                .filter(|l| seen.len() < MAX_SCREEN_SEEN_LINES && seen.insert(l.to_lowercase()))
                 .collect();
             st.screen = Some(ActiveScreenSession {
-                session_key: session_key.to_owned(),
+                session_key: effective_key.to_owned(),
                 dedupe_key: dk.clone(),
                 entry_id: id,
                 last_ms: timestamp_ms,
@@ -1134,6 +1332,7 @@ impl PerceptionCoalescer {
         } else {
             new_lines.join("\n")
         };
+        let context_tag = work_context.and_then(|c| work_context_kind_tag(c.kind));
         let entry = if !is_new
             && let Ok(Some(mut existing)) = self.kb.get_timeline_entry(entry_id)
         {
@@ -1148,6 +1347,11 @@ impl PerceptionCoalescer {
             }
             if existing.project_id.is_none() && clean_project.is_some() {
                 existing.project_id = clean_project.clone();
+            }
+            if let Some(tag) = context_tag
+                && !existing.tags.iter().any(|t| t == tag)
+            {
+                existing.tags.push(tag.to_owned());
             }
             if let Some(sr) = source_ref.clone() {
                 existing.push_source_ref(sr);
@@ -1167,7 +1371,12 @@ impl PerceptionCoalescer {
             existing.updated_ms = ts;
             existing
         } else {
-            let header = if window_title.trim().is_empty() {
+            let clean_topic = work_context
+                .map(|c| c.topic_stem.trim())
+                .filter(|t| !t.is_empty());
+            let header = if let Some(topic) = clean_topic {
+                format!("窗口记录 · {}", truncate_chars(topic, 48))
+            } else if window_title.trim().is_empty() {
                 format!("窗口记录 · {}", truncate_chars(display_label, 48))
             } else {
                 format!("窗口记录 · {}", truncate_chars(window_title, 48))
@@ -1193,6 +1402,10 @@ impl PerceptionCoalescer {
                 source_ref.as_ref(),
                 ts,
             );
+            let mut tags = vec!["自动感知".into(), "窗口".into()];
+            if let Some(tag) = context_tag {
+                tags.push(tag.to_owned());
+            }
             StoredTimelineEntry {
                 id: entry_id,
                 entry_type: "work_event".into(),
@@ -1202,7 +1415,7 @@ impl PerceptionCoalescer {
                 occurred_date: date,
                 occurred_time: hm,
                 occurred_ms: timestamp_ms,
-                tags: vec!["自动感知".into(), "窗口".into()],
+                tags,
                 project_id: clean_project,
                 person_ids: linked_people,
                 todo_status: None,
@@ -1215,7 +1428,7 @@ impl PerceptionCoalescer {
                 deleted: false,
             }
         };
-        self.kb.upsert_timeline_entry(&entry).ok()?;
+        self.kb.upsert_timeline_entry_background(&entry).ok()?;
         Some(entry_id)
     }
 
@@ -1280,7 +1493,7 @@ pub(crate) fn run_auto_archive_at(
 ) -> Result<AutoArchiveResult, UiError> {
     let days = after_days.clamp(1, 3650);
     let cutoff_ms = current_ms.saturating_sub(i64::from(days) * 86_400_000);
-    let entries = kb.list_timeline_entries(false)?;
+    let entries = kb.list_timeline_entries_before(cutoff_ms)?;
     let archives = kb.list_archives()?;
     let mut targets = Vec::new();
     for entry in entries {

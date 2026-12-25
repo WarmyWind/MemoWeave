@@ -17,6 +17,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,6 +29,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import memoweave.capture.OFFLINE_DRAFT_BADGE
 import memoweave.capture.SpeakerClaimRecord
+import memoweave.capture.VoiceBookmark
+import memoweave.capture.VoiceBookmarkCategory
+import memoweave.capture.VoiceBookmarkMomentTarget
+import memoweave.capture.formatBookmarkOffset
+import memoweave.capture.formatVoiceBookmarkCardTitle
+import memoweave.capture.resolveBookmarkLabelOnCategorySwitch
 import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileTaskItem
 import memoweave.syncwire.MobileTimelineItem
@@ -36,7 +43,11 @@ import memoweave.ui.graph.graphKindBadge
 import memoweave.ui.theme.MemoWeaveIcons
 import memoweave.ui.theme.MemoWeaveTheme
 import memoweave.ui.theme.SyncDialogSystemBars
+import memoweave.ui.voiceBookmarkCategoryColors
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 private val ENTRY_TYPES = listOf(
     "note" to "笔记",
@@ -351,6 +362,7 @@ fun TimelineDetailSheet(
     onCopyText: (String) -> Unit,
     onAddFollowupNote: (title: String, body: String) -> Unit,
     onDismiss: () -> Unit,
+    onConvertToTodo: ((title: String, body: String) -> Unit)? = null,
     speakerClaims: Map<String, SpeakerClaimRecord> = emptyMap(),
     onClaimSpeaker: (sourceId: String, personName: String, enrollVoiceprint: Boolean) -> Unit = { _, _, _ -> },
     allNodes: List<MobileKbNode> = emptyList(),
@@ -387,18 +399,35 @@ fun TimelineDetailSheet(
                     val isTodo = item.entry_type == "todo"
                     val isDone = item.todo_status == "done" || item.todo_status == "completed"
                     val isVoice = isVoiceTimelineItem(item)
+                    val isBookmark = isVoiceBookmarkTimelineItem(item)
+                    val isDecision = item.entry_type.equals("decision", ignoreCase = true)
+                    val isMeeting = isMeetingTimelineItem(item)
+                    val (badgeBg, badgeFg) = timelineEntryBadgeColors(item)
                     val localClaim = speakerClaims[item.id]
                     val resolvedSpeaker = resolveSpeakerDisplay(localClaim, extractSpeakerTrackMeta(item))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Surface(shape = RoundedCornerShape(99.dp), color = colors.brandSoft) {
-                            Text(
-                                timelineEntryBadgeLabel(item),
-                                style = MaterialTheme.typography.labelSmall.copy(color = colors.brandDark),
+                        Surface(shape = RoundedCornerShape(99.dp), color = badgeBg) {
+                            Row(
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                            )
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (isBookmark) {
+                                    Icon(
+                                        MemoWeaveIcons.StarFilled,
+                                        contentDescription = null,
+                                        tint = colors.amber,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                                Text(
+                                    timelineEntryBadgeLabel(item),
+                                    style = MaterialTheme.typography.labelSmall.copy(color = badgeFg),
+                                )
+                            }
                         }
                         Text(
                             "${item.occurred_date} ${item.occurred_time} · ${sourceTypeLabel(item.source_type)}",
@@ -537,6 +566,19 @@ fun TimelineDetailSheet(
                             Icon(MemoWeaveIcons.Person, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(if (localClaim != null) "修改说话人" else "认领说话人")
+                        }
+                    }
+                    if (!isTodo && onConvertToTodo != null && (isDecision || isMeeting || isBookmark)) {
+                        OutlinedButton(
+                            onClick = { onDismiss(); onConvertToTodo(cleanTitle, cleanBody) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.brandBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                        ) {
+                            Icon(MemoWeaveIcons.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("转为待办")
                         }
                     }
                     if (isTodo) {
@@ -714,5 +756,425 @@ fun TimelineDetailSheet(
                 onClaimSpeaker(sid, name, enroll)
             },
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun VoiceBookmarkDetailSheet(
+    bookmark: VoiceBookmark,
+    zone: ZoneId,
+    correlatedMoment: VoiceBookmarkMomentTarget?,
+    onSave: (category: String, label: String, note: String) -> Unit,
+    onJumpToTranscript: (MobileTimelineItem) -> Unit,
+    onJumpToLocalAudio: (LocalTimelineRow) -> Unit,
+    onConvertToTodo: (title: String, body: String) -> Unit,
+    onConvertToNote: (title: String, body: String) -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MemoWeaveTheme.colors
+    val focusManager = LocalFocusManager.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val offsetStr = remember(bookmark.offsetMs) { formatBookmarkOffset(bookmark.offsetMs) }
+    val clockStr = remember(bookmark.createdMs, zone) {
+        runCatching {
+            Instant.ofEpochMilli(bookmark.createdMs).atZone(zone).format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+        }.getOrDefault("")
+    }
+
+    var selectedCategory by remember(bookmark.id) { mutableStateOf(bookmark.categoryEnum) }
+    var labelText by remember(bookmark.id) { mutableStateOf(bookmark.label) }
+    var noteText by remember(bookmark.id) { mutableStateOf(bookmark.note) }
+    val isDirty = selectedCategory != bookmark.categoryEnum ||
+        labelText.trim() != bookmark.label.trim() ||
+        noteText.trim() != bookmark.note.trim()
+
+    fun buildPrefillTitle(): String {
+        val edited = labelText.trim()
+        return if (edited.isNotEmpty()) edited else formatVoiceBookmarkCardTitle(bookmark)
+    }
+
+    fun buildPrefillBody(): String = buildString {
+        val noteClean = noteText.trim()
+        if (noteClean.isNotEmpty()) {
+            append(noteClean)
+            append("\n")
+        }
+        append("语音重点（偏移 $offsetStr")
+        if (clockStr.isNotEmpty()) append(" · $clockStr")
+        append("）")
+        when (correlatedMoment) {
+            is VoiceBookmarkMomentTarget.SyncedTranscript -> {
+                correlatedMoment.matchedExcerpt?.takeIf { it.isNotBlank() }?.let { excerpt ->
+                    append("\n关联转写：")
+                    append(excerpt)
+                }
+            }
+            is VoiceBookmarkMomentTarget.LocalRecording -> {
+                correlatedMoment.draftText?.takeIf { it.isNotBlank() }?.let { draft ->
+                    append("\n录音草稿：")
+                    append(draft.take(120))
+                }
+            }
+            null -> Unit
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.textPrimary,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.border) },
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+    ) {
+        SyncDialogSystemBars(darkTheme = colors.isDark)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        MemoWeaveIcons.StarFilled,
+                        contentDescription = null,
+                        tint = colors.amber,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        "语音重点标记",
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        ),
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = colors.amberSurface,
+                    border = BorderStroke(1.dp, colors.amberBorder),
+                ) {
+                    Text(
+                        if (clockStr.isNotEmpty()) "$offsetStr · $clockStr" else offsetStr,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum",
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.amberText,
+                        ),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                VoiceBookmarkCategory.entries.forEach { cat ->
+                    val selected = selectedCategory == cat
+                    val (catBg, catFg) = voiceBookmarkCategoryColors(cat)
+                    Surface(
+                        onClick = {
+                            labelText = resolveBookmarkLabelOnCategorySwitch(
+                                currentLabel = labelText,
+                                previousCategory = selectedCategory,
+                                nextCategory = cat,
+                                offsetMs = bookmark.offsetMs,
+                            )
+                            selectedCategory = cat
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 36.dp)
+                            .semantics { contentDescription = "分类：${cat.label}${if (selected) "，已选中" else ""}" },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) catBg else colors.surfaceMuted,
+                        border = BorderStroke(1.dp, if (selected) catFg.copy(alpha = 0.55f) else colors.border),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = cat.label,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = if (selected) catFg else colors.textSecondary,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            when (correlatedMoment) {
+                is VoiceBookmarkMomentTarget.SyncedTranscript -> {
+                    val cleanTitle = sanitizeDisplayText(correlatedMoment.item.title)
+                        .ifEmpty { correlatedMoment.item.title.trim() }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.surfaceMuted,
+                        border = BorderStroke(1.dp, colors.brandBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(shape = RoundedCornerShape(99.dp), color = colors.brandSoft) {
+                                    Text(
+                                        "已关联电脑转写",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = colors.brandDark,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Text(
+                                    correlatedMoment.item.occurred_time,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.textMuted,
+                                )
+                            }
+                            Text(
+                                cleanTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            correlatedMoment.matchedExcerpt?.takeIf { it.isNotBlank() }?.let { excerpt ->
+                                Text(
+                                    excerpt,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    onJumpToTranscript(correlatedMoment.item)
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.brand,
+                                    contentColor = colors.onBrand,
+                                ),
+                            ) {
+                                Text("定位到关联转写", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+                is VoiceBookmarkMomentTarget.LocalRecording -> {
+                    val row = correlatedMoment.row
+                    val recClock = row.occurred?.atZone(zone)?.format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+                        ?: "本机录音"
+                    val recDur = formatSegmentDuration(row.durationMs)
+                    val recStatus = when {
+                        row.processed -> "电脑已整理"
+                        row.onComputer -> "电脑已保存"
+                        else -> "本机已加密保存"
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.surfaceMuted,
+                        border = BorderStroke(1.dp, colors.brandBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(shape = RoundedCornerShape(99.dp), color = colors.brandSoft) {
+                                    Text(
+                                        "已关联本机录音",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = colors.brandDark,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Text(
+                                    recStatus,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.textMuted,
+                                )
+                            }
+                            Text(
+                                "录音时间 $recClock$recDur",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                    color = colors.textPrimary,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            correlatedMoment.draftText?.takeIf { it.isNotBlank() }?.let { draft ->
+                                Text(
+                                    draft,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    onJumpToLocalAudio(row)
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.brand,
+                                    contentColor = colors.onBrand,
+                                ),
+                            ) {
+                                Text("定位到关联录音", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+                null -> {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.surfaceMuted,
+                        border = BorderStroke(1.dp, colors.border),
+                    ) {
+                        Text(
+                            "暂未匹配到同一时段的录音或转写，仍可编辑备注、转为待办或手记。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = labelText,
+                onValueChange = { labelText = it },
+                label = { Text("标记标题") },
+                placeholder = { Text("例如：下周评审前完成架构确认") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            )
+            OutlinedTextField(
+                value = noteText,
+                onValueChange = { noteText = it },
+                label = { Text("补充备注") },
+                placeholder = { Text("记下现场上下文、决策理由或待跟进事项…") },
+                minLines = 2,
+                maxLines = 5,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        focusManager.clearFocus()
+                        if (isDirty) {
+                            onSave(selectedCategory.key, labelText, noteText)
+                        }
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            )
+
+            Button(
+                onClick = { onSave(selectedCategory.key, labelText, noteText) },
+                enabled = isDirty,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.brand,
+                    contentColor = colors.onBrand,
+                    disabledContainerColor = colors.disabledContainer,
+                    disabledContentColor = colors.disabledContent,
+                ),
+            ) {
+                Text(if (isDirty) "保存修改" else "当前内容已保存", maxLines = 1)
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onConvertToTodo(buildPrefillTitle(), buildPrefillBody())
+                    },
+                    modifier = Modifier.weight(1.1f).heightIn(min = 42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.brandBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.brandDark),
+                ) {
+                    Text("转为待办", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onConvertToNote(buildPrefillTitle(), buildPrefillBody())
+                    },
+                    modifier = Modifier.weight(1.1f).heightIn(min = 42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("转为手记", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onDelete()
+                    },
+                    modifier = Modifier.weight(0.9f).heightIn(min = 42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.liveRed),
+                    border = BorderStroke(1.dp, colors.liveRedBorder),
+                ) {
+                    Text("删除", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }

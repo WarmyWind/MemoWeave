@@ -13,6 +13,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +34,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +59,7 @@ import memoweave.ui.theme.*
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 fun computeLiveBookmarkOffsetMs(
     status: CaptureStatus,
@@ -429,6 +433,7 @@ fun RecentVoiceBookmarksList(
     bookmarks: List<VoiceBookmark>,
     onDelete: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onSelectBookmark: ((VoiceBookmark) -> Unit)? = null,
 ) {
     if (bookmarks.isEmpty()) return
     val colors = MemoWeaveTheme.colors
@@ -486,35 +491,51 @@ fun RecentVoiceBookmarksList(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Surface(shape = RoundedCornerShape(6.dp), color = catBg) {
+                    val infoModifier = if (onSelectBookmark != null) {
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .semantics { contentDescription = "打开语音重点标记 ${cat.label} $offset 详情" }
+                            .clickable { onSelectBookmark(bookmark) }
+                            .padding(vertical = 3.dp)
+                    } else {
+                        Modifier.weight(1f)
+                    }
+                    Row(
+                        modifier = infoModifier,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = catBg) {
+                            Text(
+                                cat.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = catFg,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                maxLines = 1,
+                            )
+                        }
                         Text(
-                            cat.label,
+                            offset,
                             style = MaterialTheme.typography.labelSmall.copy(
-                                color = catFg,
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum",
                                 fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
                             ),
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             maxLines = 1,
                         )
+                        Text(
+                            text = bookmark.note.ifBlank { timeStr },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                    Text(
-                        offset,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum",
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        ),
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = bookmark.note.ifBlank { timeStr },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
                     IconButton(
                         onClick = { onDelete(bookmark.id) },
                         modifier = Modifier.size(28.dp),
@@ -536,7 +557,7 @@ fun formatClockDuration(seconds: Long): String {
     val safe = seconds.coerceAtLeast(0L)
     val mins = safe / 60
     val secs = safe % 60
-    return "%02d:%02d".format(mins, secs)
+    return String.format(Locale.ROOT, "%02d:%02d", mins, secs)
 }
 
 @Composable
@@ -819,6 +840,7 @@ fun RecordingCard(
     recentBookmarks: List<VoiceBookmark> = emptyList(),
     onAddBookmark: ((VoiceBookmarkCategory, Long) -> VoiceBookmark?)? = null,
     onDeleteBookmark: ((String) -> Unit)? = null,
+    onSelectBookmark: ((VoiceBookmark) -> Unit)? = null,
     onSyncStatsClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1129,6 +1151,7 @@ fun RecordingCard(
                 RecentVoiceBookmarksList(
                     bookmarks = recentBookmarks,
                     onDelete = onDeleteBookmark,
+                    onSelectBookmark = onSelectBookmark,
                 )
             }
         }

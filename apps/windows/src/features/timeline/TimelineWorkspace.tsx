@@ -7,8 +7,11 @@ import {
 import { toast } from 'sonner';
 import {
   kbArchiveItems,
+  kbCompleteCommitment,
   kbCreateTimelineEntry,
   kbDeleteTimelineEntry,
+  kbGetDailyDigest,
+  kbListOpenCommitments,
   kbQueryTimeline,
   kbRestoreTimelineEntry,
   kbSmartCurateTimeline,
@@ -16,6 +19,8 @@ import {
   kbUpdateTimelineEntry,
   type Item,
   type KbArchiveMode,
+  type KbDailyDigestView,
+  type KbOpenCommitmentsView,
   type KbTimelineEntry,
   type KbTimelineSnapshot,
 } from '../../bridge';
@@ -32,6 +37,7 @@ import { DailyPulseStrip } from './DailyPulseStrip';
 import {
   computeDesktopDailyPulse,
   filterEntriesByPulseFocus,
+  isLegacyCommitmentIpcFallbackError,
   MODALITY_LABEL_BY_KIND,
   type DailyPulseModalityKind,
 } from './dailyPulseHelpers';
@@ -233,6 +239,8 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   } = props;
 
   const [snapshot, setSnapshot] = useState<KbTimelineSnapshot | null>(null);
+  const [digestView, setDigestView] = useState<KbDailyDigestView | null>(null);
+  const [globalCommitments, setGlobalCommitments] = useState<KbOpenCommitmentsView | null>(null);
   const [loading, setLoading] = useState(false);
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [archiveMode, setArchiveMode] = useState<KbArchiveMode>('active');
@@ -290,6 +298,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   useEffect(() => {
     if (!deleteDialogEntry) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape' && !busy) {
         e.preventDefault();
         e.stopPropagation();
@@ -307,6 +316,8 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     const ticket = ++gen.current;
     if (!memoryReady) {
       setSnapshot(null);
+      setDigestView(null);
+      setGlobalCommitments(null);
       return;
     }
     setLoading(true);
@@ -314,15 +325,27 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     async function load() {
       const call = ++latestCall;
       try {
-        const snap = await kbQueryTimeline({
-          date: effectiveAllDates ? null : (date || null),
-          source_types: sourceFilter === 'all' ? [] : [sourceFilter],
-          project_id: projectFilter || null,
-          person_id: personFilter || null,
-          query: debouncedQuery || null,
-          archive_mode: archiveMode,
-        });
-        if (ticket === gen.current && call === latestCall) setSnapshot(snap);
+        const [snap, dig, commits] = await Promise.all([
+          kbQueryTimeline({
+            date: effectiveAllDates ? null : (date || null),
+            source_types: sourceFilter === 'all' ? [] : [sourceFilter],
+            project_id: projectFilter || null,
+            person_id: personFilter || null,
+            query: debouncedQuery || null,
+            archive_mode: archiveMode,
+          }),
+          archiveMode === 'archived'
+            ? Promise.resolve(null)
+            : kbGetDailyDigest({ date: effectiveAllDates ? null : (date || null), days: 1, limit: 20 }).catch(() => null),
+          archiveMode === 'archived'
+            ? Promise.resolve(null)
+            : kbListOpenCommitments({ status: 'open', limit: 25 }).catch(() => null),
+        ]);
+        if (ticket === gen.current && call === latestCall) {
+          setSnapshot(snap);
+          setDigestView(dig);
+          setGlobalCommitments(commits);
+        }
       } catch {
         // Native items still render if KB query transiently fails
       } finally {
@@ -406,8 +429,10 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
         allDatesMode: effectiveAllDates,
         archiveMode,
         personLabelById,
+        digest: digestView,
+        globalCommitments,
       }),
-    [entries, date, today, effectiveAllDates, archiveMode, personLabelById],
+    [entries, date, today, effectiveAllDates, archiveMode, personLabelById, digestView, globalCommitments],
   );
 
   useEffect(() => {
@@ -577,8 +602,39 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
       return { ...prev, items: toggleEntryTodoOptimistically(prev.items, entry.id).next };
     });
     try {
-      await kbUpdateTimelineEntry({ entry_id: entry.id, todo_status: nextStatus });
-      toast.success(nextStatus === 'done' ? '待办已标记完成' : '待办已重新打开');
+      try {
+        await kbCompleteCommitment({ entry_id: entry.id, todo_status: nextStatus });
+      } catch (completeErr) {
+        if (!isLegacyCommitmentIpcFallbackError(completeErr)) throw completeErr;
+        await kbUpdateTimelineEntry({ entry_id: entry.id, todo_status: nextStatus });
+      }
+      toast.success(nextStatus === 'done' ? '待办已标记完成' : '待办已重新打开', {
+        duration: 4200,
+        action: {
+          label: '撤销',
+          onClick: () => {
+            const revertStatus = (
+              previousStatus === 'done'
+                ? 'done'
+                : previousStatus === 'cancelled'
+                  ? 'cancelled'
+                  : 'open'
+            ) as 'done' | 'open' | 'cancelled';
+            void kbCompleteCommitment({ entry_id: entry.id, todo_status: revertStatus })
+              .catch(undoErr => {
+                if (!isLegacyCommitmentIpcFallbackError(undoErr)) throw undoErr;
+                return kbUpdateTimelineEntry({ entry_id: entry.id, todo_status: revertStatus === 'done' ? 'done' : 'open' });
+              })
+              .then(() => {
+                toast.success('已撤销待办状态变更');
+                triggerReload();
+              })
+              .catch(err => {
+                toast.error(err instanceof Error ? err.message : '撤销待办状态失败');
+              });
+          },
+        },
+      });
       triggerReload();
     } catch (err) {
       setSnapshot(prev => {
@@ -892,6 +948,13 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
         onToggleTodoFocus={() => {
           setModalityFocus(null);
           setTodoFocusOnly(prev => !prev);
+        }}
+        onOpenAllDateTodos={() => {
+          setArchiveMode('active');
+          setSourceFilter('all');
+          setModalityFocus(null);
+          setAllDatesMode(true);
+          setTodoFocusOnly(true);
         }}
         onSelectModalityFocus={nextModality => {
           setTodoFocusOnly(false);

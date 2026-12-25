@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { AppWindow, FolderKanban } from 'lucide-react';
 import { toast } from 'sonner';
 import {
+  kbCompleteCommitment,
   pickLocalFolder,
   request,
   type AgentSelection,
@@ -11,6 +12,7 @@ import {
   type BuiltinTurnTarget,
   type ChatCitation,
   type KbNodesChatContextPayload,
+  type OpenCommitment,
   type SavedChatSession,
   type SavedChatTurn,
 } from '../../bridge';
@@ -41,6 +43,7 @@ import { BuiltinToolApproval } from './BuiltinToolApproval';
 import { BuiltinArchiveThread, BuiltinArchiveTurnArticle, BuiltinAsideRail, BuiltinLiveTurnArticle } from './BuiltinTurnViews';
 import { BuiltinVersionChoice } from './BuiltinVersionChoice';
 import { BuiltinWindowPicker } from './BuiltinWindowPicker';
+import { resolveCommitmentTimelineEntryId, resolveInsightSourceAction } from './chatEvidenceInsights';
 import {
   EGRESS_BUDGET_ACTION_LABEL,
   isEgressBudgetError,
@@ -94,6 +97,7 @@ export function BuiltinChatPane({
   memoryQueryAllowed,
   onPreparationTask,
   onModelSettings,
+  onOpenEvent,
   onOpenGraphNode,
   onDataChanged,
   folderImportTrigger = null,
@@ -129,6 +133,7 @@ export function BuiltinChatPane({
   memoryQueryAllowed: boolean;
   onPreparationTask: (id: string) => void;
   onModelSettings: () => void;
+  onOpenEvent?: (eventId: string) => void;
   onOpenGraphNode?: (nodeId: string) => void;
   onDataChanged?: () => void;
   folderImportTrigger?: FolderImportTriggerRequest | null;
@@ -314,7 +319,7 @@ export function BuiltinChatPane({
     if (!liveTurns.length) return;
     const turns = mergeBuiltinSessionTurns(adoptedPrefixTurns, builtinSaved, localTurns);
     const activeId = resolveBuiltinPersistedSessionId(adoptedSessionId, session?.id, localSessionId);
-    const sig = JSON.stringify([activeId, turns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.workspace_view ?? null])]);
+    const sig = JSON.stringify([activeId, turns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.decision_evolutions?.length ?? 0, t.open_commitments?.length ?? 0, t.cross_modal_evidence?.length ?? 0, t.workspace_view ?? null])]);
     if (sig === lastSavedSig.current) return;
     lastSavedSig.current = sig;
     const existing =
@@ -961,6 +966,73 @@ export function BuiltinChatPane({
     onModelSettingsRef.current();
   }, []);
 
+  const [completedCommitmentIds, setCompletedCommitmentIds] = useState<Set<string>>(() => new Set());
+
+  const handleCompleteCommitment = useCallback(async (commitment: OpenCommitment) => {
+    const entryId = resolveCommitmentTimelineEntryId(commitment);
+    if (!entryId) {
+      toast.info('该线索源自非待办原始记录，已为你保留在对话摘要中');
+      throw new Error('non_timeline_commitment');
+    }
+    setCompletedCommitmentIds(prev => new Set(prev).add(commitment.id));
+    try {
+      const res = await kbCompleteCommitment({ entry_id: entryId, todo_status: 'done' });
+      onDataChanged?.();
+      toast.success(`已完成「${commitment.text.slice(0, 22)}」`, {
+        duration: 4500,
+        action: {
+          label: '撤销',
+          onClick: () => {
+            const revert = (
+              res.previous_status === 'done'
+                ? 'done'
+                : res.previous_status === 'cancelled'
+                  ? 'cancelled'
+                  : 'open'
+            ) as 'done' | 'open' | 'cancelled';
+            void kbCompleteCommitment({ entry_id: entryId, todo_status: revert })
+              .then(() => {
+                setCompletedCommitmentIds(prev => {
+                  const next = new Set(prev);
+                  next.delete(commitment.id);
+                  return next;
+                });
+                onDataChanged?.();
+                toast.success('已撤销待办完成状态');
+              })
+              .catch(err => {
+                toast.error(err instanceof Error ? err.message : '撤销待办状态失败');
+              });
+          },
+        },
+      });
+    } catch (err) {
+      setCompletedCommitmentIds(prev => {
+        const next = new Set(prev);
+        next.delete(commitment.id);
+        return next;
+      });
+      toast.warning(err instanceof Error ? err.message : '该承诺暂无法直接标记，可在时间线核对');
+      throw err;
+    }
+  }, [onDataChanged]);
+
+  const handleInspectInsightSource = useCallback((turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => {
+    const action = resolveInsightSourceAction(sourceId, label, citations, {
+      hasOpenEvent: Boolean(onOpenEvent),
+      hasOpenGraphNode: Boolean(onOpenGraphNode),
+    });
+    if (action.kind === 'citation') {
+      toggleSources(turnId, citations, action.citationId);
+    } else if (action.kind === 'timeline' && onOpenEvent) {
+      onOpenEvent(action.eventId);
+    } else if (action.kind === 'graph_node' && onOpenGraphNode) {
+      onOpenGraphNode(action.nodeId);
+    } else if (action.kind === 'sources_drawer') {
+      toggleSources(turnId, citations);
+    }
+  }, [toggleSources, onOpenEvent, onOpenGraphNode]);
+
   const orderedLiveItems = useMemo(() => {
     type LiveRow =
       | { kind: 'builtin'; id: string; createdAtMs: number; turn: BuiltinTurn }
@@ -1218,6 +1290,9 @@ export function BuiltinChatPane({
                       onToggleSources={toggleSources}
                       onRetryPrompt={handleRetryArchivePrompt}
                       onCloseArchive={handleCloseArchive}
+                      completedCommitmentIds={completedCommitmentIds}
+                      onCompleteCommitment={handleCompleteCommitment}
+                      onInspectSource={handleInspectInsightSource}
                     />
                   )}
 
@@ -1235,6 +1310,9 @@ export function BuiltinChatPane({
                         onPreparationTask={onPreparationTask}
                         onToggleSources={toggleSources}
                         onRetryPrompt={adoptedArchiveMeta ? handleRetryPrefixPrompt : undefined}
+                        completedCommitmentIds={completedCommitmentIds}
+                        onCompleteCommitment={handleCompleteCommitment}
+                        onInspectSource={handleInspectInsightSource}
                       />
                     ))}
 
@@ -1275,6 +1353,9 @@ export function BuiltinChatPane({
                           onSessionUpdated={handleLiveSessionUpdated}
                           onError={handleLiveError}
                           onToggleSources={toggleSources}
+                          completedCommitmentIds={completedCommitmentIds}
+                          onCompleteCommitment={handleCompleteCommitment}
+                          onInspectSource={handleInspectInsightSource}
                           onModelSettings={handleModelSettings}
                         />
                       );

@@ -599,6 +599,94 @@ export interface VoiceBookmarkItem {
   created_at: number;
 }
 
+export interface KbDailyDigestStats {
+  timeline_count: number;
+  active_node_count: number;
+  open_commitment_count: number;
+  voice_bookmark_count: number;
+  by_entry_type: Record<string, number>;
+}
+
+export interface KbDailyDigestTimelineItem {
+  id: string;
+  entry_type: string;
+  title: string;
+  body_preview: string;
+  occurred_date: string;
+  occurred_time: string;
+  project_id?: string | null;
+  todo_status?: string | null;
+  tags: string[];
+  source_label?: string | null;
+  work_date: string;
+  recency_status: string;
+}
+
+export interface KbDailyDigestNodeItem {
+  id: string;
+  kind: string;
+  title: string;
+  summary: string;
+  tags: string[];
+  work_date: string;
+  recency_status: string;
+}
+
+export interface KbDailyDigestCommitmentItem {
+  id: string;
+  title: string;
+  occurred_date: string;
+  project_id?: string | null;
+  todo_status: string;
+  overdue: boolean;
+}
+
+export interface KbDailyDigestView {
+  current_date: string;
+  date_from: string;
+  date_to: string;
+  days: number;
+  stats: KbDailyDigestStats;
+  timeline_entries: KbDailyDigestTimelineItem[];
+  active_nodes: KbDailyDigestNodeItem[];
+  open_commitments: KbDailyDigestCommitmentItem[];
+  voice_bookmarks: VoiceBookmarkItem[];
+}
+
+export interface KbCommitmentItem {
+  id: string;
+  source: 'timeline_todo' | 'work_task' | string;
+  title: string;
+  body_preview: string;
+  occurred_date?: string | null;
+  occurred_time?: string | null;
+  project_id?: string | null;
+  person_ids?: string[];
+  tags?: string[];
+  due_display?: string | null;
+  due_original?: string | null;
+  todo_status: string;
+  overdue: boolean;
+  work_date?: string | null;
+  recency_status?: string | null;
+  read_only?: boolean | null;
+}
+
+export interface KbOpenCommitmentsView {
+  current_date: string;
+  status_filter: string;
+  total_matched: number;
+  overdue_count: number;
+  commitments: KbCommitmentItem[];
+}
+
+export interface KbCommitmentCompletedView {
+  entry: KbTimelineEntry;
+  previous_status?: string | null;
+  current_status: string;
+  undo_available: boolean;
+}
+
 export type KbAction =
   | { kind: 'kb_list_graph'; query?: KbGraphQuery }
   | { kind: 'kb_create_node'; input: KbCreateNodeInput }
@@ -698,6 +786,27 @@ export type KbAction =
       timeline_entry_id: string;
       project_id?: string | null;
       new_project_title?: string | null;
+    }
+  | {
+      kind: 'kb_get_daily_digest';
+      date?: string | null;
+      days?: number | null;
+      limit?: number | null;
+    }
+  | {
+      kind: 'kb_list_open_commitments';
+      status?: 'open' | 'done' | 'all' | null;
+      query?: string | null;
+      project_id?: string | null;
+      date_from?: string | null;
+      date_to?: string | null;
+      limit?: number | null;
+    }
+  | {
+      kind: 'kb_complete_commitment';
+      entry_id: string;
+      todo_status: 'done' | 'open' | 'cancelled';
+      note?: string | null;
     };
 
 export type KbView =
@@ -742,4 +851,7 @@ export type KbView =
   | { kind: 'watched_folders'; folders: WatchedFolderItem[] }
   | { kind: 'watched_folder_scan_result'; results: WatchedFolderScanSummary[] }
   | { kind: 'voice_bookmark'; bookmark: VoiceBookmarkItem }
-  | { kind: 'voice_bookmarks'; bookmarks: VoiceBookmarkItem[] };
+  | { kind: 'voice_bookmarks'; bookmarks: VoiceBookmarkItem[] }
+  | { kind: 'kb_daily_digest'; digest: KbDailyDigestView }
+  | { kind: 'kb_open_commitments'; result: KbOpenCommitmentsView }
+  | { kind: 'kb_commitment_completed'; result: KbCommitmentCompletedView };

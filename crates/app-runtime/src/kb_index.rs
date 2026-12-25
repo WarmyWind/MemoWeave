@@ -264,6 +264,118 @@ pub(crate) fn mask_ascii_word(hay: &str, word: &str) -> String {
     out
 }
 
+/// Decomposes comparative or dual-entity bridge queries into balanced per-entity facets so
+/// neither side of a comparison (`"对比星河支付和青鸾风控的架构与预算差异"`,
+/// `"顾寒川和太白推理算力池通过哪个核心项目关联？"`, `"Compare StarBridge vs Polaris"`) is
+/// starved out of top-K recall by a longer or higher-degree counterpart.
+/// Returns empty `Vec` on single-entity or non-comparative queries (zero overhead).
+pub(crate) fn decompose_comparative_query(query: &str) -> Vec<String> {
+    let q = query.trim();
+    if q.chars().count() < 6 {
+        return Vec::new();
+    }
+    let active = q
+        .rsplit_once("当前追问：")
+        .or_else(|| q.rsplit_once("当前追问:"))
+        .map(|(_, tail)| tail.trim())
+        .unwrap_or(q);
+    let active_lc = active.to_lowercase();
+    const COMP_OR_BRIDGE_CUES: &[&str] = &[
+        "对比", "比较", "区别", "差异", "优劣", "异同", "各自", "分别", "哪个更", "谁更",
+        " vs ", "versus", "compare ", "通过哪个", "通过什么", "通过哪", "共同关联", "共同项目",
+        "有什么关联", "什么关系", "之间",
+    ];
+    if !COMP_OR_BRIDGE_CUES.iter().any(|c| active_lc.contains(c)) {
+        return Vec::new();
+    }
+
+    // Strip leading comparative wrappers
+    let mut core = active.trim_matches(|c: char| matches!(c, '？' | '?' | '。' | '!' | '！' | ' '));
+    for prefix in [
+        "请对比一下", "请比较一下", "对比一下", "比较一下", "请对比", "请比较", "帮我对比",
+        "帮我比较", "对比", "比较", "Compare ", "compare ",
+    ] {
+        if let Some(rest) = core.strip_prefix(prefix) {
+            core = rest.trim();
+            break;
+        }
+    }
+
+    // Split off trailing relational/bridge clauses or shared `"的..."` facet suffix
+    let mut shared_aspect = String::new();
+    for tail_cue in [
+        "通过哪个", "通过什么", "通过哪", "有什么关联", "什么关系", "之间", "有哪些差异",
+        "有什么差异", "有哪些区别", "有什么区别", "各自", "分别",
+    ] {
+        if let Some(pos) = core.find(tail_cue) {
+            core = core[..pos].trim();
+            break;
+        }
+    }
+    // Extract shared `"的<aspect>"` after the second entity (e.g. `"星河支付和青鸾风控的架构与预算差异"`).
+    if let Some(de_pos) = core.rfind('的') {
+        let before_de = core[..de_pos].trim();
+        let after_de = core[de_pos + '的'.len_utf8()..].trim();
+        let has_sep_before = [" vs ", " VS ", "与", "和", "跟", "以及", "、", " and "]
+            .iter()
+            .any(|sep| before_de.contains(sep));
+        if has_sep_before && !after_de.is_empty() {
+            core = before_de;
+            let mut asp = after_de;
+            for suf in ["差异", "区别", "优劣", "异同", "对比", "比较", "是什么", "有哪些", "如何"] {
+                if let Some(stripped) = asp.strip_suffix(suf) {
+                    asp = stripped.trim();
+                }
+            }
+            if asp.chars().count() >= 2 {
+                shared_aspect = asp.to_owned();
+            }
+        }
+    }
+
+    // Split remaining entity pair on the primary conjunction separator
+    let mut parts: Vec<&str> = Vec::new();
+    for sep in [" vs ", " VS ", " Vs ", "以及", "和", "与", "跟", "、", " and "] {
+        if let Some((left, right)) = core.split_once(sep) {
+            let l = left.trim();
+            let r = right.trim();
+            if l.chars().count() >= 2 && r.chars().count() >= 2 {
+                parts.push(l);
+                parts.push(r);
+                break;
+            }
+        }
+    }
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut facets: Vec<String> = Vec::new();
+    for raw in parts.into_iter().take(3) {
+        let clean = raw.trim_matches(|c: char| matches!(c, '「' | '」' | '《' | '》' | '"' | '\'' | ' '));
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        let (dbg, dasc) = extract_distinctive_terms(&clean.to_lowercase());
+        if dbg.is_empty() && dasc.is_empty() {
+            continue;
+        }
+        let facet = if shared_aspect.is_empty() {
+            clean.to_owned()
+        } else {
+            format!("{clean} {shared_aspect}")
+        };
+        if !facets.iter().any(|f| f.eq_ignore_ascii_case(&facet)) {
+            facets.push(facet);
+        }
+    }
+    if facets.len() >= 2 {
+        facets
+    } else {
+        Vec::new()
+    }
+}
+
 /// Extracts contiguous Han runs as plain `&'static str` pinyin syllable lists for ASR homophone
 /// resilience without per-character heap allocations.
 pub(crate) fn han_pinyin_runs(text: &str) -> Vec<(Vec<char>, Vec<&'static str>)> {
@@ -998,5 +1110,17 @@ mod tests {
         );
         assert_eq!(phonetic_title_match_score("章卫的周报", "张伟", &[]), 0.0);
         assert_eq!(phonetic_title_match_score("火星殖民基地", "星桥迁移工程", &[]), 0.0);
+
+        // 6. Multi-facet comparative & dual-entity bridge query decomposition
+        let comp = decompose_comparative_query("对比星河支付和青鸾风控的架构与预算差异");
+        assert_eq!(comp.len(), 2, "must split comparative pair: {comp:?}");
+        assert!(comp[0].contains("星河支付") && comp[0].contains("架构与预算"), "{comp:?}");
+        assert!(comp[1].contains("青鸾风控") && comp[1].contains("架构与预算"), "{comp:?}");
+
+        let bridge = decompose_comparative_query("顾寒川和太白推理算力池通过哪个核心项目关联？");
+        assert_eq!(bridge, vec!["顾寒川".to_owned(), "太白推理算力池".to_owned()]);
+
+        let non_comp = decompose_comparative_query("灯塔计划最新预算金额和总负责人");
+        assert!(non_comp.is_empty(), "single-entity query must not split: {non_comp:?}");
     }
 }

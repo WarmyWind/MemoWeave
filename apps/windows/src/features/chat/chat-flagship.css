@@ -2316,6 +2316,112 @@
   flex-wrap: wrap;
   gap: 5px;
 }
+.answer-intel-card.is-cross-modal {
+  border-inline-start-color: var(--aero-weave, #0D9488);
+}
+.answer-cross-modal-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.answer-cross-modal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 280px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.answer-cross-modal-chip.is-clickable {
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.answer-cross-modal-chip.is-clickable:hover {
+  border-color: color-mix(in srgb, var(--accent-fill) 45%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.answer-cross-mod-badge {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.answer-cross-mod-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.answer-cross-modal-chip small {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.answer-evo-node.is-clickable {
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.answer-evo-node.is-clickable:hover {
+  border-color: color-mix(in srgb, var(--accent-fill) 45%, var(--line));
+  background: var(--accent-soft);
+}
+.answer-meta-chip.is-link {
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.answer-meta-chip.is-link:hover {
+  border-color: color-mix(in srgb, var(--accent-fill) 45%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.answer-commitment-row.is-completed .answer-commitment-text {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.answer-commit-done-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.answer-commit-done-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--positive) 45%, var(--control-border));
+  background: var(--positive-surface);
+  color: var(--positive);
+}
+.answer-commit-done-btn.is-done {
+  border-color: color-mix(in srgb, var(--positive) 36%, transparent);
+  background: var(--positive-surface);
+  color: var(--positive);
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .answer-cross-modal-chip.is-clickable,
+  .answer-evo-node.is-clickable,
+  .answer-meta-chip.is-link,
+  .answer-commit-done-btn {
+    transition: none !important;
+  }
+}
 .answer-meta-chip {
   display: inline-flex;
   align-items: center;

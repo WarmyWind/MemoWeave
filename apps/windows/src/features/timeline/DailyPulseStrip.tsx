@@ -4,12 +4,14 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock,
   FileText,
   FolderKanban,
   Mic,
   Monitor,
   Sparkles,
   Square,
+  Star,
   StickyNote,
   User,
 } from 'lucide-react';
@@ -39,6 +41,7 @@ export function DailyPulseStrip({
   busy,
   onToggleCollapse,
   onToggleTodoFocus,
+  onOpenAllDateTodos,
   onSelectModalityFocus,
   onToggleTodo,
   onSelectEntry,
@@ -51,6 +54,7 @@ export function DailyPulseStrip({
   busy: boolean;
   onToggleCollapse: () => void;
   onToggleTodoFocus: () => void;
+  onOpenAllDateTodos?: () => void;
   onSelectModalityFocus: (next: DailyPulseModalityKind | null) => void;
   onToggleTodo: (entry: KbTimelineEntry) => void;
   onSelectEntry: (entryId: string) => void;
@@ -96,10 +100,32 @@ export function DailyPulseStrip({
                 </button>
               );
             })}
+            {pulse.voiceBookmarkCount > 0 && (
+              <span className="tl-pulse-meta-pill" data-testid="daily-pulse-bookmarks-pill" title="今日及近期语音重点标记数">
+                <Star size={11.5} strokeWidth={2} aria-hidden="true" />
+                <span>语音重点</span>
+                <strong>{pulse.voiceBookmarkCount}</strong>
+              </span>
+            )}
           </div>
         </div>
 
         <div className="tl-daily-pulse-actions">
+          {pulse.globalOpenCommitmentCount > pulse.openTodoCount && onOpenAllDateTodos && (
+            <button
+              type="button"
+              className="tl-pulse-global-pill"
+              data-testid="daily-pulse-global-commitments-btn"
+              title="查看全部日期中尚未收口的待办与承诺"
+              onClick={onOpenAllDateTodos}
+            >
+              <Clock size={12} strokeWidth={2} aria-hidden="true" />
+              <span>
+                跨日待跟进 {pulse.globalOpenCommitmentCount}
+                {pulse.overdueCommitmentCount > 0 ? ` · 含 ${pulse.overdueCommitmentCount} 项已过原定节点` : ''}
+              </span>
+            </button>
+          )}
           {(pulse.openTodoCount > 0 || todoFocusOnly) ? (
             <button
               type="button"

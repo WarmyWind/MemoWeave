@@ -119,6 +119,9 @@ impl DesktopPi {
         }
         view.method_options.clear();
         session.cancel.store(false, Ordering::Release);
+        if let Ok(mut ins) = session.turn_insights.lock() {
+            ins.clear();
+        }
         *session.epochs.lock().map_err(|_| failed())? = epochs.clone();
         *session.model_revision.lock().map_err(|_| failed())? = settings.revision;
         *session.authentication_stamp.lock().map_err(|_| failed())? = authentication;
@@ -135,6 +138,10 @@ impl DesktopPi {
             answer: String::new(),
             state: "preparing_model".into(),
             citations: vec![],
+            cross_modal_evidence: vec![],
+            cross_modal_links: vec![],
+            decision_evolutions: vec![],
+            open_commitments: vec![],
             tool_calls: 0,
             model_requests: 0,
             steps: vec![],
@@ -424,6 +431,14 @@ impl DesktopPi {
                                     turn.citations.extend(session.windows.citations());
                                     turn.citations.extend(session.documents.citations());
                                 }
+                                if let Ok(ins) = session.turn_insights.lock()
+                                    && !ins.is_empty()
+                                {
+                                    turn.cross_modal_evidence = ins.cross_modal_evidence.clone();
+                                    turn.cross_modal_links = ins.cross_modal_links.clone();
+                                    turn.decision_evolutions = ins.decision_evolutions.clone();
+                                    turn.open_commitments = ins.open_commitments.clone();
+                                }
                             }
                         }
                     }
@@ -572,6 +587,14 @@ impl DesktopPi {
                 }else{None};
                 if let Ok(Ok(result)) = &result {
                     turn.tool_calls = result.tool_calls;
+                }
+                if let Ok(ins) = session.turn_insights.lock()
+                    && !ins.is_empty()
+                {
+                    turn.cross_modal_evidence = ins.cross_modal_evidence.clone();
+                    turn.cross_modal_links = ins.cross_modal_links.clone();
+                    turn.decision_evolutions = ins.decision_evolutions.clone();
+                    turn.open_commitments = ins.open_commitments.clone();
                 }
                 if state == NoticeState::Completed
                     && turn.answer.trim().is_empty()

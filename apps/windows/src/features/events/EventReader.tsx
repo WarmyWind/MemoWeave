@@ -112,7 +112,7 @@ function stripConcatenatedBody(raw:string):string{
 }
 
 export function EventReader({item,restrictionRevision,refreshRevision=0,hideDataControl=false,onReviewSaved,onPerson}:{item:Item;restrictionRevision:number;refreshRevision?:number;hideDataControl?:boolean;onReviewSaved?:()=>void;onPerson?:(id:string)=>void}){
- const [detail,setDetail]=useState<EventDetail|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(true),[activeSource,setActiveSource]=useState<ActiveSourceSelection|null>(null);
+ const [detail,setDetail]=useState<EventDetail|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(true),[activeSource,setActiveSource]=useState<ActiveSourceSelection|null>(null),[pendingSeekMs,setPendingSeekMs]=useState<number|null>(null);
  const [correcting,setCorrecting]=useState(false),[feedbackNotice,setFeedbackNotice]=useState('');
  const [speakerReview,setSpeakerReview]=useState<{key:string;label:string;sourceSelection:ActiveSourceSelection}|null>(null);
  const [sourcesExpanded,setSourcesExpanded]=useState(false);
@@ -120,7 +120,7 @@ export function EventReader({item,restrictionRevision,refreshRevision=0,hideData
  const correctionTrigger=useRef<HTMLButtonElement>(null);
  const closeCorrection=useCallback(()=>{setCorrecting(false);correctionTrigger.current?.focus()},[]);
  const generation=useRef(0),inFlight=useRef(false),sourceTrigger=useRef<HTMLButtonElement|null>(null),pinnedSourceRef=useRef<ActiveSourceSelection|null>(null);
- const closeSource=useCallback(()=>{pinnedSourceRef.current=null;setActiveSource(null);sourceTrigger.current?.focus()},[]);
+ const closeSource=useCallback(()=>{pinnedSourceRef.current=null;setPendingSeekMs(null);setActiveSource(null);sourceTrigger.current?.focus()},[]);
 
  const refresh=useCallback(async(force=true,policy:SourceRefreshPolicy={})=>{
   if(!force&&inFlight.current)return;
@@ -213,6 +213,7 @@ export function EventReader({item,restrictionRevision,refreshRevision=0,hideData
    sourceId={firstAudioSource?.source_key||undefined}
    currentProjectId={shown.project?.id??null}
    currentProjectName={shown.project?.name??null}
+   onSeekBookmark={firstAudioSource?(offsetMs)=>{setPendingSeekMs(offsetMs);setActiveSource(selectionFromSource(firstAudioSource))}:undefined}
    onMutated={()=>{void refresh(true);onReviewSaved?.()}}
   />
  )}
@@ -233,7 +234,7 @@ export function EventReader({item,restrictionRevision,refreshRevision=0,hideData
    const {folder,name}=splitSourcePath(s.label);
    const audioSub=isAudioSourceKind(s.source_kind)?audioSourceSubtitle(s):'';
    const subLine=[folder,audioSub].filter(Boolean).join(' · ');
-   return <button key={s.id||`${s.source_revision}:${idx}`} className="source-row" title={subLine?`${s.label} — ${subLine}`:s.label} onClick={event=>{sourceTrigger.current=event.currentTarget;setActiveSource(selectionFromSource(s))}} aria-expanded={Boolean(source&&source.id===s.id)}>
+   return <button type="button" key={s.id||`${s.source_revision}:${idx}`} className="source-row" title={subLine?`${s.label} — ${subLine}`:s.label} onClick={event=>{sourceTrigger.current=event.currentTarget;setPendingSeekMs(null);setActiveSource(selectionFromSource(s))}} aria-expanded={Boolean(source&&source.id===s.id)}>
     <span className="source-row-main">
      <SourceTypeIcon kind={s.source_kind}/>
      <span className="source-row-text">
@@ -253,7 +254,7 @@ export function EventReader({item,restrictionRevision,refreshRevision=0,hideData
  {!['import_started','import_receipt_recovered','import_batch'].includes(shown.stage)&&!isKbStage&&shown.tasks_available&&<section className="event-section"><h3>关联任务</h3>{!shown.tasks.length?<p className="muted">选定来源中没有已关联的交办任务。</p>:shown.tasks.map(t=><article className="related-task" key={t.id}><h4>{t.title}</h4><p>{taskStates[t.state]||'状态待核对'}{t.due_original?` · 原始期限：${t.due_original}`:''}</p>{t.requester&&<p>交办人：{t.requester.name}</p>}{t.assignee&&<p>承接人：{t.assignee.name}</p>}{t.protected_fields.length>0&&<p className="muted">包含人工确认字段，冲突需要复核。</p>}</article>)}</section>}
  </>}
  {!hideDataControl&&<EventDataControl key={item.id} selection={{kind:'event',event:item.id}} available={!!shown&&shown.level!=='native_receipt'&&!isKbStage} onApplied={()=>void refresh(true,{resetSource:true})}/>}
- </div>{source&&shown&&<SourceDrawer key={stableSourceKey(source)} source={source} timelineEntryId={shown.id} currentProjectId={shown.project?.id??null} currentProjectName={shown.project?.name??null} onClose={closeSource} reviewOpen={!!speakerReview} voiceContext={{context:'event',recordId:shown.id,version:shown.version}} onReviewSpeaker={(key,label)=>setSpeakerReview({key,label,sourceSelection:selectionFromSource(source)})} onSpeakerClaimed={async()=>{const pinned=selectionFromSource(source);pinnedSourceRef.current=pinned;setActiveSource(pinned);try{await refresh(true,{preserveSource:pinned})}finally{if(pinnedSourceRef.current===pinned)pinnedSourceRef.current=null}onReviewSaved?.()}}/>}
+ </div>{source&&shown&&<SourceDrawer key={stableSourceKey(source)} source={source} timelineEntryId={shown.id} currentProjectId={shown.project?.id??null} currentProjectName={shown.project?.name??null} initialSeekMs={pendingSeekMs} onClose={closeSource} reviewOpen={!!speakerReview} voiceContext={{context:'event',recordId:shown.id,version:shown.version}} onReviewSpeaker={(key,label)=>setSpeakerReview({key,label,sourceSelection:selectionFromSource(source)})} onSpeakerClaimed={async()=>{const pinned=selectionFromSource(source);pinnedSourceRef.current=pinned;setActiveSource(pinned);try{await refresh(true,{preserveSource:pinned})}finally{if(pinnedSourceRef.current===pinned)pinnedSourceRef.current=null}onReviewSaved?.()}}/>}
  {shown&&speakerReview&&<SpeakerReview context="event" recordId={shown.id} version={shown.version} segmentKey={speakerReview.key} label={speakerReview.label} voiceAvailable={!!source?.media_handle}
    onClose={()=>setSpeakerReview(null)} onApplied={needsReview=>{
      setFeedbackNotice(needsReview?'发言人已确认，相关记录与任务仍需复核。':'发言人已确认。');

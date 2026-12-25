@@ -9,7 +9,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[path = "../kb_store_schema.rs"]
@@ -36,6 +39,7 @@ pub(crate) struct KbStore {
     pub(super) reader: ReadView,
     pub(super) profile: Arc<LocalProfile>,
     embedder_provider: std::sync::OnceLock<KbEmbedderProvider>,
+    mutation_gen: AtomicU64,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -78,7 +82,14 @@ impl KbStore {
             reader,
             profile,
             embedder_provider: std::sync::OnceLock::new(),
+            mutation_gen: AtomicU64::new(0),
         }))
+    }
+
+    /// Monotonically incremented on every committed KBG mutation so read caches
+    /// (e.g. ASR hotword terms) invalidate immediately when KB data changes.
+    pub(crate) fn mutation_generation(&self) -> u64 {
+        self.mutation_gen.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_embedder_provider(&self, provider: KbEmbedderProvider) {
@@ -148,6 +159,7 @@ impl KbStore {
             .writer
             .command(&spec, || Ok(()), apply)
             .map_err(|_| kb_err())?;
+        self.mutation_gen.fetch_add(1, Ordering::Release);
         Ok(receipt.result)
     }
 
@@ -168,6 +180,7 @@ impl KbStore {
             .writer
             .command_background(&spec, || Ok(()), apply)
             .map_err(|_| kb_err())?;
+        self.mutation_gen.fetch_add(1, Ordering::Release);
         Ok(receipt.result)
     }
 

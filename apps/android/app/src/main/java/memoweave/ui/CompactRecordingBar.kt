@@ -212,6 +212,7 @@ fun CompactRecordingBar(
     recentBookmarks: List<VoiceBookmark> = emptyList(),
     onAddBookmark: ((VoiceBookmarkCategory, Long) -> VoiceBookmark?)? = null,
     onDeleteBookmark: ((String) -> Unit)? = null,
+    onSelectBookmark: ((VoiceBookmark) -> Unit)? = null,
     onSyncStatsClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -419,6 +420,7 @@ fun CompactRecordingBar(
                     recentBookmarks = recentBookmarks,
                     onAddBookmark = onAddBookmark,
                     onDeleteBookmark = onDeleteBookmark,
+                    onSelectBookmark = onSelectBookmark,
                     onSyncStatsClick = onSyncStatsClick,
                 )
                 Row(

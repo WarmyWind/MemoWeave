@@ -129,7 +129,7 @@ fn recency_multiplier(ts_ms: Option<i64>, ref_ms: i64) -> f64 {
     1.0 + 0.15 * (-age_days / 180.0).exp()
 }
 
-fn parse_source_ref_key(sid: &str) -> Option<SourceRef> {
+pub(crate) fn parse_source_ref_key(sid: &str) -> Option<SourceRef> {
     let mut parts = sid.split(':');
     let dev = parts.next()?.parse::<uuid::Uuid>().ok()?;
     let stream = parts.next()?.parse::<uuid::Uuid>().ok()?;
@@ -207,9 +207,10 @@ fn timeline_entry_permitted(
     true
 }
 
-/// Strict source-policy & allowlist gate for `kbg_audio_bookmarks` in `POST /v1/query_kg`.
+/// Strict fail-closed source-policy & allowlist gate for `kbg_audio_bookmarks` in `POST /v1/query_kg`.
 fn bookmark_permitted(
     cfg: &RetrievalBridgeConfig,
+    kb: &KbStore,
     source_id: Option<&str>,
     timeline_entry_id: Option<&str>,
     allowed_timeline_ids: &BTreeSet<String>,
@@ -220,26 +221,46 @@ fn bookmark_permitted(
         {
             return false;
         }
-        if let Some(sref) = parse_source_ref_key(sid) {
-            match cfg.sources.current(&sref, &UseScope::LongTerm) {
-                Ok(rec) => {
-                    if !source_permitted(cfg, &rec) {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
-        if cfg.allowed_source_ids.is_some()
-            && let Some(tid) = timeline_entry_id
-            && !allowed_timeline_ids.contains(tid)
-        {
+        let Some(sref) = parse_source_ref_key(sid) else {
             return false;
+        };
+        match cfg.sources.current(&sref, &UseScope::LongTerm) {
+            Ok(rec) => {
+                if !source_permitted(cfg, &rec) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    if let Some(tid) = timeline_entry_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !allowed_timeline_ids.contains(tid) {
+            let Some(eid) = uuid::Uuid::parse_str(tid)
+                .ok()
+                .and_then(|u| memoweave_domain::EntityId::try_from(u).ok())
+            else {
+                return false;
+            };
+            let Ok(Some(entry)) = kb.get_timeline_entry(eid) else {
+                return false;
+            };
+            let archived = kb
+                .list_archives()
+                .ok()
+                .and_then(|a| a.get(&("timeline".into(), tid.to_owned())).map(|v| v.archived))
+                .unwrap_or(false);
+            if entry.deleted
+                || entry.entry_type == "tombstone"
+                || archived
+                || !timeline_entry_permitted(cfg, &entry)
+            {
+                return false;
+            }
         }
         return true;
     }
     if cfg.allowed_source_ids.is_some() {
-        return timeline_entry_id.is_some_and(|tid| allowed_timeline_ids.contains(tid));
+        return source_id.map(str::trim).is_some_and(|s| !s.is_empty());
     }
     true
 }
@@ -1420,26 +1441,27 @@ fn handle_query_kg(cfg: &RetrievalBridgeConfig, body: &[u8], remaining: usize) -
     let hops = req.hops.unwrap_or(2).clamp(1, 2);
     let limit = req.limit.unwrap_or(10).clamp(1, 10);
     let recency_intent = crate::kb_context::query_has_recency_intent(q);
-    let allow_tl = |entry: &crate::kb_store::StoredTimelineEntry| timeline_entry_permitted(cfg, entry);
-    let allow_bm = |sid: Option<&str>, tid: Option<&str>, allowed_tls: &BTreeSet<String>| {
-        bookmark_permitted(cfg, sid, tid, allowed_tls)
-    };
-    let cm_scope = crate::kb_context::cross_modal::CrossModalScope {
-        allow_screen_visuals: cfg.allowed_source_ids.is_none() && cfg.perception.is_some(),
-        allow_sqlite_screen_fallback: false,
-        allow_timeline: Some(&allow_tl),
-        allow_bookmark: Some(&allow_bm),
-    };
-    let pcp_for_scope = if cm_scope.allow_screen_visuals {
-        cfg.perception.as_deref()
-    } else {
-        None
-    };
     let sub = cfg
         .kb
         .as_ref()
         .and_then(|kb| {
             let emb = kb.active_embedder();
+            let allow_tl =
+                |entry: &crate::kb_store::StoredTimelineEntry| timeline_entry_permitted(cfg, entry);
+            let allow_bm = |sid: Option<&str>, tid: Option<&str>, allowed_tls: &BTreeSet<String>| {
+                bookmark_permitted(cfg, kb, sid, tid, allowed_tls)
+            };
+            let cm_scope = crate::kb_context::cross_modal::CrossModalScope {
+                allow_screen_visuals: cfg.allowed_source_ids.is_none() && cfg.perception.is_some(),
+                allow_sqlite_screen_fallback: false,
+                allow_timeline: Some(&allow_tl),
+                allow_bookmark: Some(&allow_bm),
+            };
+            let pcp_for_scope = if cm_scope.allow_screen_visuals {
+                cfg.perception.as_deref()
+            } else {
+                None
+            };
             crate::kb_context::query_kb_context_scoped(
                 kb,
                 pcp_for_scope,

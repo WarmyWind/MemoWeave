@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { FolderKanban, Plus, Star } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FolderKanban, Play, Plus, Star } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   addVoiceBookmark,
@@ -25,6 +25,14 @@ export interface AudioRecordEnhancementsProps {
   currentProjectName?: string | null;
   onMutated?: () => void;
   initialBookmarks?: VoiceBookmarkItem[];
+  onSeekBookmark?: (offsetMs: number) => void;
+  currentPlaybackMs?: number | null;
+  externalAddNonce?: number;
+  onInlinePanelOpenChange?: (open: boolean) => void;
+}
+
+export function snapshotPlaybackOffsetMs(ms: number | null | undefined): number | null {
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null;
 }
 
 export function AudioRecordEnhancements({
@@ -34,18 +42,63 @@ export function AudioRecordEnhancements({
   currentProjectName = null,
   onMutated,
   initialBookmarks,
+  onSeekBookmark,
+  currentPlaybackMs = null,
+  externalAddNonce = 0,
+  onInlinePanelOpenChange,
 }: AudioRecordEnhancementsProps) {
   const [bookmarks, setBookmarks] = useState<VoiceBookmarkItem[]>(initialBookmarks ?? []);
   const [addingOpen, setAddingOpen] = useState(false);
+  const [capturedOffsetMs, setCapturedOffsetMs] = useState<number | null>(null);
   const [category, setCategory] = useState<VoiceBookmarkCategory>('highlight');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const noteInputRef = useRef<HTMLInputElement>(null);
+  const latestPlaybackMsRef = useRef<number | null>(currentPlaybackMs);
+  latestPlaybackMsRef.current = currentPlaybackMs;
+
+  useEffect(() => {
+    setCapturedOffsetMs(null);
+    setAddingOpen(false);
+  }, [timelineEntryId, sourceId]);
+
+  useEffect(() => {
+    if (!externalAddNonce) return;
+    setCapturedOffsetMs(snapshotPlaybackOffsetMs(latestPlaybackMsRef.current));
+    setAddingOpen(true);
+    requestAnimationFrame(() => noteInputRef.current?.focus());
+  }, [externalAddNonce]);
 
   const [projectOpen, setProjectOpen] = useState(false);
   const [projects, setProjects] = useState<KbGraphNode[]>([]);
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [activeProjectName, setActiveProjectName] = useState<string | null>(currentProjectName);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(currentProjectId);
+
+  const inlinePanelOpen = addingOpen || projectOpen;
+  useEffect(() => {
+    onInlinePanelOpenChange?.(inlinePanelOpen);
+    return () => onInlinePanelOpenChange?.(false);
+  }, [inlinePanelOpen, onInlinePanelOpenChange]);
+
+  useEffect(() => {
+    if (!inlinePanelOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (addingOpen) {
+          setAddingOpen(false);
+          setCapturedOffsetMs(null);
+        } else if (projectOpen) {
+          setProjectOpen(false);
+        }
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [inlinePanelOpen, addingOpen, projectOpen]);
 
   useEffect(() => {
     setActiveProjectName(currentProjectName);
@@ -92,15 +145,18 @@ export function AudioRecordEnhancements({
     setBusy(true);
     try {
       const catLabel = bookmarkCategoryLabel(category);
+      const anchoredOffsetMs = capturedOffsetMs ?? snapshotPlaybackOffsetMs(currentPlaybackMs) ?? undefined;
       const created = await addVoiceBookmark({
         timeline_entry_id: timelineEntryId,
         source_id: sourceId,
+        offset_ms: anchoredOffsetMs,
         category,
         label: note.trim() || `${catLabel}标记`,
         note: note.trim(),
       });
       setBookmarks(prev => [created, ...prev]);
       setNote('');
+      setCapturedOffsetMs(null);
       setAddingOpen(false);
       toast.success(`已标记重点（${catLabel}）`);
       onMutated?.();
@@ -167,7 +223,13 @@ export function AudioRecordEnhancements({
             type="button"
             className="graph-rel-add-btn"
             data-testid="inline-add-voice-bookmark-btn"
-            onClick={() => setAddingOpen(v => !v)}
+            onClick={() => {
+              setAddingOpen(v => {
+                const next = !v;
+                setCapturedOffsetMs(next ? snapshotPlaybackOffsetMs(currentPlaybackMs) : null);
+                return next;
+              });
+            }}
           >
             <Plus size={12} strokeWidth={2} aria-hidden="true" />
             <span>{addingOpen ? '收起' : '标记重点'}</span>
@@ -191,10 +253,23 @@ export function AudioRecordEnhancements({
             </div>
             <div className="audio-inline-input-row">
               <input
+                ref={noteInputRef}
                 type="text"
                 value={note}
                 onChange={e => setNote(e.target.value)}
-                placeholder="补充简短重点说明（可选）…"
+                onKeyDown={e => {
+                  if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setAddingOpen(false);
+                    setCapturedOffsetMs(null);
+                  }
+                }}
+                placeholder={
+                  (capturedOffsetMs ?? snapshotPlaybackOffsetMs(currentPlaybackMs)) !== null
+                    ? `补充说明（将标记于 ${formatOffsetMmSs((capturedOffsetMs ?? snapshotPlaybackOffsetMs(currentPlaybackMs))!)}）…`
+                    : '补充简短重点说明（可选）…'
+                }
                 aria-label="重点标记说明"
                 disabled={busy}
               />
@@ -209,9 +284,26 @@ export function AudioRecordEnhancements({
           <div className="audio-bookmarks-chips" style={{ marginTop: 7 }}>
             {bookmarks.map(bm => (
               <span key={bm.id} className="audio-bookmark-chip" data-cat={bm.category}>
-                <span className="audio-bookmark-cat">★ {bookmarkCategoryLabel(bm.category)}</span>
-                {bm.offset_ms > 0 && <span className="audio-bookmark-time">{formatOffsetMmSs(bm.offset_ms)}</span>}
-                <span>{bm.label || bm.note}</span>
+                {onSeekBookmark ? (
+                  <button
+                    type="button"
+                    className="audio-bookmark-jump"
+                    data-testid={`audio-bookmark-jump-${bm.id}`}
+                    title={bm.offset_ms > 0 ? `跳转到 ${formatOffsetMmSs(bm.offset_ms)} 回听并定位原文` : '定位并回听此段语音'}
+                    onClick={() => onSeekBookmark(bm.offset_ms)}
+                  >
+                    <Play size={10} strokeWidth={2.2} className="audio-bookmark-play-icon" aria-hidden="true" />
+                    <span className="audio-bookmark-cat">★ {bookmarkCategoryLabel(bm.category)}</span>
+                    {bm.offset_ms > 0 && <span className="audio-bookmark-time">{formatOffsetMmSs(bm.offset_ms)}</span>}
+                    <span className="audio-bookmark-text">{bm.label || bm.note}</span>
+                  </button>
+                ) : (
+                  <>
+                    <span className="audio-bookmark-cat">★ {bookmarkCategoryLabel(bm.category)}</span>
+                    {bm.offset_ms > 0 && <span className="audio-bookmark-time">{formatOffsetMmSs(bm.offset_ms)}</span>}
+                    <span>{bm.label || bm.note}</span>
+                  </>
+                )}
                 <button
                   type="button"
                   className="audio-bookmark-del"
@@ -286,6 +378,13 @@ export function AudioRecordEnhancements({
                   type="text"
                   value={newProjectTitle}
                   onChange={e => setNewProjectTitle(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setProjectOpen(false);
+                    }
+                  }}
                   placeholder="或输入新项目名称并立即归入…"
                   aria-label="新建项目并归入"
                   disabled={busy}

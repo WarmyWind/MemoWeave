@@ -26,6 +26,7 @@ type Props = {
   appearance: Appearance;
   onAppearance: (next: Appearance) => void;
   onNavigate: (page: 'chat' | 'timeline' | 'graph' | 'people') => void;
+  onOpenEvent?: (eventId: string) => void;
   onOpenGraphNode?: (nodeId: string) => void;
   onDataChanged?: () => void;
   folderImportTrigger?: FolderImportTriggerRequest | null;
@@ -258,6 +259,7 @@ export function ConversationPane(props: Props) {
           workspace={props.workspace}
           appControlHost={appControlHost}
           onModelSettings={props.onModelSettings}
+          onOpenEvent={props.onOpenEvent}
           onOpenGraphNode={props.onOpenGraphNode}
           onDataChanged={props.onDataChanged}
           folderImportTrigger={props.folderImportTrigger}
@@ -283,6 +285,7 @@ export function ConversationPane(props: Props) {
           onRemoveQuote={props.onRemoveQuote}
           onModelSettings={props.onModelSettings}
           onPreparationTask={props.onPreparationTask}
+          onOpenEvent={props.onOpenEvent}
           onOpenGraphNode={props.onOpenGraphNode}
           onDataChanged={props.onDataChanged}
           folderImportTrigger={props.folderImportTrigger}

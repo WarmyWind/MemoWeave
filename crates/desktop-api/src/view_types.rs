@@ -579,6 +579,82 @@ pub struct EventDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_model: Option<String>,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrossModalEvidenceItem {
+    pub id: String,
+    /// `"document" | "voice" | "screen" | "bookmark"`
+    pub modality: String,
+    pub title: String,
+    pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_ms: Option<i64>,
+    pub source_label: String,
+    pub citation_tag: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correlation_reasons: Vec<String>,
+    #[serde(default)]
+    pub relevance_score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossModalLink {
+    pub modality_a: String,
+    pub item_a_id: String,
+    pub modality_b: String,
+    pub item_b_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_delta_minutes: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionSnapshot {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub modality: String,
+    pub value: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionEvolution {
+    pub subject: String,
+    pub dimension: String,
+    /// `"superseded" | "retracted" | "contradiction"`
+    pub status: String,
+    pub previous: DecisionSnapshot,
+    pub latest: DecisionSnapshot,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenCommitment {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub source_id: String,
+    pub source_label: String,
+    pub modality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_date: Option<String>,
+    pub evidence_quote: String,
+    #[serde(default)]
+    pub confidence: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCitation {
     pub id: String,
@@ -587,6 +663,18 @@ pub struct ChatCitation {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correlation_reasons: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -609,6 +697,14 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_summary: Option<String>,
     pub citations: Vec<ChatCitation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_evidence: Vec<CrossModalEvidenceItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_modal_links: Vec<CrossModalLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_evolutions: Vec<DecisionEvolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_commitments: Vec<OpenCommitment>,
     pub query_revision: u32,
     pub can_adjust: bool,
     pub scope_label: String,

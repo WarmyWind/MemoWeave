@@ -41,23 +41,31 @@ def _run_cmd(
     started = time.perf_counter()
     env = dict(os.environ)
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=timeout,
+            check=False,
+        )
+        returncode = proc.returncode
+        out = proc.stdout or ''
+    except subprocess.TimeoutExpired as exc:
+        returncode = 124
+        partial = exc.stdout or ''
+        if isinstance(partial, bytes):
+            partial = partial.decode('utf-8', errors='replace')
+        out = f'{partial}\nERROR: Command timed out after {timeout}s.'
     elapsed_ms = int((time.perf_counter() - started) * 1000)
-    out = proc.stdout or ''
     lines = [ln for ln in out.splitlines() if ln.strip()]
     tail = '\n'.join(lines[-12:])
-    passed = proc.returncode == 0
+    passed = returncode == 0
     rust_passed = sum(int(m.group(1)) for m in re.finditer(r'test result: ok\. (\d+) passed;', out))
     if require_rust_tests and passed and rust_passed == 0:
         passed = False
@@ -65,7 +73,7 @@ def _run_cmd(
     entry = {
         'name': name,
         'passed': passed,
-        'returncode': proc.returncode,
+        'returncode': returncode,
         'duration_ms': elapsed_ms,
         'command': ' '.join(cmd),
         'tail': tail,
@@ -314,6 +322,7 @@ def build_plan(full: bool, target_dir: str | None = None, jobs: int | None = Non
         ('cargo_check_workspace', lambda: _run_cmd(
             'cargo_check_workspace',
             _cargo_cmd('check', '--locked', '--workspace', *check_targets, target_dir=target_dir, jobs=jobs),
+            timeout=1200,
         )),
     ]
 

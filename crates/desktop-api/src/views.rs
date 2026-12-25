@@ -718,4 +718,13 @@ pub enum DesktopView {
         from_archive: bool,
         message: String,
     },
+    KbDailyDigest {
+        digest: KbDailyDigestView,
+    },
+    KbOpenCommitments {
+        result: KbOpenCommitmentsView,
+    },
+    KbCommitmentCompleted {
+        result: KbCommitmentCompletedView,
+    },
 }

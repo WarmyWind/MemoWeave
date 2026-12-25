@@ -1432,7 +1432,7 @@ export function MemoryGraphPane({
           </div>
         </div>
       ) : isPeople ? (
-        <PersonDirectory eventId={eventId} initialPerson={personNode ? null : personId} initialNode={personNode} initialName={personName} initialAfter={null} revision={refreshRevision + localRev} onNode={handlePeopleLocateNode} />
+        <PersonDirectory eventId={eventId} initialPerson={personNode ? null : personId} initialNode={personNode} initialName={personName} initialAfter={null} revision={refreshRevision + localRev} onNode={handlePeopleLocateNode} onAskPerson={onStartChatWithGraphContext ? nodeId => void handleStartChatFromNodes([nodeId]) : undefined} />
       ) : error ? (
         <p className="graph-error" role="alert">{error}</p>
       ) : !snapshot ? (

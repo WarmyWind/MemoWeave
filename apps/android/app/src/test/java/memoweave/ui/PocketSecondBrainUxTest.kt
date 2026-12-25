@@ -9,9 +9,17 @@ import memoweave.syncwire.MobileKbNode
 import memoweave.syncwire.MobileTimelineItem
 import memoweave.ui.timeline.FileQuickCaptureDraftStore
 import memoweave.ui.timeline.QuickCaptureDraft
+import memoweave.ui.timeline.TimelineFilter
 import memoweave.ui.timeline.computeDailyPulseSummary
 import memoweave.ui.timeline.extractQuickCaptureHashtags
+import memoweave.ui.timeline.isMeetingTimelineItem
+import memoweave.ui.timeline.isScreenTimelineItem
+import memoweave.ui.timeline.isVoiceBookmarkTimelineItem
+import memoweave.ui.timeline.isVoiceTimelineItem
+import memoweave.ui.timeline.matchesFilter
 import memoweave.ui.timeline.resolveOpenTodoFocusView
+import memoweave.ui.timeline.sourceTypeLabel
+import memoweave.ui.timeline.timelineEntryBadgeLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -516,5 +524,72 @@ class PocketSecondBrainUxTest {
         assertTrue(clearedFocus.openTodos.isEmpty())
         assertEquals("今天待办已全部清空", clearedFocus.celebrationTitle)
         assertTrue(clearedFocus.celebrationSubtitle.contains("2 项待办"))
+    }
+
+    @Test
+    fun firstClassDesktopModalitiesRenderDistinctCalmBadgesAndFilterAccurately() {
+        fun item(id: String, entryType: String, sourceType: String) = MobileTimelineItem(
+            archived = false,
+            body = "内容详情",
+            entry_type = entryType,
+            id = id,
+            occurred_date = "2026-12-25",
+            occurred_time = "15:00",
+            project_label = null,
+            source_type = sourceType,
+            tags = emptyList(),
+            title = "测试记录 $id",
+            todo_status = null,
+        )
+
+        val screenObs = item("m-screen", "screen_episode", "screen")
+        val screenOcr = item("m-ocr", "note", "screen_ocr")
+        val meetingRecap = item("m-meeting", "meeting_recap", "meeting")
+        val decisionItem = item("m-decision", "decision", "desktop")
+        val syncedBookmark = item("m-vbm", "voice_bookmark", "voice_bookmark")
+        val mobileNote = item("m-note", "note", "mobile")
+
+        // Modality predicates
+        assertTrue(isScreenTimelineItem(screenObs))
+        assertTrue(isScreenTimelineItem(screenOcr))
+        assertFalse(isVoiceTimelineItem(screenObs))
+        assertTrue(isMeetingTimelineItem(meetingRecap))
+        assertTrue(isVoiceTimelineItem(meetingRecap))
+        assertTrue(isVoiceBookmarkTimelineItem(syncedBookmark))
+        assertTrue(isVoiceTimelineItem(syncedBookmark))
+        assertFalse(isScreenTimelineItem(mobileNote))
+
+        // Distinct calm Chinese badge & source labels (zero engineering jargon)
+        assertEquals("屏幕", timelineEntryBadgeLabel(screenObs))
+        assertEquals("窗口观察", sourceTypeLabel(screenObs.source_type))
+        assertEquals("屏幕", timelineEntryBadgeLabel(screenOcr))
+        assertEquals("会议纪要", timelineEntryBadgeLabel(meetingRecap))
+        assertEquals("会议录制", sourceTypeLabel(meetingRecap.source_type))
+        assertEquals("决策", timelineEntryBadgeLabel(decisionItem))
+        assertEquals("语音重点", timelineEntryBadgeLabel(syncedBookmark))
+        assertEquals("语音重点", sourceTypeLabel(syncedBookmark.source_type))
+
+        // Filter routing:
+        // - screen items appear in ALL & DESKTOP, never AUDIO or MANUAL
+        assertTrue(screenObs.matchesFilter(TimelineFilter.DESKTOP, ""))
+        assertFalse(screenObs.matchesFilter(TimelineFilter.AUDIO, ""))
+        assertFalse(screenObs.matchesFilter(TimelineFilter.MANUAL, ""))
+        assertTrue(screenOcr.matchesFilter(TimelineFilter.DESKTOP, ""))
+        assertFalse(screenOcr.matchesFilter(TimelineFilter.MANUAL, ""))
+
+        // - meeting recaps appear in both AUDIO and DESKTOP (cross-modal meeting bridge)
+        assertTrue(meetingRecap.matchesFilter(TimelineFilter.AUDIO, ""))
+        assertTrue(meetingRecap.matchesFilter(TimelineFilter.DESKTOP, ""))
+        assertFalse(meetingRecap.matchesFilter(TimelineFilter.MANUAL, ""))
+
+        // - voice bookmarks appear in AUDIO, never MANUAL or DESKTOP
+        assertTrue(syncedBookmark.matchesFilter(TimelineFilter.AUDIO, ""))
+        assertFalse(syncedBookmark.matchesFilter(TimelineFilter.MANUAL, ""))
+        assertFalse(syncedBookmark.matchesFilter(TimelineFilter.DESKTOP, ""))
+
+        // - decisions appear in MANUAL & DESKTOP (for desktop-synced decisions), never AUDIO
+        assertTrue(decisionItem.matchesFilter(TimelineFilter.MANUAL, ""))
+        assertTrue(decisionItem.matchesFilter(TimelineFilter.DESKTOP, ""))
+        assertFalse(decisionItem.matchesFilter(TimelineFilter.AUDIO, ""))
     }
 }

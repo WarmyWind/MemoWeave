@@ -36,6 +36,8 @@ import memoweave.capture.CaptureStatus
 import memoweave.capture.OFFLINE_DRAFT_TAG
 import memoweave.capture.OfflineDraftRepository
 import memoweave.capture.SpeakerClaimRepository
+import memoweave.capture.VoiceBookmark
+import memoweave.capture.VoiceBookmarkCorrelation
 import memoweave.capture.VoiceBookmarkRepository
 import memoweave.capture.VoiceBookmarkStore
 import memoweave.capture.buildOfflineDraftSearchDocument
@@ -138,6 +140,7 @@ fun TimelinePanel(
     var timeline by remember { mutableStateOf<LocalTimelineSnapshot?>(null) }
     var desktopTaskOverrides by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var detailTarget by remember { mutableStateOf<TimelineDetailTarget?>(null) }
+    var activeVoiceBookmark by remember { mutableStateOf<VoiceBookmark?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<MobileTimelineItem?>(null) }
     var prefillTitle by remember { mutableStateOf("") }
@@ -153,8 +156,8 @@ fun TimelinePanel(
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 8 }
     }
 
-    LaunchedEffect(calendarOpen, editorOpen, detailTarget, smartArchiveOpen, activeGraphDetailNode, editingGraphNode) {
-        if (calendarOpen || editorOpen || detailTarget != null || smartArchiveOpen || activeGraphDetailNode != null || editingGraphNode != null) {
+    LaunchedEffect(calendarOpen, editorOpen, detailTarget, activeVoiceBookmark, smartArchiveOpen, activeGraphDetailNode, editingGraphNode) {
+        if (calendarOpen || editorOpen || detailTarget != null || activeVoiceBookmark != null || smartArchiveOpen || activeGraphDetailNode != null || editingGraphNode != null) {
             userPullRefreshing = false
         }
     }
@@ -508,7 +511,10 @@ fun TimelinePanel(
                 showToast("已复制到剪贴板")
             },
             onAddFollowupNote = { title, body ->
-                editingItem = null; prefillTitle = title; prefillBody = body; editorOpen = true
+                editingItem = null; prefillTitle = title; prefillBody = body; prefillEntryType = "note"; editorOpen = true
+            },
+            onConvertToTodo = { title, body ->
+                editingItem = null; prefillTitle = title; prefillBody = body; prefillEntryType = "todo"; editorOpen = true
             },
             onDismiss = { detailTarget = null },
             speakerClaims = speakerClaimState.claims,
@@ -527,6 +533,111 @@ fun TimelinePanel(
                 detailTarget = null
                 activeGraphDetailNode = node
             },
+        )
+    }
+
+    activeVoiceBookmark?.let { selectedBm ->
+        val freshBm = allBookmarks.firstOrNull { it.id == selectedBm.id } ?: selectedBm
+        val bookmarkDate = remember(freshBm.createdMs, zone) {
+            Instant.ofEpochMilli(freshBm.createdMs).atZone(zone).toLocalDate()
+        }
+        var crossDateRows by remember(freshBm.id, bookmarkDate) {
+            mutableStateOf<List<LocalTimelineRow>>(emptyList())
+        }
+        LaunchedEffect(freshBm.id, bookmarkDate, selected) {
+            crossDateRows = if (bookmarkDate == selected) {
+                emptyList()
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatching { LocalTimelineReader(context.applicationContext).page(bookmarkDate, zone).rows }
+                        .getOrDefault(emptyList())
+                }
+            }
+        }
+        val candidateAudioRows = if (bookmarkDate == selected) rows else crossDateRows
+        val correlatedMoment = remember(freshBm, candidateAudioRows, offlineDraftState.drafts, kbState.timelineEntries, zone) {
+            VoiceBookmarkCorrelation.correlateToMoment(
+                bookmark = freshBm,
+                localAudioRows = candidateAudioRows,
+                offlineDrafts = offlineDraftState.drafts,
+                timelineEntries = kbState.timelineEntries,
+                zone = zone,
+            )
+        }
+        VoiceBookmarkDetailSheet(
+            bookmark = freshBm,
+            zone = zone,
+            correlatedMoment = correlatedMoment,
+            onSave = { category, label, note ->
+                val targetId = freshBm.id
+                activeVoiceBookmark = null
+                scope.launch {
+                    val saved = withContext(Dispatchers.IO) {
+                        VoiceBookmarkRepository.updateAndRefreshPending(
+                            context = context,
+                            id = targetId,
+                            category = category,
+                            label = label,
+                            note = note,
+                        )
+                    }
+                    if (saved != null) {
+                        showToast("已更新语音重点标记")
+                    }
+                }
+            },
+            onJumpToTranscript = { item ->
+                activeVoiceBookmark = null
+                detailTarget = TimelineDetailTarget.KbEntry(item)
+            },
+            onJumpToLocalAudio = { row ->
+                activeVoiceBookmark = null
+                val sid = "${row.source.device_id}:${row.source.stream_id}:${row.source.sequence}"
+                val timeLabel = row.occurred?.atZone(zone)?.format(DateTimeFormatter.ofPattern("HH:mm:ss")) ?: "时间待核对"
+                val dur = formatSegmentDuration(row.durationMs)
+                val statusLabel = when {
+                    row.processed -> "电脑已整理"
+                    row.onComputer -> "电脑已保存"
+                    row.isForeign -> "原电脑录音"
+                    else -> "待同步电脑"
+                }
+                val draft = offlineDraftState.draftFor(row.localId) ?: offlineDraftState.draftFor(sid)
+                detailTarget = TimelineDetailTarget.LocalAudio(
+                    sourceId = sid,
+                    timeLabel = timeLabel,
+                    durationText = dur,
+                    statusLabel = statusLabel,
+                    onPhone = row.onPhone,
+                    offlineDraftText = draft?.draftText,
+                )
+            },
+            onConvertToTodo = { title, body ->
+                activeVoiceBookmark = null
+                editingItem = null
+                prefillTitle = title
+                prefillBody = body
+                prefillEntryType = "todo"
+                editorOpen = true
+            },
+            onConvertToNote = { title, body ->
+                activeVoiceBookmark = null
+                editingItem = null
+                prefillTitle = title
+                prefillBody = body
+                prefillEntryType = "note"
+                editorOpen = true
+            },
+            onDelete = {
+                val targetId = freshBm.id
+                activeVoiceBookmark = null
+                scope.launch {
+                    val deleted = withContext(Dispatchers.IO) { voiceBookmarkStore.delete(targetId) }
+                    if (deleted) {
+                        showToast("已删除重点标记")
+                    }
+                }
+            },
+            onDismiss = { activeVoiceBookmark = null },
         )
     }
 
@@ -843,6 +954,7 @@ fun TimelinePanel(
                                     showToast("已删除重点标记")
                                 }
                             },
+                            onSelectBookmark = { bm -> activeVoiceBookmark = bm },
                             onSyncStatsClick = { triggerUnifiedRefresh(silent = false, fromPullGesture = false) },
                         )
                     }
@@ -1041,6 +1153,7 @@ fun TimelinePanel(
                                 }
                             },
                             searchTokens = searchTokens,
+                            onClick = { activeVoiceBookmark = bookmark },
                         )
                     }
 

@@ -815,6 +815,73 @@ pub fn dispatch(
         DesktopAction::SaveUiPreferences { preferences } => {
             preferences.normalized()?;
         }
+        DesktopAction::KbGetDailyDigest { date, days, limit } => {
+            if date
+                .as_deref()
+                .is_some_and(|d| d.len() > 16 || d.chars().any(char::is_control))
+            {
+                return Err(error("invalid_request", "日报锚点日期格式无效。"));
+            }
+            if days.is_some_and(|d| d == 0 || d > 7) {
+                return Err(error("invalid_request", "日报回看天数需在 1 至 7 天之间。"));
+            }
+            if limit.is_some_and(|n| n == 0 || n > 50) {
+                return Err(error("invalid_request", "日报条数上限需在 1 至 50 之间。"));
+            }
+        }
+        DesktopAction::KbListOpenCommitments {
+            status,
+            query,
+            project_id,
+            date_from,
+            date_to,
+            limit,
+        } => {
+            if status.as_deref().is_some_and(|s| {
+                let norm = s.trim().to_ascii_lowercase();
+                !norm.is_empty() && !matches!(norm.as_str(), "open" | "done" | "all")
+            }) {
+                return Err(error(
+                    "invalid_request",
+                    "待办状态筛选仅支持 open、done 或 all。",
+                ));
+            }
+            if query
+                .as_deref()
+                .is_some_and(|q| q.chars().count() > 256 || q.chars().any(char::is_control))
+                || project_id
+                    .as_deref()
+                    .is_some_and(|p| p.len() > 256 || p.chars().any(char::is_control))
+                || date_from
+                    .as_deref()
+                    .is_some_and(|d| d.len() > 16 || d.chars().any(char::is_control))
+                || date_to
+                    .as_deref()
+                    .is_some_and(|d| d.len() > 16 || d.chars().any(char::is_control))
+            {
+                return Err(error("invalid_request", "待办筛选参数超出限制或包含非法字符。"));
+            }
+            if limit.is_some_and(|n| n == 0 || n > 50) {
+                return Err(error("invalid_request", "待办条数上限需在 1 至 50 之间。"));
+            }
+        }
+        DesktopAction::KbCompleteCommitment {
+            todo_status, note, ..
+        } => {
+            let norm = todo_status.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "done" | "open" | "cancelled") {
+                return Err(error(
+                    "invalid_request",
+                    "待办完成状态仅支持 done、open 或 cancelled。",
+                ));
+            }
+            if note
+                .as_deref()
+                .is_some_and(|n| n.chars().count() > 1000 || n.chars().any(|c| c.is_control() && c != '\n'))
+            {
+                return Err(error("invalid_request", "完成备注长度超出限制或包含非法字符。"));
+            }
+        }
         _ => {}
     }
     core.handle(request)

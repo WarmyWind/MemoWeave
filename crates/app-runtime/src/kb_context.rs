@@ -17,8 +17,9 @@ use crate::{
     kb_index::{
         KbTextEmbedder, SYNONYM_GROUPS, build_query_fts_expr, compute_node_vector,
         compute_query_vector, contains_ascii_word, contains_exact_phrase, cosine_similarity,
-        count_matching_synonym_groups, extract_distinctive_terms, extract_terms, han_pinyin_runs,
-        l2_normalize_vec, match_synonym_groups, phonetic_title_match_score_with_runs,
+        count_matching_synonym_groups, decompose_comparative_query, extract_distinctive_terms,
+        extract_terms, han_pinyin_runs, l2_normalize_vec, match_synonym_groups,
+        phonetic_title_match_score_with_runs,
     },
     kb_store::{KbStore, StoredArchive, StoredKbEdge, StoredKbNode, StoredNodeOverride, now_ms},
     perception_policy::PerceptionStore,
@@ -1035,12 +1036,16 @@ fn eval_candidates(
         let cov = lit_hits as f64 / total_terms as f64;
         let dist_cov = if total_dist > 0 { dist_hits as f64 / total_dist as f64 } else { 0.0 };
         // Reject near-miss traps where query asks for a concrete technical ASCII token (e.g. "GPU")
-        // that never appears in the candidate node, while permitting cross-lingual synonym matches
-        // (e.g. "K8s" -> "容器编排") and high-confidence neural semantic matches.
+        // that never appears in the candidate node (even if a short Chinese title like "青鸾风控"
+        // is a substring of the query!), while permitting exact full-query matches, cross-lingual
+        // synonym matches ("K8s" -> "容器编排"), and high-confidence neural semantic matches.
+        let exact_full_query_match = title_lc == q_lc
+            || alias_slice
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(&q_lc));
         let unmatched_concrete_ascii = !dist_asc.is_empty()
             && dist_asc_hits == 0
-            && !exact_title
-            && !exact_alias
+            && !exact_full_query_match
             && !neural_cosine.is_some_and(|nc| nc >= 0.66);
         if unmatched_concrete_ascii {
             continue;
@@ -1432,6 +1437,7 @@ fn finalize_subgraph(
     visited: &BTreeMap<String, usize>,
     rank_pos: &BTreeMap<String, usize>,
     neighbor_order: &BTreeMap<String, usize>,
+    promoted_targets: &BTreeMap<String, f64>,
     bridge_nodes: &BTreeSet<String>,
     superseded_map: &BTreeMap<String, String>,
     picked_edges: Vec<StoredKbEdge>,
@@ -1475,10 +1481,18 @@ fn finalize_subgraph(
         })
         .collect();
     out_nodes.sort_by(|a, b| {
+        let a_prom = promoted_targets.get(&a.id).copied();
+        let b_prom = promoted_targets.get(&b.id).copied();
+        let prom_ord = match (b_prom, a_prom) {
+            (Some(bp), Some(ap)) => bp.total_cmp(&ap),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
         let a_seed = a.hop == 0;
         let b_seed = b.hop == 0;
-        b_seed
-            .cmp(&a_seed)
+        prom_ord
+            .then_with(|| b_seed.cmp(&a_seed))
             .then_with(|| {
                 if a_seed && b_seed {
                     rank_pos
@@ -1772,12 +1786,21 @@ pub fn select_kb_context_subgraph(
     let open_commitments =
         intel::extract_open_commitments(&intel_records, exclude_historical_in_bfs, ref_now_ms, 6);
 
+    let promoted_targets = spreading::compute_relational_target_promotions(
+        query,
+        &visited,
+        &picked_edges,
+        &sp_nodes,
+        &sp_out,
+    );
+
     finalize_subgraph(
         &node_map,
         overrides,
         &visited,
         &rank_pos,
         &neighbor_order,
+        &promoted_targets,
         &sp_out.bridge_nodes,
         &final_sup,
         picked_edges,
@@ -1791,6 +1814,7 @@ pub fn select_kb_context_subgraph(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn query_kb_context(
     kb: &KbStore,
     query: &str,
@@ -1865,7 +1889,7 @@ pub(crate) fn query_kb_context_with_embedder(
 /// 3. 1-2 hop hub-damped Typed Personalized PageRank (Spreading Activation) & entity-bridge boost
 /// 4. Cross-Modal Evidence Fusion (documents + voice transcripts + screen OCR + audio bookmarks)
 /// 5. Decision-Evolution / Contradiction detection & zero-hallucination Open Commitment intelligence
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn query_kb_context_enriched(
     kb: &KbStore,
     perception: Option<&PerceptionStore>,
@@ -1906,6 +1930,11 @@ pub(crate) fn query_kb_context_scoped(
     } else {
         kb.search_fts_candidates(&fts_expr, 72).unwrap_or_default()
     };
+    let comparative_facets = if !broad_recency && target_period.is_none() {
+        decompose_comparative_query(query)
+    } else {
+        Vec::new()
+    };
     let mut neural_scores: BTreeMap<String, f32> = BTreeMap::new();
     if let Some(emb) = embedder {
         let _ = kb.sync_neural_vectors(emb, 96);
@@ -1941,6 +1970,24 @@ pub(crate) fn query_kb_context_scoped(
             .and_modify(|old| *old = (*old).min(i))
             .or_insert(i);
         cand_set.insert(canon);
+    }
+    for facet in &comparative_facets {
+        let f_expr = build_query_fts_expr(facet);
+        if !f_expr.is_empty() {
+            for (i, (id, _)) in kb
+                .search_fts_candidates(&f_expr, 24)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+            {
+                let canon = KbStore::resolve_merge_target(&merges, &id);
+                fts_ranks
+                    .entry(canon.clone())
+                    .and_modify(|old| *old = (*old).min(i))
+                    .or_insert(i);
+                cand_set.insert(canon);
+            }
+        }
     }
     cand_set.extend(neural_scores.keys().cloned());
 
@@ -2004,7 +2051,44 @@ pub(crate) fn query_kb_context_scoped(
         }
         let neural_ref = (!neural_scores.is_empty()).then_some(&neural_scores);
         let base_ranked = eval_candidates(&node_map, query, Some(&fts_ranks), Some(&vectors), neural_ref);
-        let (r, excl) = apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
+        let (mut r, excl) = apply_temporal_ranking(&node_map, query, base_ranked, ref_now_ms);
+        // Balanced Multi-Facet RRF Fusion for comparative / dual-entity bridge queries:
+        // guarantees the top-1 grounded winner of EACH distinct entity facet survives truncation
+        // into the top seed slots instead of being starved by a single verbose counterpart.
+        if comparative_facets.len() >= 2 {
+            let mut facet_winners: Vec<(String, f64)> = Vec::new();
+            let mut seen_winners: BTreeSet<String> = BTreeSet::new();
+            for facet in &comparative_facets {
+                let f_base =
+                    eval_candidates(&node_map, facet, Some(&fts_ranks), Some(&vectors), neural_ref);
+                let (f_ranked, _) = apply_temporal_ranking(&node_map, facet, f_base, ref_now_ms);
+                if let Some((wid, wsc)) = f_ranked.into_iter().find(|(id, _)| {
+                    !seen_winners.contains(id)
+                        && (!excl
+                            || node_map
+                                .get(id)
+                                .is_none_or(|n| !node_is_historical(&n.tags, n.updated_ms, ref_now_ms)))
+                }) {
+                    seen_winners.insert(wid.clone());
+                    facet_winners.push((wid, wsc));
+                }
+            }
+            if facet_winners.len() >= 2 {
+                let anchor_top = r.first().map(|(_, sc)| *sc).unwrap_or(0.05).max(0.05);
+                let mut by_id: BTreeMap<String, f64> = r.into_iter().collect();
+                for (f_idx, (wid, wsc)) in facet_winners.into_iter().enumerate() {
+                    let balanced_floor =
+                        (anchor_top - 0.0004 * (f_idx as f64)).max(wsc).max(0.02);
+                    by_id
+                        .entry(wid)
+                        .and_modify(|sc| *sc = sc.max(balanced_floor))
+                        .or_insert(balanced_floor);
+                }
+                let mut merged: Vec<(String, f64)> = by_id.into_iter().collect();
+                merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                r = merged;
+            }
+        }
         ranked = r;
         exclude_historical_in_bfs = excl;
     }
@@ -2141,7 +2225,30 @@ pub(crate) fn query_kb_context_scoped(
         exclude_historical_in_bfs = false;
     }
     let superseded_map = resolve_supersession_boost(&node_map, query, &mut ranked);
-    let seed_ids_vec = select_seed_ids(&ranked, max_nodes);
+    let mut seed_ids_vec = select_seed_ids(&ranked, max_nodes);
+    if evolution_intent && !superseded_map.is_empty() {
+        // When the user explicitly asks about decision changes/evolution over time, retain
+        // superseded predecessor nodes of selected seeds (newest predecessors first) so
+        // multi-stage chains (v1 -> v2 -> v3) are never truncated below the seed score floor.
+        let evo_cap = (max_nodes / 2).max(4).min(max_nodes);
+        let mut preds: Vec<(i64, String)> = superseded_map
+            .iter()
+            .filter(|(old_id, new_id)| {
+                seed_ids_vec.contains(new_id) && !seed_ids_vec.contains(old_id)
+            })
+            .filter_map(|(old_id, _)| {
+                let n = node_map.get(old_id)?;
+                Some((n.updated_ms, old_id.clone()))
+            })
+            .collect();
+        preds.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, old_id) in preds {
+            if seed_ids_vec.len() >= evo_cap {
+                break;
+            }
+            seed_ids_vec.push(old_id);
+        }
+    }
     let seed_pairs: Vec<(String, f64)> = seed_ids_vec
         .iter()
         .filter_map(|id| {
@@ -2412,6 +2519,14 @@ pub(crate) fn query_kb_context_scoped(
         commit_cap,
     );
 
+    let promoted_targets = spreading::compute_relational_target_promotions(
+        query,
+        &visited,
+        &picked_edges,
+        &sp_nodes,
+        &sp_out,
+    );
+
     let has_enriched = !cm.items.is_empty() || !evolutions.is_empty() || !open_commitments.is_empty();
     let max_bytes = if has_enriched { 9600 } else { 6000 };
     let sub = finalize_subgraph(
@@ -2420,6 +2535,7 @@ pub(crate) fn query_kb_context_scoped(
         &visited,
         &rank_pos,
         &neighbor_order,
+        &promoted_targets,
         &sp_out.bridge_nodes,
         &final_sup,
         picked_edges,

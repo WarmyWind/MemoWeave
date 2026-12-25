@@ -8,7 +8,9 @@ use crate::{
         effective_file_work_ms, format_size_mb, importance_label_zh, is_native_batch_ext,
         merge_idempotent_node, shanghai_ymd_hm, short_hash,
     },
-    kb_store::{ActiveKbNodeLookup, KbStore, StoredKbEdge, StoredKbNode, now_ms},
+    kb_store::{
+        ActiveKbNodeLookup, KbStore, StoredKbEdge, StoredKbNode, StoredTimelineEntry, now_ms,
+    },
     native_batch::{
         BatchStaging, FrozenBatch, clean_display_path, validate_local_directory, verbatim_fs_path,
     },
@@ -17,7 +19,7 @@ use crate::{
 use memoweave_desktop::{
     DesktopView, ImportUse, UiError, WatchedFolderItem, WatchedFolderScanSummary, error,
 };
-use memoweave_domain::RunId;
+use memoweave_domain::{EntityId, RunId};
 use memoweave_policy::Stage;
 use memoweave_storage::rusqlite;
 use std::{
@@ -215,13 +217,19 @@ fn sync_incremental_kg(
     let mut nodes_updated = 0u32;
     let mut edges_updated = 0u32;
 
-    // Batch soft-delete stale doc nodes for removed files (never touches user files or unrelated KG nodes).
+    // Batch soft-delete stale doc nodes & timeline entries for removed files
+    // (never touches user files or unrelated KG/timeline entries).
     if !removed_rel_paths.is_empty() {
         let removed_ids: Vec<String> = removed_rel_paths
             .iter()
             .map(|rel| format!("kb-folder-doc:{}", short_hash(&format!("{root_path_key}::{rel}"))))
             .collect();
         nodes_updated += kb.soft_delete_nodes_batch(&removed_ids, ts, true)?;
+        let removed_tl_keys: Vec<String> = removed_rel_paths
+            .iter()
+            .map(|rel| format!("wf-file:{}", short_hash(&format!("{root_path_key}::{rel}"))))
+            .collect();
+        kb.soft_delete_timeline_entries_by_dedupe_keys_batch(&removed_tl_keys, ts, true)?;
     }
 
     let supported_changed: Vec<&TrackedFileSnapshot> = changed_files
@@ -236,6 +244,7 @@ fn sync_incremental_kg(
     let mut active_lookup = ActiveKbNodeLookup::load(kb);
     let mut planned_nodes: BTreeMap<String, StoredKbNode> = BTreeMap::new();
     let mut planned_edges: BTreeMap<String, StoredKbEdge> = BTreeMap::new();
+    let mut planned_timeline: BTreeMap<String, StoredTimelineEntry> = BTreeMap::new();
     let stage_node = |map: &mut BTreeMap<String, StoredKbNode>, node: StoredKbNode| {
         let id = node.id.clone();
         let merged = merge_idempotent_node(map.remove(&id), node);
@@ -421,6 +430,54 @@ fn sync_incremental_kg(
         } else {
             String::new()
         };
+        let tl_dedupe_key = format!(
+            "wf-file:{}",
+            short_hash(&format!("{root_path_key}::{}", f.rel_path))
+        );
+        let (tl_date, tl_time) = shanghai_ymd_hm(doc_work_ms)
+            .map(|(_, _, _, d, t)| (d, t))
+            .unwrap_or_else(|| {
+                let dt = chrono::DateTime::from_timestamp_millis(doc_work_ms)
+                    .unwrap_or_else(chrono::Utc::now)
+                    .with_timezone(&chrono_tz::Asia::Shanghai);
+                (dt.format("%Y-%m-%d").to_string(), dt.format("%H:%M").to_string())
+            });
+        let tl_entry_type = if f.is_meeting { "meeting" } else { "document" };
+        let tl_title = format!("{} · {}", f.project_title, f.file_name);
+        let tl_body = format!(
+            "监听目录「{root_name}」同步资料\n路径：{}（{}）{}",
+            f.rel_path,
+            format_size_mb(f.size_bytes),
+            doc_date_note
+        );
+        planned_timeline.insert(
+            tl_dedupe_key.clone(),
+            StoredTimelineEntry {
+                id: EntityId::new(),
+                entry_type: tl_entry_type.into(),
+                source_type: "import".into(),
+                title: tl_title,
+                body: tl_body,
+                occurred_date: tl_date,
+                occurred_time: tl_time,
+                occurred_ms: doc_work_ms,
+                tags: doc_tags.clone(),
+                project_id: if node_kind == "project" {
+                    Some(group_node_id.clone())
+                } else {
+                    None
+                },
+                person_ids: Vec::new(),
+                todo_status: None,
+                source_ref: None,
+                extra_source_refs: Vec::new(),
+                source_label: Some(format!("监听目录 · {root_name}")),
+                dedupe_key: Some(tl_dedupe_key),
+                created_ms: doc_work_ms,
+                updated_ms: ts,
+                deleted: false,
+            },
+        );
         stage_node(
             &mut planned_nodes,
             StoredKbNode {
@@ -475,6 +532,14 @@ fn sync_incremental_kg(
         .collect();
     let final_edges: Vec<StoredKbEdge> = planned_edges.into_values().collect();
     kb.upsert_nodes_and_edges_batch(&final_nodes, &final_edges, "watched_folder_kg_sync", true)?;
+    if !planned_timeline.is_empty() {
+        let final_timeline: Vec<StoredTimelineEntry> = planned_timeline.into_values().collect();
+        kb.upsert_timeline_entries_batch(
+            &final_timeline,
+            "watched_folder_timeline_sync",
+            true,
+        )?;
+    }
 
     Ok((nodes_updated, edges_updated))
 }
@@ -1370,6 +1435,105 @@ mod tests {
         assert!(
             nodes.iter().any(|n| n.title == "新增纪要.md"),
             "healthy folder incremental KG update must succeed despite missing sibling folder"
+        );
+    }
+
+    #[test]
+    fn phase2_watched_folder_sync_weaves_file_date_anchored_timeline_entries_and_soft_deletes_on_remove() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root_folder = workspace.path().join("实时项目监听库");
+        let proj_dir = root_folder.join("织记V2发布专项");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let recent_doc = proj_dir.join("今日迭代方案.md");
+        std::fs::write(&recent_doc, "今日迭代最新进展与风险排查").unwrap();
+
+        let hist_doc = proj_dir.join("2026年3月架构初稿.md");
+        std::fs::write(&hist_doc, "2026年3月历史架构方案初稿").unwrap();
+        // Set historical mtime to 2026-03-15T10:00:00+08:00 (strict ADR-003 file-date fidelity).
+        let march_ms = chrono::DateTime::parse_from_rfc3339("2026-03-15T10:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let march_time =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(march_ms as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&hist_doc)
+            .unwrap()
+            .set_modified(march_time)
+            .unwrap();
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(profile_dir.path(), None).unwrap();
+        let DesktopView::MemorySettings { settings } =
+            ask(&root, DesktopAction::GetMemorySettings {}).unwrap()
+        else {
+            panic!();
+        };
+        ask(
+            &root,
+            DesktopAction::SetMemorySettings {
+                enabled: true,
+                expected_policy: settings.policy_revision,
+            },
+        )
+        .unwrap();
+        ask(
+            &root,
+            DesktopAction::AddWatchedFolder {
+                path: root_folder.to_string_lossy().into_owned(),
+                auto_parse_new: Some(false),
+                large_file_threshold_mb: Some(10),
+            },
+        )
+        .unwrap();
+
+        let kb = root.kb_store_for_test();
+        let entries = kb.list_timeline_entries(false).unwrap();
+        let recent_tl = entries
+            .iter()
+            .find(|e| e.title.contains("今日迭代方案.md"))
+            .expect("watched recent file must weave into timeline");
+        assert_eq!(recent_tl.source_type, "import");
+        assert_eq!(recent_tl.entry_type, "document");
+        assert!(recent_tl.dedupe_key.as_deref().unwrap_or("").starts_with("wf-file:"));
+
+        let hist_tl = entries
+            .iter()
+            .find(|e| e.title.contains("2026年3月架构初稿.md"))
+            .expect("watched historical file must weave into timeline");
+        assert_eq!(
+            hist_tl.occurred_date, "2026-03-15",
+            "ADR-003: historical watched file MUST anchor to its real file date, never Today!"
+        );
+        assert!(hist_tl.tags.iter().any(|t| t == "历史阶段资料"));
+
+        // Modify recent file & re-scan: must update existing timeline entry idempotently (same EntityId!).
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&recent_doc, "今日迭代最新进展与风险排查 — 第二版补充更多内容").unwrap();
+        ask(&root, DesktopAction::ScanWatchedFolder { id: None }).unwrap();
+        let entries_after_mod = kb.list_timeline_entries(false).unwrap();
+        let matching_recent: Vec<_> = entries_after_mod
+            .iter()
+            .filter(|e| e.title.contains("今日迭代方案.md"))
+            .collect();
+        assert_eq!(matching_recent.len(), 1, "re-scan must NOT duplicate timeline entries");
+        assert_eq!(
+            matching_recent[0].id, recent_tl.id,
+            "re-scan must preserve existing timeline EntityId on dedupe_key match"
+        );
+
+        // Remove historical file & re-scan: must soft-delete its timeline entry cleanly.
+        std::fs::remove_file(&hist_doc).unwrap();
+        ask(&root, DesktopAction::ScanWatchedFolder { id: None }).unwrap();
+        let active_after_del = kb.list_timeline_entries(false).unwrap();
+        assert!(
+            !active_after_del.iter().any(|e| e.id == hist_tl.id),
+            "removed watched file's timeline entry must be soft-deleted"
+        );
+        assert!(
+            active_after_del.iter().any(|e| e.id == recent_tl.id),
+            "untouched watched file's timeline entry must remain active"
         );
     }
 }

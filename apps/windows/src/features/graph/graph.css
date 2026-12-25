@@ -685,8 +685,21 @@ main:has(>.memory-graph)>.mode-banner,main:has(>.memory-graph)>.error{flex-shrin
 .person-profile-inner { width: 100%; max-width: 680px; margin: 0 auto; flex: 1; display: flex; flex-direction: column; }
 .person-profile-empty { margin: auto; padding: 48px 24px; }
 .person-list form { display: flex; align-items: center; gap: 6px; padding: 0; margin: 0 0 12px; border: 0; background: none; box-shadow: none; }
-.person-list input { min-width: 0; flex: 1; padding: 7px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--control-radius); font-size: 13px; }
-.person-list input:focus { border-color: var(--accent-fill); background: var(--paper); outline: none; }
+.person-search-box { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
+.person-search-icon { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
+.person-search-box input { width: 100%; min-width: 0; padding: 7px 28px 7px 30px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--control-radius); font-size: 13px; color: var(--ink); }
+.person-search-box input:focus { border-color: var(--accent-fill); background: var(--paper); box-shadow: 0 0 0 2px var(--accent-soft); outline: none; }
+.person-search-clear { position: absolute; right: 5px; width: 22px; height: 22px; min-height: 22px !important; padding: 0 !important; border: 0 !important; background: transparent !important; color: var(--muted); display: inline-grid; place-items: center; border-radius: 6px; }
+.person-search-clear:hover { background: var(--surface-alt) !important; color: var(--ink); }
+.person-list-skeleton { display: grid; gap: 8px; padding: 4px 0; }
+.person-sk-row { height: 48px; border-radius: 9px; background: linear-gradient(90deg, var(--surface) 25%, color-mix(in srgb, var(--accent-soft) 52%, var(--surface)) 50%, var(--surface) 75%); background-size: 200% 100%; animation: graph-sk-pulse 1.5s ease-in-out infinite; }
+@media (max-width: 1120px) {
+  .person-profile { padding: 20px 22px; }
+  .person-profile-actions { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .person-sk-row { animation: none !important; }
+}
 .person-directory button:not(.btn-primary):not(.btn-secondary):not(.person-link-row), .person-record-link { border-radius: var(--control-radius); border: 1px solid var(--control-border); background: var(--paper); padding: 5px 10px; min-height: 32px; font-size: 13px; }
 .person-directory ul { padding: 0; margin: 6px 0; list-style: none; }
 .person-profile-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 18px; margin-bottom: 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }

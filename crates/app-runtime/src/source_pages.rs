@@ -87,14 +87,23 @@ pub(crate) fn read(
             if resolved.exact_text.as_deref() != Some(quote.as_str()) {
                 return Err(ToolError::Stale);
             }
+            let source_kind = serde_json::to_value(&record.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let (modality, occurred_date, occurred_time, occurred_at, citation_tag) =
+                crate::desktop_pi::source_record_citation_fields(&record);
             let citation = ChatCitation {
                 id: crate::pi_originals::citation_id(&reference),
                 label: record.display_name.clone(),
                 text: quote.clone(),
                 truncated: false,
-                source_kind: serde_json::to_value(&record.kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned)),
+                source_kind,
+                modality,
+                occurred_date,
+                occurred_time,
+                occurred_at,
+                citation_tag,
+                correlation_reasons: vec![],
             };
             slices.push(json!({"reference":reference,"quote":quote,"unit_index":unit,"start_char":start,"end_char":end}));
             citations.push((reference, citation));

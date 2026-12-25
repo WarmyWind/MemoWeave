@@ -21,7 +21,7 @@
 }
 -keep @kotlinx.serialization.Serializable class * { *; }
 
-# Preserve MemoWeave wire, contract, capture, sync, cache, security, and chat serialization models
+# Preserve MemoWeave wire, contract, capture, sync, cache, security, chat, and quick-capture serialization models
 -keep class memoweave.syncwire.** { *; }
 -keep class memoweave.contracts.** { *; }
 -keep class memoweave.capture.** { *; }
@@ -29,6 +29,8 @@
 -keep class memoweave.cache.** { *; }
 -keep class memoweave.security.** { *; }
 -keep class memoweave.ui.chat.** { *; }
+-keep class memoweave.ui.timeline.QuickCaptureDraft { *; }
+-keep class memoweave.ui.timeline.QuickCaptureDraft$** { *; }
 
 # Preserve ONNX Runtime Android JNI classes & native method callbacks
 -keep class ai.onnxruntime.** { *; }

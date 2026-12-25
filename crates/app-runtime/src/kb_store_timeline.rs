@@ -6,6 +6,22 @@ use memoweave_desktop::KbArchiveTarget;
 
 impl KbStore {
     pub fn upsert_timeline_entry(&self, entry: &StoredTimelineEntry) -> Result<(), UiError> {
+        self.upsert_timeline_entry_inner(entry, false)
+    }
+
+    /// Background timeline upsert yielding cleanly to interactive chat/UI writes.
+    pub fn upsert_timeline_entry_background(
+        &self,
+        entry: &StoredTimelineEntry,
+    ) -> Result<(), UiError> {
+        self.upsert_timeline_entry_inner(entry, true)
+    }
+
+    fn upsert_timeline_entry_inner(
+        &self,
+        entry: &StoredTimelineEntry,
+        background: bool,
+    ) -> Result<(), UiError> {
         let tags_json = serde_json::to_string(&entry.tags).unwrap_or_else(|_| "[]".into());
         let person_ids_json =
             serde_json::to_string(&entry.person_ids).unwrap_or_else(|_| "[]".into());
@@ -15,7 +31,7 @@ impl KbStore {
             1 => serde_json::to_string(&all_refs[0]).ok(),
             _ => serde_json::to_string(&all_refs).ok(),
         };
-        self.commit("upsert_timeline", entry, |tx| {
+        let apply = |tx: &memoweave_storage::TxContext<'_>| -> memoweave_storage::Result<serde_json::Value> {
             tx.execute(
                 "INSERT INTO kbg_timeline_entries(id,entry_type,source_type,title,body,occurred_date,occurred_time,occurred_ms,tags_json,project_id,person_ids_json,todo_status,source_ref_json,source_label,dedupe_key,created_ms,updated_ms,deleted)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
@@ -42,7 +58,12 @@ impl KbStore {
                 ],
             )?;
             Ok(serde_json::json!({"id": entry.id}))
-        })?;
+        };
+        if background {
+            self.commit_background("upsert_timeline", entry, apply)?;
+        } else {
+            self.commit("upsert_timeline", entry, apply)?;
+        }
         Ok(())
     }
 
@@ -110,6 +131,62 @@ impl KbStore {
                     rusqlite::params![start_ms, end_ms],
                     Self::map_timeline_row,
                 ),
+            })
+            .map_err(|_| kb_err())
+    }
+
+    /// Indexed range query for active non-tombstone timeline entries at or before `cutoff_ms`
+    /// using `kbg_timeline_active_occurred_idx`, avoiding full-table scans during auto-archiving.
+    pub fn list_timeline_entries_before(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<Vec<StoredTimelineEntry>, UiError> {
+        self.reader
+            .query(|db| {
+                db.query_map(
+                    "SELECT id,entry_type,source_type,title,body,occurred_date,occurred_time,occurred_ms,tags_json,project_id,person_ids_json,todo_status,source_ref_json,source_label,dedupe_key,created_ms,updated_ms,deleted
+                     FROM kbg_timeline_entries
+                     WHERE deleted=0 AND occurred_ms<=?1 AND entry_type!='tombstone'
+                     ORDER BY occurred_ms DESC",
+                    rusqlite::params![cutoff_ms],
+                    Self::map_timeline_row,
+                )
+            })
+            .map_err(|_| kb_err())
+    }
+
+    /// Loads audio bookmarks created within `[start_ms, end_ms]` (ascending) so post-meeting
+    /// recaps can weave user-marked decisions, action items, and highlights directly into summaries.
+    pub(crate) fn list_audio_bookmarks_in_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<memoweave_desktop::VoiceBookmarkItem>, UiError> {
+        if !self.is_readable() || end_ms < start_ms {
+            return Ok(Vec::new());
+        }
+        self.reader
+            .query(|db| {
+                db.query_map(
+                    "SELECT id,source_id,timeline_entry_id,offset_ms,label,category,note,created_at
+                     FROM kbg_audio_bookmarks
+                     WHERE created_at>=?1 AND created_at<=?2
+                     ORDER BY created_at ASC
+                     LIMIT 64",
+                    rusqlite::params![start_ms, end_ms],
+                    |r| {
+                        Ok(memoweave_desktop::VoiceBookmarkItem {
+                            id: r.get(0)?,
+                            source_id: r.get(1)?,
+                            timeline_entry_id: r.get(2)?,
+                            offset_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                            label: r.get(4)?,
+                            category: r.get(5)?,
+                            note: r.get(6)?,
+                            created_at: r.get(7)?,
+                        })
+                    },
+                )
             })
             .map_err(|_| kb_err())
     }

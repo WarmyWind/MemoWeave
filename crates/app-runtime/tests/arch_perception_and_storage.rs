@@ -424,6 +424,10 @@ fn live_desktop_root_installs_all_covering_indexes_and_query_planner_uses_them()
         "kbg_timeline_active_occurred_idx",
     );
     check_plan(
+        "SELECT id FROM kbg_timeline_entries WHERE deleted=0 AND occurred_ms<=1760000050000 AND entry_type!='tombstone' ORDER BY occurred_ms DESC",
+        "kbg_timeline_active_occurred_idx",
+    );
+    check_plan(
         "SELECT id FROM kbg_timeline_entries WHERE deleted=0 AND source_type='mobile' AND occurred_ms>=1760000000000 AND occurred_ms<1760000100000 ORDER BY occurred_ms DESC",
         "kbg_timeline_source_active_idx",
     );
