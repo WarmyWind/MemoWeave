@@ -8,7 +8,8 @@
 /artifacts/
 /data/
 /design/
-/docs/
+/docs/*
+!/docs/AI_APP_CONTROL_CONTRACT.md
 /evals/contracts/
 /evals/field-trial/
 /evals/modules/

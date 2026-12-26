@@ -1,0 +1,21 @@
+# Enforce LF line endings across Windows/Linux/macOS checkouts so SHA-256
+# content pins (resources/agent-skills, specs/ingestion/import-runtime.json)
+# and source-assertion tests stay identical on all runners.
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.mp4 binary
+*.ogg binary
+*.wav binary
+*.zip binary
+*.exe binary
+*.apk binary
+*.onnx binary
+*.pdf binary

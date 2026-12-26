@@ -1227,7 +1227,7 @@ mod detail_tests {
     fn warm_pool_reuses_same_key_evicts_on_mismatch_ttl_and_drop() {
         use super::*;
         use std::sync::{Arc, Mutex};
-        let py = PathBuf::from(r"d:\Projects\MemoWeave\.venv\Scripts\python.exe");
+        let py = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv/Scripts/python.exe");
         if !py.is_file() {
             return;
         }
