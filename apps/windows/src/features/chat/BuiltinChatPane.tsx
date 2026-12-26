@@ -43,6 +43,11 @@ import { BuiltinToolApproval } from './BuiltinToolApproval';
 import { BuiltinArchiveThread, BuiltinArchiveTurnArticle, BuiltinAsideRail, BuiltinLiveTurnArticle } from './BuiltinTurnViews';
 import { BuiltinVersionChoice } from './BuiltinVersionChoice';
 import { BuiltinWindowPicker } from './BuiltinWindowPicker';
+import {
+  chatBackgroundStore,
+  computeSavedSig,
+  useChatBackgroundSnapshot,
+} from './chatBackgroundStore';
 import { resolveCommitmentTimelineEntryId, resolveInsightSourceAction } from './chatEvidenceInsights';
 import {
   EGRESS_BUDGET_ACTION_LABEL,
@@ -72,7 +77,7 @@ import {
 import { SourcesDrawer } from './SourcesDrawer';
 import { ConversationConnection, TurnFeedback } from './TurnFeedback';
 import { dispatchLocalChatCommand, useChatGlobalShortcuts } from './useChatCommon';
-import { useBuiltinChatStream, useDropOverlay } from './useChatStream';
+import { useDropOverlay } from './useChatStream';
 import { UserBubble } from './UserBubble';
 import { WeaveLogo } from './WeaveLogo';
 import type { WorkspaceHandlers } from './WorkspaceResultCard';
@@ -255,32 +260,36 @@ export function BuiltinChatPane({
 
   const dropOverlay = useDropOverlay(active, `${session?.id ?? localSessionId}:${appControlHost.appearance.mode}`);
   const clearPendingDroppedDoc = useCallback(() => setPendingDroppedDoc(null), []);
-
-  // Real-time rAF-batched token streaming for Built-in Pi sessions
-  useBuiltinChatStream(
-    (sid, turnId, chunk) => {
-      if (!alive.current) return;
-      streamedTurnsRef.current.add(`${sid}:${turnId}`);
-      setSession(prev => {
-        if (!prev || prev.id !== sid) return prev;
-        const nextTurns = prev.turns.map(t =>
-          t.id === turnId ? { ...t, state: 'responding', answer: (t.answer || '') + chunk } : t,
-        );
-        const next = { ...prev, turns: nextTurns };
-        current.current = next;
-        return next;
-      });
-    },
-    (sid, turnId) => {
-      streamedTurnsRef.current.add(`${sid}:${turnId}`);
-    },
-  );
+  const bgSnapshot = useChatBackgroundSnapshot();
 
   // Report active session ID to unified left sidebar
   const currentActiveSessionId =
     viewedArchive?.id ?? resolveBuiltinPersistedSessionId(adoptedSessionId, session?.id, localSessionId);
+  const currentActiveSessionIdRef = useRef(currentActiveSessionId);
+  currentActiveSessionIdRef.current = currentActiveSessionId;
+
+  useEffect(() => {
+    chatBackgroundStore.connect({ onSessionsSynced });
+  }, [onSessionsSynced]);
+
+  // Synchronize live Built-in Pi streaming turns from app-level chatBackgroundStore
+  // (survives view switches to Graph/Timeline/Settings and switching between chat sessions!)
+  useEffect(() => {
+    if (viewedArchive) return;
+    const liveBg = chatBackgroundStore.getBuiltinSession(currentActiveSessionId);
+    if (!liveBg?.session) return;
+    if (current.current && current.current.id === liveBg.session.id && liveBg.session.snapshot_revision < current.current.snapshot_revision) {
+      return;
+    }
+    current.current = liveBg.session;
+    setSession(liveBg.session);
+    setTurnTimes(liveBg.turnTimes);
+    if (liveBg.interruptedTurn) setInterruptedTurn(liveBg.interruptedTurn);
+  }, [bgSnapshot.version, currentActiveSessionId, viewedArchive]);
+
   useEffect(() => {
     onActiveSessionIdChange?.(currentActiveSessionId);
+    chatBackgroundStore.markSessionRead(currentActiveSessionId);
   }, [currentActiveSessionId, onActiveSessionIdChange]);
 
   // Load saved sessions when not controlled externally
@@ -318,13 +327,17 @@ export function BuiltinChatPane({
   // Persist built-in (completed, failed, cancelled, interrupted) + local turns in EXACT chronological order
   // When retrying or continuing a restored archive, ALWAYS update `adoptedSessionId` in-place (zero duplicate rows).
   useEffect(() => {
+    const activeId = resolveBuiltinPersistedSessionId(adoptedSessionId, session?.id, localSessionId);
+    if (chatBackgroundStore.isStreaming(activeId)) return;
     const builtinSaved = buildBuiltinSavedTurns(session?.turns ?? [], turnTimes, model, interruptedTurn);
     const liveTurns = mergeChronologicalTurns(builtinSaved, localTurns);
     if (!liveTurns.length) return;
     const turns = mergeBuiltinSessionTurns(adoptedPrefixTurns, builtinSaved, localTurns);
-    const activeId = resolveBuiltinPersistedSessionId(adoptedSessionId, session?.id, localSessionId);
-    const sig = JSON.stringify([activeId, turns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.decision_evolutions?.length ?? 0, t.open_commitments?.length ?? 0, t.cross_modal_evidence?.length ?? 0, t.workspace_view ?? null])]);
-    if (sig === lastSavedSig.current) return;
+    const sig = computeSavedSig(activeId, turns);
+    if (sig === lastSavedSig.current || sig === chatBackgroundStore.getLastSavedSig(activeId)) {
+      lastSavedSig.current = sig;
+      return;
+    }
     lastSavedSig.current = sig;
     const existing =
       savedSessionsRef.current.find(s => s.id === activeId) ??
@@ -375,7 +388,9 @@ export function BuiltinChatPane({
   function accept(next: BuiltinSession, token: number) {
     const prior = current.current;
     if (!valid(token) || !prior || prior.id !== next.id || next.snapshot_revision < prior.snapshot_revision) return;
-    const mergedTurns = mergeBuiltinTurnsPreservingStream(prior, next, streamedTurnsRef.current);
+    const liveBg = chatBackgroundStore.getBuiltinSession(currentActiveSessionIdRef.current);
+    const mergedStreamed = liveBg?.streamedTurnIds ?? streamedTurnsRef.current;
+    const mergedTurns = mergeBuiltinTurnsPreservingStream(prior, next, mergedStreamed);
     if (prior.turns.length > 0 && next.turns.length === 0) {
       const lost = [...prior.turns].reverse().find(t => !['completed', 'failed', 'cancelled'].includes(t.state));
       if (lost || prior.busy) {
@@ -397,13 +412,20 @@ export function BuiltinChatPane({
     return () => {
       alive.current = false;
       generation.current++;
-      if (current.current) void request({ kind: 'close_builtin_session', session: current.current.id }).catch(() => {});
+      // Never close an actively generating Built-in session on unmount — chatBackgroundStore owns it!
+      if (current.current && !current.current.busy && !chatBackgroundStore.isStreaming(currentActiveSessionIdRef.current)) {
+        void request({ kind: 'close_builtin_session', session: current.current.id }).catch(() => {});
+      }
     };
   }, []);
 
   useLayoutEffect(() => {
-    generation.current++;
     const prior = current.current;
+    // Never interrupt or wipe a live background-generating session when Graph/Timeline bumps contextRevision!
+    if (prior && memoryReady && (prior.busy || chatBackgroundStore.isStreaming(currentActiveSessionIdRef.current))) {
+      return;
+    }
+    generation.current++;
     if (prior) {
       const activeTurn = prior.turns.find(t => !['completed', 'failed', 'cancelled'].includes(t.state));
       if (activeTurn) {
@@ -440,6 +462,11 @@ export function BuiltinChatPane({
     let timer: ReturnType<typeof setTimeout> | undefined;
     const update = async () => {
       if (inFlight || document.hidden || (!activeRef.current && !busyPoll)) return;
+      // While chatBackgroundStore is actively streaming/polling this session, avoid duplicate local poll overwrites!
+      if (chatBackgroundStore.isStreaming(currentActiveSessionIdRef.current)) {
+        if (live) timer = setTimeout(() => void update(), 600);
+        return;
+      }
       inFlight = true;
       const token = generation.current;
       try {
@@ -499,17 +526,8 @@ export function BuiltinChatPane({
       lastSavedSig.current = '';
     }
     try {
-      if (prior) {
-        if (prior.busy) {
-          const priorLast = prior.turns.at(-1);
-          if (priorLast?.query_scope) {
-            void request({
-              kind: 'cancel_builtin_session',
-              session: prior.id,
-              expected: { turn: priorLast.id, scope_revision: priorLast.query_scope.revision },
-            }).catch(() => {});
-          }
-        }
+      // Only close an IDLE prior session; if prior is busy, detach cleanly so chatBackgroundStore finishes it in background!
+      if (prior && !prior.busy) {
         await request({ kind: 'close_builtin_session', session: prior.id }).catch(() => {});
       }
       if (!valid(token)) return;
@@ -580,7 +598,9 @@ export function BuiltinChatPane({
       const prior = current.current;
       current.current = null;
       setSession(null);
-      void request({ kind: 'close_builtin_session', session: prior.id }).catch(() => {});
+      if (!prior.busy) {
+        void request({ kind: 'close_builtin_session', session: prior.id }).catch(() => {});
+      }
     }
     if (hadContent && !options?.silent) {
       toast.success('已开启新会话');
@@ -651,21 +671,36 @@ export function BuiltinChatPane({
     }
   }, [viewedArchive, localTurns.length, interruptedTurn, error, errorCode, text]);
 
-  // Handle left-sidebar selection of a saved history thread
+  // Handle left-sidebar selection of a saved history thread (or live background streaming session!)
   useEffect(() => {
     if (!selectedSessionRequest || selectedSessionRequest.nonce === lastSelectedSessionNonceRef.current) return;
     lastSelectedSessionNonceRef.current = selectedSessionRequest.nonce;
     const target = selectedSessionRequest.session;
-    const liveId = resolveBuiltinPersistedSessionId(adoptedSessionIdRef.current, current.current?.id, localSessionId);
-    const hasLiveContent =
-      (current.current?.turns.length ?? 0) > 0 ||
-      localTurns.length > 0 ||
-      adoptedPrefixTurns.length > 0 ||
-      Boolean(interruptedTurn);
-    if (target.id === liveId && hasLiveContent) {
+    const liveBg = chatBackgroundStore.getBuiltinSession(target.id);
+    if (liveBg?.session) {
+      current.current = liveBg.session;
+      setSession(liveBg.session);
+      adoptedSessionIdRef.current = liveBg.sessionId;
+      setAdoptedSessionId(liveBg.sessionId);
+      setAdoptedArchiveMeta(liveBg.existingMeta ?? target);
+      setAdoptedPrefixTurns(liveBg.adoptedPrefixTurns);
+      setLocalTurns(liveBg.localTurns);
+      setTurnTimes(liveBg.turnTimes);
+      setInterruptedTurn(liveBg.interruptedTurn);
       setViewedArchive(null);
+      chatBackgroundStore.markSessionRead(target.id);
     } else {
-      setViewedArchive(target);
+      const liveId = resolveBuiltinPersistedSessionId(adoptedSessionIdRef.current, current.current?.id, localSessionId);
+      const hasLiveContent =
+        (current.current?.turns.length ?? 0) > 0 ||
+        localTurns.length > 0 ||
+        adoptedPrefixTurns.length > 0 ||
+        Boolean(interruptedTurn);
+      if (target.id === liveId && hasLiveContent) {
+        setViewedArchive(null);
+      } else {
+        setViewedArchive(target);
+      }
     }
     setDrawer(null);
     if (folderImportTrigger?.nonce) setDismissedFolderNonce(folderImportTrigger.nonce);
@@ -785,6 +820,7 @@ export function BuiltinChatPane({
 
     setViewedArchive(null);
     const requestGeneration = generation.current;
+    let sendToken = requestGeneration;
     const createdAtMs = Date.now();
     try {
       const localTurn = await dispatchLocalChatCommand({
@@ -794,13 +830,15 @@ export function BuiltinChatPane({
         requireWorkspaceRoute: true,
         appControlHost,
       });
-      if (!valid(requestGeneration)) return;
+      if (!valid(sendToken)) return;
       if (localTurn) {
         if (needsFreshBackendSession && current.current) {
           const prior = current.current;
           current.current = null;
           setSession(null);
-          void request({ kind: 'close_builtin_session', session: prior.id }).catch(() => {});
+          if (!prior.busy) {
+            void request({ kind: 'close_builtin_session', session: prior.id }).catch(() => {});
+          }
         }
         setLocalTurns(prior => [...prior, localTurn]);
         if (isFromComposer) setText('', rawVal);
@@ -816,7 +854,7 @@ export function BuiltinChatPane({
       }
       const target = needsFreshBackendSession ? await open(false) : (current.current || (await open(false)));
       if (!target) {
-        if (alive.current) {
+        if (valid(sendToken)) {
           const reason = '无法建立内置对话会话，请核对模型设置后重试。';
           setError(prev => prev || reason);
           setInterruptedTurn({ id: crypto.randomUUID(), question, reason, createdAtMs });
@@ -824,25 +862,64 @@ export function BuiltinChatPane({
         }
         return;
       }
-      const token = generation.current;
+      sendToken = generation.current;
+      const token = sendToken;
+      const targetUiSessionId = adoptedSessionIdRef.current || target.id;
+      const effectivePrefix = archiveToAdopt
+        ? (archiveAction?.mode === 'retry'
+            ? prepareBuiltinArchiveRetry(archiveToAdopt, archiveAction.turnId).prefixTurns
+            : prepareBuiltinArchiveContinuation(archiveToAdopt).prefixTurns)
+        : adoptedPrefixTurns;
+      const effectiveExistingMeta =
+        archiveToAdopt ??
+        adoptedArchiveMeta ??
+        savedSessionsRef.current.find(s => s.id === targetUiSessionId) ??
+        null;
+      chatBackgroundStore.startBuiltinPendingTurn({
+        sessionId: targetUiSessionId,
+        backendSessionId: target.id,
+        question,
+        model,
+        existingMeta: effectiveExistingMeta,
+        adoptedPrefixTurns: effectivePrefix,
+        localTurns,
+        turnTimes,
+        session: target,
+      });
+      if (isFromComposer) setText('', rawVal);
+      if (quoteId) onRemoveQuote();
       const shouldInjectGraphContext = Boolean(activeGraphContext && !graphContextApplied);
       const payloadText = shouldInjectGraphContext
         ? prependGraphContextToPrompt(question, activeGraphContext, 28000)
         : question;
-      const v = await request(
-        quoteId
-          ? { kind: 'send_scoped_builtin_message', session: target.id, text: payloadText, event_refs: [quoteId] }
-          : { kind: 'send_builtin_message', session: target.id, text: payloadText },
-      );
-      if (v.kind !== 'builtin_session') throw Error('问题回执无法核对。');
-      if (shouldInjectGraphContext) setGraphContextApplied(true);
-      accept(v.session, token);
-      if (valid(token)) {
-        if (isFromComposer) setText('', rawVal);
-        if (quoteId) onRemoveQuote();
+      try {
+        const v = await request(
+          quoteId
+            ? { kind: 'send_scoped_builtin_message', session: target.id, text: payloadText, event_refs: [quoteId] }
+            : { kind: 'send_builtin_message', session: target.id, text: payloadText },
+        );
+        if (v.kind !== 'builtin_session') throw Error('问题回执无法核对。');
+        chatBackgroundStore.syncBuiltinSession({
+          sessionId: targetUiSessionId,
+          session: v.session,
+          model,
+          existingMeta: effectiveExistingMeta,
+          adoptedPrefixTurns: effectivePrefix,
+          localTurns,
+          turnTimes,
+        });
+        if (valid(token)) {
+          if (shouldInjectGraphContext) setGraphContextApplied(true);
+          accept(v.session, token);
+        }
+      } catch (sendErr) {
+        const msg = (sendErr as Error).message || '发送失败，请点击重试。';
+        const interrupted: InterruptedBuiltinTurn = { id: crypto.randomUUID(), question, reason: msg, createdAtMs };
+        chatBackgroundStore.failBuiltinPending(targetUiSessionId, interrupted);
+        throw sendErr;
       }
     } catch (e) {
-      if (alive.current) {
+      if (valid(sendToken)) {
         const msg = (e as Error).message || '发送失败，请点击重试。';
         setError(msg);
         setErrorCode((e as { code?: string }).code ?? '');
@@ -851,7 +928,7 @@ export function BuiltinChatPane({
         toast.error(msg);
       }
     } finally {
-      if (alive.current) setSending(false);
+      if (valid(sendToken)) setSending(false);
     }
   }
 
@@ -903,6 +980,11 @@ export function BuiltinChatPane({
     try {
       const view = await request({ kind: 'cancel_builtin_session', session: target.id, expected });
       if (view.kind !== 'builtin_session' || view.session.id !== target.id) throw Error('停止状态待核对。');
+      chatBackgroundStore.syncBuiltinSession({
+        sessionId: currentActiveSessionIdRef.current,
+        session: view.session,
+        model,
+      });
       accept(view.session, token);
     } catch {
       if (valid(token)) setStopCheck(old => (old === pending ? { ...pending, unknown: true } : old));
@@ -1309,6 +1391,7 @@ export function BuiltinChatPane({
                       onPreparationTask={onPreparationTask}
                       onToggleSources={toggleSources}
                       onRetryPrompt={handleRetryArchivePrompt}
+                      onSelectFollowup={q => void sendPrompt(q, { archive: viewedArchive, mode: 'continue' })}
                       onCloseArchive={handleCloseArchive}
                       completedCommitmentIds={completedCommitmentIds}
                       onCompleteCommitment={handleCompleteCommitment}

@@ -416,6 +416,7 @@ fn r24_phantom_window_filter_and_tool_step_metadata() {
         cross_modal_links: vec![],
         decision_evolutions: vec![],
         open_commitments: vec![],
+        followups: vec![],
         tool_calls: 0,
         model_requests: 0,
         steps: vec![],

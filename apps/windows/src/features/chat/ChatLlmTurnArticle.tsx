@@ -168,6 +168,7 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
                   crossModalLinks={e.message.cross_modal_links}
                   decisionEvolutions={e.message.decision_evolutions}
                   openCommitments={e.message.open_commitments}
+                  followups={e.message.followups}
                   completedCommitmentIds={completedCommitmentIds}
                   showFollowups={isLatestTurn && !submitting && !hasPending}
                   disabled={submitting || hasPending}

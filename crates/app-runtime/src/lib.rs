@@ -17,6 +17,7 @@ mod pi_method_input;
 mod pi_copy_guard;
 mod saved_copy_inputs;
 pub mod chat;
+pub(crate) mod chat_followups;
 #[cfg(windows)]
 mod cleanup_scope;
 pub mod codex_dispatch;

@@ -1260,6 +1260,7 @@ mod tests {
         assert!(serialized.get("cross_modal_evidence").is_none());
         assert!(serialized.get("decision_evolutions").is_none());
         assert!(serialized.get("open_commitments").is_none());
+        assert!(serialized.get("followups").is_none());
 
         let enriched = SavedChatTurn {
             cross_modal_evidence: vec![CrossModalEvidenceItem {
@@ -1311,6 +1312,7 @@ mod tests {
                 evidence_quote: "林彻周五前提交压测报告".into(),
                 confidence: 0.91,
             }],
+            followups: vec!["星桥压测报告具体包含哪些指标？".into()],
             ..legacy_turn
         };
         let roundtrip: SavedChatTurn =
@@ -1318,6 +1320,60 @@ mod tests {
         assert_eq!(roundtrip.cross_modal_evidence.len(), 1);
         assert_eq!(roundtrip.decision_evolutions[0].status, "superseded");
         assert_eq!(roundtrip.open_commitments[0].owner.as_deref(), Some("林彻"));
+        assert_eq!(
+            roundtrip.followups,
+            vec!["星桥压测报告具体包含哪些指标？"]
+        );
+
+        // ChatSendWithHistory backward compatibility (without session_id) and validation (with session_id)
+        let legacy_send: DesktopAction = serde_json::from_str(
+            r#"{"kind":"chat_send_with_history","text":"星桥进展如何？","event_refs":[]}"#,
+        )
+        .expect("legacy ChatSendWithHistory without session_id must deserialize");
+        let core = DisconnectedCore::new(None);
+        let mk_req = |action: DesktopAction| IpcRequest {
+            schema_version: 1,
+            request_id: RunId::new(),
+            action,
+        };
+        // DisconnectedCore returns core_not_ready AFTER dispatch validation passes
+        assert_eq!(
+            dispatch(&core, "main", "http://tauri.localhost/", &mk_req(legacy_send))
+                .unwrap_err()
+                .code,
+            "core_not_ready"
+        );
+        let valid_with_sid = DesktopAction::ChatSendWithHistory {
+            text: "星桥进展如何？".into(),
+            event_refs: vec![],
+            input_ids: vec![],
+            history: vec![],
+            session_id: Some("sess-starbridge-01".into()),
+        };
+        assert_eq!(
+            dispatch(
+                &core,
+                "main",
+                "http://tauri.localhost/",
+                &mk_req(valid_with_sid),
+            )
+            .unwrap_err()
+            .code,
+            "core_not_ready"
+        );
+        let bad_sid = DesktopAction::ChatSendWithHistory {
+            text: "星桥进展如何？".into(),
+            event_refs: vec![],
+            input_ids: vec![],
+            history: vec![],
+            session_id: Some("bad\nsid".into()),
+        };
+        assert_eq!(
+            dispatch(&core, "main", "http://tauri.localhost/", &mk_req(bad_sid))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
     }
 
     #[test]

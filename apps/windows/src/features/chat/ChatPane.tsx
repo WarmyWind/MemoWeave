@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { isTauri } from '@tauri-apps/api/core';
 import { FolderKanban, FolderOpen } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -29,7 +28,11 @@ import {
 import { shouldStartFreshSessionForFolderImport } from '../import/folderImportHelpers';
 import type { AppControlHost } from './appControlTypes';
 import { AudioAttributionBanner, ChatAudioAttributionSession } from './AudioAttributionCard';
-import { readAnswerAst } from './ChatAnswerView';
+import {
+  chatBackgroundStore,
+  computeSavedSig,
+  useChatBackgroundSnapshot,
+} from './chatBackgroundStore';
 import { resolveCommitmentTimelineEntryId, resolveInsightSourceAction } from './chatEvidenceInsights';
 import {
   EGRESS_BUDGET_ACTION_LABEL,
@@ -70,11 +73,9 @@ import {
 import { fileToBase64, isDuplicateAttachment, QuestionAttachments } from './QuestionAttachments';
 import { ScopeAdjust } from './ScopeAdjust';
 import { SourcesDrawer } from './SourcesDrawer';
-import { appendThinkingChunk } from './thinkingHelpers';
-import { formatToolStepSummary } from './toolStepFormat';
 import { ConversationConnection, TurnFeedback } from './TurnFeedback';
 import { dispatchLocalChatCommand, useChatGlobalShortcuts } from './useChatCommon';
-import { useDropOverlay, useExternalChatStream } from './useChatStream';
+import { useDropOverlay } from './useChatStream';
 import type { WorkspaceHandlers } from './WorkspaceResultCard';
 import './chat.css';
 import './chat-flagship.css';
@@ -225,12 +226,11 @@ export function ChatPane({
   const thinkingByTurnRef = useRef(thinkingByTurn);
   const savedSessionsRef = useRef(savedSessions);
   const restoredSessionMetaRef = useRef<SavedChatSession | null>(null);
-  const pendingReads = useRef(new Set<string>());
-  const streamedIdsRef = useRef(new Set<string>());
   const draft = useRef<HTMLTextAreaElement>(null);
   const attachmentRefs = useRef(attachments);
   const mounted = useRef(true);
   const sessionEpochRef = useRef(0);
+  const sessionIdRef = useRef(sessionId);
   const composing = useRef(false);
   const pickingWorkspaceRef = useRef(false);
   const lastSavedSig = useRef('');
@@ -240,10 +240,29 @@ export function ChatPane({
   itemsRef.current = items;
   thinkingByTurnRef.current = thinkingByTurn;
   savedSessionsRef.current = savedSessions;
+  sessionIdRef.current = sessionId;
   attachmentRefs.current = attachments;
   approvingIdRef.current = approvingId;
   submittingRef.current = submitting;
   onModelSettingsRef.current = onModelSettings;
+
+  const bgSnapshot = useChatBackgroundSnapshot();
+
+  useEffect(() => {
+    chatBackgroundStore.connect({ onSessionsSynced });
+  }, [onSessionsSynced]);
+
+  // Synchronize live streaming items & thinking deltas from app-level chatBackgroundStore
+  // (survives view switches to Graph/Timeline/Settings and switching between chat sessions!)
+  useEffect(() => {
+    const liveBg = chatBackgroundStore.getExternalSession(sessionId);
+    if (!liveBg) return;
+    setItems(liveBg.items);
+    setThinkingByTurn(liveBg.thinkingByTurn);
+    if (liveBg.existingMeta) {
+      restoredSessionMetaRef.current = liveBg.existingMeta;
+    }
+  }, [bgSnapshot.version, sessionId]);
 
   const llmEntries = useMemo(
     () => items.filter((i): i is Extract<ChatTimelineItem, { kind: 'llm' }> => i.kind === 'llm').map(i => i.entry),
@@ -264,116 +283,10 @@ export function ChatPane({
 
   const dropOverlay = useDropOverlay(active, `${sessionId}:${appControlHost.appearance.mode}`);
 
-  // Real-time token-by-token streaming & live tool step events via Tauri event bus
-  useExternalChatStream({
-    onDeltaSignal: id => {
-      streamedIdsRef.current.add(id);
-    },
-    onThinkingDelta: (id, chunk) => {
-      if (!mounted.current || !chunk) return;
-      const target = itemsRef.current.find(it => it.kind === 'llm' && it.id === id);
-      if (target && target.kind === 'llm' && (target.entry.closed || target.entry.stopping)) return;
-      setThinkingByTurn(prev => {
-        const next = appendThinkingChunk(prev[id], chunk);
-        return next === prev[id] ? prev : { ...prev, [id]: next };
-      });
-    },
-    onDelta: (id, chunk) => {
-      if (!mounted.current) return;
-      streamedIdsRef.current.add(id);
-      setItems(old =>
-        old.map(item => {
-          if (item.kind !== 'llm' || item.id !== id || item.entry.closed || item.entry.stopping) return item;
-          const prevMd = item.entry.message.markdown ?? '';
-          return {
-            ...item,
-            entry: {
-              ...item.entry,
-              message: {
-                ...item.entry.message,
-                state: 'answering',
-                markdown: prevMd + chunk,
-              },
-            },
-          };
-        }),
-      );
-    },
-    onStep: (id, step) => {
-      if (!mounted.current) return;
-      setItems(old =>
-        old.map(item => {
-          if (item.kind !== 'llm' || item.id !== id || item.entry.closed) return item;
-          const steps = [...(item.entry.message.tool_steps ?? [])];
-          const idx = step.id ? steps.findIndex(s => s.id === step.id) : -1;
-          const mergedStep = idx >= 0 && step.summary === `调用工具: ${step.kind}` && steps[idx].summary && steps[idx].summary !== step.summary
-            ? { ...step, summary: steps[idx].summary }
-            : step;
-          if (idx >= 0) steps[idx] = mergedStep;
-          else if (steps.length < 64) steps.push(mergedStep);
-          return {
-            ...item,
-            entry: {
-              ...item.entry,
-              message: {
-                ...item.entry.message,
-                tool_steps: steps,
-                detail: formatToolStepSummary(mergedStep).headline,
-              },
-            },
-          };
-        }),
-      );
-    },
-    onStatus: (id, state, detail) => {
-      if (!mounted.current) return;
-      setItems(old =>
-        old.map(item => {
-          if (item.kind !== 'llm' || item.id !== id || item.entry.closed) return item;
-          return {
-            ...item,
-            entry: {
-              ...item.entry,
-              message: { ...item.entry.message, state, detail: detail ?? item.entry.message.detail },
-            },
-          };
-        }),
-      );
-    },
-    onDone: id => {
-      streamedIdsRef.current.delete(id);
-      if (!mounted.current) return;
-      void request({ kind: 'chat_read', id })
-        .then(v => {
-          if (!mounted.current || v.kind !== 'chat_message' || v.message.id !== id) return;
-          const liveThink = thinkingByTurnRef.current[id];
-          const isStillPending = CHAT_PENDING_STATES.includes(v.message.state);
-          const mergedThinking = v.message.thinking_summary?.trim()
-            ? v.message.thinking_summary
-            : (liveThink?.trim() ? liveThink : undefined);
-          setItems(old =>
-            old.map(item =>
-              item.kind === 'llm' && item.id === id && !item.entry.closed && !item.entry.stopping
-                ? { ...item, entry: { ...item.entry, message: { ...v.message, thinking_summary: mergedThinking }, pending: isStillPending } }
-                : item,
-            ),
-          );
-          if (!isStillPending) {
-            setThinkingByTurn(prev => {
-              if (!(id in prev)) return prev;
-              const copy = { ...prev };
-              delete copy[id];
-              return copy;
-            });
-          }
-        })
-        .catch(() => {});
-    },
-  });
-
   // Report active session ID to unified left sidebar
   useEffect(() => {
     onActiveSessionIdChange?.(sessionId);
+    chatBackgroundStore.markSessionRead(sessionId);
   }, [sessionId, onActiveSessionIdChange]);
 
   // Load saved sessions on mount + live refresh on mobile sync / agent updates
@@ -397,10 +310,14 @@ export function ChatPane({
 
   // Persist ALL terminal turns (including answered, failed, unavailable, stopped) in chronological order
   useEffect(() => {
+    if (chatBackgroundStore.isStreaming(sessionId)) return;
     const turns = serializeTimelineItems(items, model || harnessName);
     if (!turns.length) return;
-    const sig = JSON.stringify([sessionId, turns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.thinking_summary?.length ?? 0, t.decision_evolutions?.length ?? 0, t.open_commitments?.length ?? 0, t.cross_modal_evidence?.length ?? 0, t.workspace_view ?? null])]);
-    if (sig === lastSavedSig.current) return;
+    const sig = computeSavedSig(sessionId, turns);
+    if (sig === lastSavedSig.current || sig === chatBackgroundStore.getLastSavedSig(sessionId)) {
+      lastSavedSig.current = sig;
+      return;
+    }
     lastSavedSig.current = sig;
     const existing =
       savedSessionsRef.current.find(s => s.id === sessionId) ??
@@ -426,99 +343,11 @@ export function ChatPane({
     onStop: () => { if (activePending) void stopActiveEntry(activePending); },
   });
 
-  // Fallback polling to synchronize approval prompts, final citations & terminal state
-  useEffect(() => {
-    let alive = true;
-    async function poll() {
-      if (document.hidden) return;
-      for (const item of [...itemsRef.current].reverse()) {
-        if (item.kind !== 'llm') continue;
-        const entry = item.entry;
-        if (!entry.pending || entry.closed || entry.stopping || entry.restored || entry.message.state === 'unavailable' || pendingReads.current.has(entry.id)) continue;
-        pendingReads.current.add(entry.id);
-        try {
-          const v = await request({ kind: 'chat_read', id: entry.id });
-          if (v.kind !== 'chat_message' || v.message.id !== entry.id) throw Error('回答标记不匹配。');
-          readAnswerAst(v.message.answer, v.message.citations);
-          if (alive) {
-            const isTerminal = !CHAT_PENDING_STATES.includes(v.message.state);
-            setItems(old =>
-              old.map(it => {
-                if (it.kind !== 'llm' || it.id !== entry.id || it.entry.closed || it.entry.stopping) return it;
-                if (it.entry.message.query_revision > v.message.query_revision) return it;
-                const isStillPending = !isTerminal;
-                const localMd = it.entry.message.markdown;
-                if (!isStillPending) {
-                  streamedIdsRef.current.delete(entry.id);
-                }
-                // Never overwrite live rAF-buffered stream markdown with async poll snapshots while pending
-                const keepLiveStream = isStillPending && (isTauri() || streamedIdsRef.current.has(entry.id));
-                const nextMd = keepLiveStream ? localMd : v.message.markdown;
-                const liveThink = thinkingByTurnRef.current[entry.id];
-                const nextThinking = v.message.thinking_summary?.trim()
-                  ? v.message.thinking_summary
-                  : (liveThink?.trim() ? liveThink : it.entry.message.thinking_summary);
-                return {
-                  ...it,
-                  entry: {
-                    ...it.entry,
-                    message: { ...v.message, markdown: nextMd, thinking_summary: nextThinking },
-                    pending: isStillPending,
-                  },
-                };
-              }),
-            );
-            if (isTerminal) {
-              setThinkingByTurn(prev => {
-                if (!(entry.id in prev)) return prev;
-                const copy = { ...prev };
-                delete copy[entry.id];
-                return copy;
-              });
-            }
-          }
-        } catch (e) {
-          if (alive) {
-            setItems(old =>
-              old.map(it =>
-                it.kind === 'llm' && it.id === entry.id && !it.entry.closed && !it.entry.stopping
-                  ? {
-                      ...it,
-                      entry: {
-                        ...it.entry,
-                        pending: false,
-                        message: { ...it.entry.message, state: 'unavailable', detail: humanizeUiError(e, '对话读取暂时中断，请重试。'), pending_approval: null, can_adjust: false },
-                      },
-                    }
-                  : it,
-              ),
-            );
-          }
-        } finally {
-          pendingReads.current.delete(entry.id);
-        }
-      }
-    }
-    const timer = window.setInterval(() => void poll(), 450);
-    void poll();
-    const visibility = () => { if (!document.hidden) void poll(); };
-    document.addEventListener('visibilitychange', visibility);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', visibility);
-    };
-  }, []);
-
+  // Never close in-flight background turns on unmount — chatBackgroundStore owns them until completion or explicit stop!
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      for (const it of itemsRef.current) {
-        if (it.kind === 'llm' && !it.entry.closed && !it.entry.restored) {
-          void request({ kind: 'chat_close', id: it.id }).catch(() => {});
-        }
-      }
     };
   }, []);
 
@@ -548,12 +377,7 @@ export function ChatPane({
         attachmentRefs.current.length > 0,
     );
     dropOverlay.reset();
-    streamedIdsRef.current.clear();
-    for (const it of itemsRef.current) {
-      if (it.kind === 'llm' && !it.entry.closed && !it.entry.restored) {
-        void request({ kind: 'chat_close', id: it.id }).catch(() => {});
-      }
-    }
+    // Detach cleanly without aborting in-flight turns — chatBackgroundStore keeps them streaming in background!
     clearPendingAttachments();
     if (!options?.preserveFolderImport) {
       if (folderImportTrigger?.nonce) setDismissedFolderNonce(folderImportTrigger.nonce);
@@ -647,12 +471,7 @@ export function ChatPane({
   function openSavedSession(session: SavedChatSession) {
     sessionEpochRef.current += 1;
     dropOverlay.reset();
-    streamedIdsRef.current.clear();
-    for (const it of itemsRef.current) {
-      if (it.kind === 'llm' && !it.entry.closed && !it.entry.restored) {
-        void request({ kind: 'chat_close', id: it.id }).catch(() => {});
-      }
-    }
+    // Never abort in-flight turns when switching sessions — chatBackgroundStore keeps them streaming!
     clearPendingAttachments();
     if (folderImportTrigger?.nonce) setDismissedFolderNonce(folderImportTrigger.nonce);
     setFolderImportActive(false);
@@ -662,11 +481,13 @@ export function ChatPane({
     setActiveGraphContext(null);
     setGraphContextApplied(false);
     onClearGraphContext?.();
-    const hydrated = hydrateSessionItems(session);
-    restoredSessionMetaRef.current = session;
+    const liveBg = chatBackgroundStore.getExternalSession(session.id);
+    const hydrated = liveBg ? liveBg.items : hydrateSessionItems(session);
+    restoredSessionMetaRef.current = liveBg?.existingMeta ?? session;
     setSessionId(session.id);
     setItems(hydrated);
-    setThinkingByTurn({});
+    setThinkingByTurn(liveBg ? liveBg.thinkingByTurn : {});
+    chatBackgroundStore.markSessionRead(session.id);
     setDrawer(null);
     setAdjust(null);
     setError('');
@@ -674,7 +495,7 @@ export function ChatPane({
     setSubmitting(false);
     setApprovingId(null);
     const sigTurns = serializeTimelineItems(hydrated, model || harnessName);
-    lastSavedSig.current = JSON.stringify([session.id, sigTurns.map(t => [t.id, t.state, t.answer.length, t.tool_steps?.length ?? 0, t.thinking_summary?.length ?? 0, t.workspace_view ?? null])]);
+    lastSavedSig.current = computeSavedSig(session.id, sigTurns);
   }
 
   // Handle left-sidebar selection of a saved history thread
@@ -812,10 +633,14 @@ export function ChatPane({
   const decideApproval = useCallback(async (entryId: string, requestId: string, approve: boolean) => {
     if (approvingIdRef.current) return;
     const originEpoch = sessionEpochRef.current;
+    const originSessionId = sessionIdRef.current;
     setApprovingId(requestId);
     setError('');
     try {
       const res = await request({ kind: 'decide_codex_approval', id: entryId, request_id: requestId, approve });
+      if (res.kind === 'chat_message') {
+        chatBackgroundStore.updateExternalTurnMessage(originSessionId, entryId, res.message);
+      }
       if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       if (res.kind === 'chat_message') {
         setItems(old =>
@@ -837,11 +662,13 @@ export function ChatPane({
     const question = (overrideText ?? input).trim();
     if (composing.current || submitting || attachmentBusy || attachments.some(f => !f.units) || !question || hasPending) return;
     const originEpoch = sessionEpochRef.current;
+    const originSessionId = sessionIdRef.current;
     const isFromComposer = overrideText === undefined;
     const rawComposerVal = input;
     const id = crypto.randomUUID();
     const refs = quote ? [quote.id] : [];
     const createdAtMs = Date.now();
+    let registeredInBg = false;
     setError('');
     setErrorCode('');
     setSubmitting(true);
@@ -855,7 +682,17 @@ export function ChatPane({
       });
       if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       if (localTurn) {
-        setItems(prev => [...(baseItems ?? prev), { kind: 'local', id: localTurn.id, createdAtMs, turn: localTurn }]);
+        const nextLocalItems: ChatTimelineItem[] = [
+          ...(baseItems ?? itemsRef.current),
+          { kind: 'local', id: localTurn.id, createdAtMs, turn: localTurn },
+        ];
+        setItems(nextLocalItems);
+        chatBackgroundStore.syncExternalItemsFromPane(originSessionId, nextLocalItems, {
+          backendId,
+          model: model ?? null,
+          harnessName,
+          existingMeta: restoredSessionMetaRef.current,
+        });
         if (isFromComposer) setInput('', rawComposerVal);
         onRemoveQuote();
         return;
@@ -903,43 +740,29 @@ export function ChatPane({
       const payloadText = shouldInjectGraphContext
         ? prependGraphContextToPrompt(question, activeGraphContext, maxBytes)
         : question;
-      const action =
-        history.length > 0
-          ? { kind: 'chat_send_with_history' as const, text: payloadText, event_refs: refs, input_ids: attachments.map(f => f.id), history }
-          : attachments.length > 0
-            ? { kind: 'chat_send_with_inputs' as const, text: payloadText, event_refs: refs, input_ids: attachments.map(f => f.id) }
-            : { kind: 'chat_send' as const, text: payloadText, event_refs: refs };
-      const view = await request(action, id);
-      const accepted = view.kind === 'chat_accepted' && view.run_id === id;
-      if (!mounted.current || sessionEpochRef.current !== originEpoch) {
-        if (accepted) {
-          void request({ kind: 'chat_close', id }).catch(() => {});
-        }
-        return;
-      }
-      if (!accepted) throw Error('问题接收回执不匹配。');
-      if (shouldInjectGraphContext) setGraphContextApplied(true);
-      const newEntry: ChatEntry = {
-        id,
-        question,
-        pending: true,
-        createdAtMs,
-        modelLabel: model || harnessName,
-        message: {
-          id,
-          state: 'retrieving',
-          detail: '',
-          answer: null,
-          markdown: null,
-          execution_mode: codexMode,
-          tool_steps: [],
-          pending_approval: null,
-          citations: [],
-          query_revision: 1,
-          can_adjust: false,
-          scope_label: '',
-        },
+      const action = {
+        kind: 'chat_send_with_history' as const,
+        text: payloadText,
+        event_refs: refs,
+        input_ids: attachments.map(f => f.id),
+        history,
+        session_id: originSessionId,
       };
+      // Materialize session & turn immediately in app-level chatBackgroundStore so the left-sidebar spinner
+      // activates at t=0ms and background streaming survives any view/session switch!
+      const newEntry = chatBackgroundStore.startExternalTurn({
+        sessionId: originSessionId,
+        turnId: id,
+        question,
+        createdAtMs,
+        backendId,
+        model: model ?? null,
+        harnessName,
+        codexMode,
+        existingMeta: restoredSessionMetaRef.current,
+        baseItems: sourceItems,
+      });
+      registeredInBg = true;
       setThinkingByTurn(prev => {
         if (!(id in prev)) return prev;
         const copy = { ...prev };
@@ -951,38 +774,53 @@ export function ChatPane({
       setAttachments([]);
       if (isFromComposer) setInput('', rawComposerVal);
       onRemoveQuote();
+      if (shouldInjectGraphContext) setGraphContextApplied(true);
+
+      const view = await request(action, id);
+      const accepted = view.kind === 'chat_accepted' && view.run_id === id;
+      if (!accepted) throw Error('问题接收回执不匹配。');
+      chatBackgroundStore.markExternalTurnAccepted(originSessionId, id);
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) {
+        // User already switched away — chatBackgroundStore owns this accepted turn until completion!
+        return;
+      }
     } catch (failure) {
-      if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       const msg = humanizeUiError(failure, '本轮对话未能完成（本机数据安全），请重试。');
       const code = (failure as { code?: string }).code ?? '';
+      if (registeredInBg) {
+        chatBackgroundStore.failExternalTurn(originSessionId, id, msg, code);
+      }
+      if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       setError(msg);
       setErrorCode(code);
-      const failedEntry: ChatEntry = {
-        id,
-        question,
-        pending: false,
-        closed: true,
-        createdAtMs,
-        modelLabel: model || harnessName,
-        message: {
+      if (!registeredInBg) {
+        const failedEntry: ChatEntry = {
           id,
-          state: 'failed',
-          detail: msg,
-          error_code: code || undefined,
-          answer: null,
-          markdown: null,
-          execution_mode: codexMode,
-          tool_steps: [],
-          pending_approval: null,
-          citations: [],
-          query_revision: 1,
-          can_adjust: false,
-          scope_label: '',
-        },
-      };
-      setItems(old => [...(baseItems ?? old), { kind: 'llm', id, createdAtMs, entry: failedEntry }]);
-      if (isFromComposer) setInput('', rawComposerVal);
-      onRemoveQuote();
+          question,
+          pending: false,
+          closed: true,
+          createdAtMs,
+          modelLabel: model || harnessName,
+          message: {
+            id,
+            state: 'failed',
+            detail: msg,
+            error_code: code || undefined,
+            answer: null,
+            markdown: null,
+            execution_mode: codexMode,
+            tool_steps: [],
+            pending_approval: null,
+            citations: [],
+            query_revision: 1,
+            can_adjust: false,
+            scope_label: '',
+          },
+        };
+        setItems(old => [...(baseItems ?? old), { kind: 'llm', id, createdAtMs, entry: failedEntry }]);
+        if (isFromComposer) setInput('', rawComposerVal);
+        onRemoveQuote();
+      }
     } finally {
       if (mounted.current && sessionEpochRef.current === originEpoch) setSubmitting(false);
     }
@@ -992,49 +830,21 @@ export function ChatPane({
 
   async function stopActiveEntry(entry: ChatEntry) {
     if (entry.stopping || entry.closed) return;
-    const liveThink = thinkingByTurnRef.current[entry.id];
-    setThinkingByTurn(prev => {
-      if (!(entry.id in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[entry.id];
-      return copy;
-    });
-    // Immediately mark stopped & release active lock so session switching is never blocked
-    setItems(old =>
-      old.map(it =>
-        it.kind === 'llm' && it.id === entry.id
-          ? {
-              ...it,
-              entry: {
-                ...it.entry,
-                pending: false,
-                stopping: false,
-                closed: true,
-                message: {
-                  ...it.entry.message,
-                  state: 'stopped',
-                  detail: it.entry.message.markdown ? '已保留已生成的部分内容。' : '已停止本次生成。',
-                  thinking_summary: it.entry.message.thinking_summary || (liveThink?.trim() ? liveThink : undefined),
-                  pending_approval: null,
-                  can_adjust: false,
-                },
-              },
-            }
-          : it,
-      ),
-    );
-    void request({ kind: 'chat_close', id: entry.id }).catch(() => {});
+    chatBackgroundStore.stopExternalTurn(sessionIdRef.current, entry.id);
   }
 
   const deleteTurnById = useCallback((targetId: string) => {
     const originEpoch = sessionEpochRef.current;
+    const originSessionId = sessionIdRef.current;
     const prevSnapshot = itemsRef.current;
     const hit = prevSnapshot.find(it => it.id === targetId);
     if (!hit) return;
     if (hit.kind === 'llm' && !hit.entry.closed && !hit.entry.restored) {
-      void request({ kind: 'chat_close', id: hit.id }).catch(() => {});
+      chatBackgroundStore.stopExternalTurn(originSessionId, hit.id);
     }
-    setItems(old => old.filter(it => it.id !== targetId));
+    const nextSnapshot = prevSnapshot.filter(it => it.id !== targetId);
+    setItems(nextSnapshot);
+    chatBackgroundStore.syncExternalItemsFromPane(originSessionId, nextSnapshot);
     setDrawer(d => (d?.messageId === targetId ? null : d));
     toast('已删除该轮对话', {
       duration: 5000,
@@ -1043,6 +853,7 @@ export function ChatPane({
         onClick: () => {
           if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
           setItems(prevSnapshot);
+          chatBackgroundStore.syncExternalItemsFromPane(originSessionId, prevSnapshot);
         },
       },
     });

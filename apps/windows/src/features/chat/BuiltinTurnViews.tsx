@@ -31,6 +31,8 @@ export function BuiltinArchiveTurnArticle({
   onPreparationTask,
   onToggleSources,
   onRetryPrompt,
+  onSelectFollowup,
+  showFollowups = false,
   completedCommitmentIds,
   onCompleteCommitment,
   onInspectSource,
@@ -45,6 +47,8 @@ export function BuiltinArchiveTurnArticle({
   onPreparationTask: (id: string) => void;
   onToggleSources: (turnId: string, list: ChatCitation[], activeId?: string | null) => void;
   onRetryPrompt?: (question: string, turnId?: string) => void;
+  onSelectFollowup?: (prompt: string) => void;
+  showFollowups?: boolean;
   completedCommitmentIds?: ReadonlySet<string>;
   onCompleteCommitment?: (commitment: OpenCommitment) => Promise<void> | void;
   onInspectSource?: (turnId: string, citations: ChatCitation[], sourceId: string, label?: string) => void;
@@ -111,8 +115,10 @@ export function BuiltinArchiveTurnArticle({
                 crossModalLinks={turn.cross_modal_links}
                 decisionEvolutions={turn.decision_evolutions}
                 openCommitments={turn.open_commitments}
+                followups={turn.followups}
                 completedCommitmentIds={completedCommitmentIds}
-                showFollowups={false}
+                showFollowups={showFollowups && Boolean(onSelectFollowup)}
+                onSelectFollowup={onSelectFollowup}
                 onCompleteCommitment={onCompleteCommitment}
                 onInspectSource={
                   onInspectSource
@@ -137,6 +143,7 @@ export function BuiltinArchiveThread({
   onPreparationTask,
   onToggleSources,
   onRetryPrompt,
+  onSelectFollowup,
   onCloseArchive,
   completedCommitmentIds,
   onCompleteCommitment,
@@ -150,6 +157,7 @@ export function BuiltinArchiveThread({
   onPreparationTask: (id: string) => void;
   onToggleSources: (turnId: string, list: ChatCitation[], activeId?: string | null) => void;
   onRetryPrompt?: (question: string, turnId?: string) => void;
+  onSelectFollowup?: (prompt: string) => void;
   onCloseArchive: () => void;
   completedCommitmentIds?: ReadonlySet<string>;
   onCompleteCommitment?: (commitment: OpenCommitment) => Promise<void> | void;
@@ -161,7 +169,7 @@ export function BuiltinArchiveThread({
         <span>正在查看历史会话「{archive.title}」</span>
         <button type="button" onClick={onCloseArchive}>返回当前对话</button>
       </div>
-      {archive.turns.map(turn => (
+      {archive.turns.map((turn, idx) => (
         <BuiltinArchiveTurnArticle
           key={turn.id}
           turn={turn}
@@ -174,6 +182,8 @@ export function BuiltinArchiveThread({
           onPreparationTask={onPreparationTask}
           onToggleSources={onToggleSources}
           onRetryPrompt={onRetryPrompt}
+          onSelectFollowup={onSelectFollowup}
+          showFollowups={idx === archive.turns.length - 1}
           completedCommitmentIds={completedCommitmentIds}
           onCompleteCommitment={onCompleteCommitment}
           onInspectSource={onInspectSource}
@@ -278,6 +288,7 @@ export const BuiltinLiveTurnArticle = memo(function BuiltinLiveTurnArticle({
                   crossModalLinks={turn.cross_modal_links}
                   decisionEvolutions={turn.decision_evolutions}
                   openCommitments={turn.open_commitments}
+                  followups={turn.followups}
                   completedCommitmentIds={completedCommitmentIds}
                   showFollowups={isLatestTurn && !sending && !session.busy}
                   disabled={sending || Boolean(session.busy)}

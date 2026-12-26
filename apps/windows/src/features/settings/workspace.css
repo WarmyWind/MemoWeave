@@ -316,6 +316,38 @@
 .rail-history-mark.is-mobile {
   color: var(--positive);
 }
+.rail-history-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  transition: opacity 0.14s ease;
+}
+.rail-history-status.is-streaming {
+  color: var(--accent);
+}
+.rail-history-status.is-streaming svg {
+  width: 13px !important;
+  height: 13px !important;
+  display: block;
+}
+.rail-history-status.is-ready-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--accent-fill);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-fill) 18%, transparent);
+}
+.rail-history-item:hover .rail-history-status,
+.rail-history-item:focus-within .rail-history-status {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-history-status.is-streaming .spin {
+    animation: none;
+  }
+}
 .rail-history-row-actions {
   position: absolute;
   right: 4px;

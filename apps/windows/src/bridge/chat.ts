@@ -126,18 +126,19 @@ export interface ChatMessage {
   cross_modal_links?: CrossModalLink[];
   decision_evolutions?: DecisionEvolution[];
   open_commitments?: OpenCommitment[];
+  followups?: string[];
   query_revision: number;
   can_adjust: boolean;
   scope_label: string;
 }
 export interface ChatHistoryTurn {question:string;answer:string}
-export interface SavedChatTurn {id:string;question:string;answer:string;citations:ChatCitation[];state:string;tool_steps?:CodexToolStep[];workspace_view?:unknown;model?:string|null;thinking_summary?:string;cross_modal_evidence?:CrossModalEvidenceItem[];cross_modal_links?:CrossModalLink[];decision_evolutions?:DecisionEvolution[];open_commitments?:OpenCommitment[];created_at_ms:number}
+export interface SavedChatTurn {id:string;question:string;answer:string;citations:ChatCitation[];state:string;tool_steps?:CodexToolStep[];workspace_view?:unknown;model?:string|null;thinking_summary?:string;cross_modal_evidence?:CrossModalEvidenceItem[];cross_modal_links?:CrossModalLink[];decision_evolutions?:DecisionEvolution[];open_commitments?:OpenCommitment[];followups?:string[];created_at_ms:number}
 export interface SavedChatSession {id:string;title:string;backend:string;model:string|null;updated_at_ms:number;pinned?:boolean;custom_title?:boolean;source?:string|null;turns:SavedChatTurn[]}
 
 export interface BuiltinToolStep {id:string;tool:'select_preparation_task'|'memory_search'|'find_confirmed_methods'|'read_memory_source'|'list_session_documents'|'read_session_document'|'read_selected_window'|'observe_window_controls'|'act_on_window_control'|'write_markdown'|'write_docx'|'list_agent_skills'|'read_agent_skill'|'unknown';state:'running'|'waiting_approval'|'completed'|'failed'|'cancelled';failure:'denied'|'invalid'|'unavailable'|'stale'|'not_approved'|'interrupted'|null;method?:string|null;query?:string|null;hit_count?:number|null;summary?:string|null}
 export type BuiltinScopeChoice={kind:'automatic'}|{kind:'general'}|{kind:'project';project:string};
 export interface BuiltinQueryScope {revision:number;choice:BuiltinScopeChoice;label:string;events:{id:string;label:string}[];read_only:boolean;can_adjust:boolean}
-export interface BuiltinTurn {id:string;question:string;answer:string;state:string;citations:ChatCitation[];cross_modal_evidence?:CrossModalEvidenceItem[];cross_modal_links?:CrossModalLink[];decision_evolutions?:DecisionEvolution[];open_commitments?:OpenCommitment[];tool_calls:number;model_requests?:number;steps?:BuiltinToolStep[];failure?:'unavailable'|'rejected_response'|'timed_out'|'budget_exhausted'|'agent_failed'|null;failure_detail?:{code:string;http_status:number|null}|null;query_scope?:BuiltinQueryScope|null;can_record_preparation_exception?:boolean}
+export interface BuiltinTurn {id:string;question:string;answer:string;state:string;citations:ChatCitation[];cross_modal_evidence?:CrossModalEvidenceItem[];cross_modal_links?:CrossModalLink[];decision_evolutions?:DecisionEvolution[];open_commitments?:OpenCommitment[];followups?:string[];tool_calls:number;model_requests?:number;steps?:BuiltinToolStep[];failure?:'unavailable'|'rejected_response'|'timed_out'|'budget_exhausted'|'agent_failed'|null;failure_detail?:{code:string;http_status:number|null}|null;query_scope?:BuiltinQueryScope|null;can_record_preparation_exception?:boolean}
 export interface MethodDefinition {
   title:string;purpose:string;project:string|null;audience:string|null;parameters:BuiltinMethodParameter[];
   steps:{instruction:string;verification:string}[];prerequisites:string[];
@@ -196,7 +197,7 @@ export type ChatAgentAction =
   |{kind:'chat_send';text:string;event_refs:string[]}|{kind:'chat_read';id:string}|{kind:'chat_close';id:string}|{kind:'chat_requery';id:string;expected_revision:number;project:string|null}
   |{kind:'set_agent_background';enabled:boolean;expected_policy:number}
   |{kind:'chat_send_with_inputs';text:string;event_refs:string[];input_ids:string[]}
-  |{kind:'chat_send_with_history';text:string;event_refs:string[];input_ids:string[];history:ChatHistoryTurn[]}
+  |{kind:'chat_send_with_history';text:string;event_refs:string[];input_ids:string[];history:ChatHistoryTurn[];session_id?:string}
   |{kind:'list_chat_sessions'}|{kind:'save_chat_session';session:SavedChatSession}|{kind:'delete_chat_session';session_id:string}
   |{kind:'get_agent_settings'}|{kind:'set_agent_settings';enabled:boolean;expected_policy:number}
   |{kind:'update_agent_budget';harness_id?:ExternalBackend|null;limit_tokens?:number|null;unlimited?:boolean|null;reset_period?:BudgetResetPeriod|null}

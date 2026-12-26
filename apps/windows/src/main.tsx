@@ -18,6 +18,11 @@ import {
 import {TimelineTopBar} from './app/TimelineTopBar';
 import {useAppPolling} from './app/useAppPolling';
 import {useSavedChatSessions} from './app/useSavedChatSessions';
+import {
+ chatBackgroundStore,
+ mergeLiveSessionsIntoSidebar,
+ useChatBackgroundSnapshot,
+} from './features/chat/chatBackgroundStore';
 import {buildAudioActivityToast} from './features/audio/audioActivityHelpers';
 import {AppErrorBoundary} from './components/AppErrorBoundary';
 import {AppUpdatePushBanner} from './components/AppUpdatePushBanner';
@@ -348,6 +353,23 @@ function App(){
 
  const polling=useAppPolling({status,setStatus,memoryReady,captureHubOpen,settingsRevision,bumpSettingsRevision});
  const savedChat=useSavedChatSessions(!!status?.core_ready&&(status.mode==='local'||status.mode==='ui_contract'));
+ const bgChat=useChatBackgroundSnapshot();
+ const mergedChatSessions=useMemo(
+  ()=>mergeLiveSessionsIntoSidebar(savedChat.sessions,bgChat.liveSessions),
+  [savedChat.sessions,bgChat.liveSessions],
+ );
+ useEffect(()=>{
+  chatBackgroundStore.connect({onSessionsSynced:savedChat.onSessionsSynced});
+ },[savedChat.onSessionsSynced]);
+ useEffect(()=>{
+  chatBackgroundStore.syncSavedSessionsMetadata(savedChat.sessions);
+ },[savedChat.sessions]);
+ useEffect(()=>{
+  chatBackgroundStore.setViewState(!settings&&!onboarding.open&&page==='chat',savedChat.activeSessionId||null);
+ },[settings,onboarding.open,page,savedChat.activeSessionId]);
+ useEffect(()=>{
+  chatBackgroundStore.notifyGlobalStopped(Boolean(status?.global_stopped));
+ },[status?.global_stopped]);
  const openUpdateSettingsRef=useRef<()=>void>(()=>{});
  const autoUpdate=useAppAutoUpdate({
   connected:localCoreReady,
@@ -567,7 +589,9 @@ function App(){
    memoryReady={memoryReady} settingsRevision={settingsRevision} captureHubOpen={captureHubOpen}
    proactiveBusy={polling.proactiveBusy} proactiveError={polling.proactiveError}
    hasPendingUpdate={autoUpdate.hasPendingUpdate}
-   chatSessions={savedChat.sessions} activeChatSessionId={savedChat.activeSessionId}
+   chatSessions={mergedChatSessions} activeChatSessionId={savedChat.activeSessionId}
+   streamingSessionIds={bgChat.streamingSessionIds}
+   unreadReadySessionIds={bgChat.unreadReadySessionIds}
    onExitSettings={()=>{setSettings(false);polling.refreshCaptureStatus()}}
    onSelectSettingsGroup={id=>{setSettingsTarget(id);setSettingsNonce(n=>n+1)}}
    onOpenSearch={()=>setSearchOpen(true)}
@@ -600,7 +624,7 @@ function App(){
    {searchOpen&&<Suspense fallback={null}><QuickSearchModal
      open={searchOpen}
      memoryReady={memoryReady}
-     chatSessions={savedChat.sessions}
+     chatSessions={mergedChatSessions}
      appearance={appearance}
      today={status?.today}
      capturePaused={Boolean(status?.sources.some(s=>s.state==='paused')||polling.audioStatus?.proactive_phase==='paused')}

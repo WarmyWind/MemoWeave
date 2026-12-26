@@ -173,6 +173,12 @@ impl DesktopRoot {
             let drain = sanitized.turns.len() - 120;
             sanitized.turns.drain(..drain);
         }
+        for turn in &mut sanitized.turns {
+            if !turn.followups.is_empty() {
+                turn.followups =
+                    crate::chat_followups::sanitize_followups(turn.followups.iter().map(String::as_str));
+            }
+        }
         if let Some(existing) = sessions.iter_mut().find(|s| s.id == sanitized.id) {
             *existing = sanitized;
         } else {

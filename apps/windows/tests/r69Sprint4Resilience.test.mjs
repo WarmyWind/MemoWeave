@@ -326,7 +326,8 @@ test('R69-4: ChatPane guards every submitPrompt await & deleteTurnById undo with
   // submitPrompt epoch guards across every await, orphaned chat_close, catch, and finally
   const submitIdx = chatSrc.indexOf('async function submitPrompt(');
   assert.ok(submitIdx > 0);
-  const submitBlock = chatSrc.slice(submitIdx, submitIdx + 6200);
+  const submitEndIdx = chatSrc.indexOf('const submitPromptRef =', submitIdx);
+  const submitBlock = chatSrc.slice(submitIdx, submitEndIdx > submitIdx ? submitEndIdx : submitIdx + 8000);
   assert.ok(submitBlock.includes('const originEpoch = sessionEpochRef.current;'));
   const epochChecks = submitBlock.match(/sessionEpochRef\.current\s*!==\s*originEpoch/g) ?? [];
   assert.ok(
@@ -334,8 +335,12 @@ test('R69-4: ChatPane guards every submitPrompt await & deleteTurnById undo with
     `submitPrompt must guard after every await & catch (found ${epochChecks.length} checks)`,
   );
   assert.ok(
-    submitBlock.includes("void request({ kind: 'chat_close', id }).catch(() => {});"),
-    'submitPrompt must close orphaned accepted chat turn when epoch changes during chat_send',
+    submitBlock.includes('chatBackgroundStore.markExternalTurnAccepted(originSessionId, id)'),
+    'submitPrompt must hand off accepted turns to chatBackgroundStore without aborting on session/view switch',
+  );
+  assert.ok(
+    !submitBlock.includes("kind: 'chat_close'"),
+    'submitPrompt must never abort an accepted turn with chat_close when user switches views/sessions',
   );
   assert.ok(
     submitBlock.includes('if (mounted.current && sessionEpochRef.current === originEpoch) setSubmitting(false);'),

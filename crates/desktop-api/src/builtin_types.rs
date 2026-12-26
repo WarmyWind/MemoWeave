@@ -48,6 +48,8 @@ pub struct SavedChatTurn {
     pub decision_evolutions: Vec<DecisionEvolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_commitments: Vec<OpenCommitment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +132,8 @@ pub struct BuiltinTurn {
     pub decision_evolutions: Vec<DecisionEvolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_commitments: Vec<OpenCommitment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followups: Vec<String>,
     pub tool_calls: u32,
     #[serde(default)]
     pub model_requests: u32,

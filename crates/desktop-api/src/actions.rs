@@ -773,6 +773,8 @@ pub enum DesktopAction {
         input_ids: Vec<RunId>,
         #[serde(default)]
         history: Vec<ChatHistoryTurn>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     ListChatSessions {},
     SaveChatSession {

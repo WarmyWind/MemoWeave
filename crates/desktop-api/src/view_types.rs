@@ -705,6 +705,8 @@ pub struct ChatMessage {
     pub decision_evolutions: Vec<DecisionEvolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_commitments: Vec<OpenCommitment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followups: Vec<String>,
     pub query_revision: u32,
     pub can_adjust: bool,
     pub scope_label: String,

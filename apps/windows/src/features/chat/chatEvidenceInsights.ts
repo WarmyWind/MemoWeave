@@ -27,7 +27,7 @@ export interface ContextualFollowupChip {
   id: string;
   label: string;
   prompt: string;
-  kind: 'decision' | 'commitment' | 'cross_modal' | 'entity';
+  kind: 'llm' | 'decision' | 'commitment' | 'cross_modal' | 'content' | 'entity';
 }
 
 const MODALITY_LABELS: Record<EvidenceModality, string> = {
@@ -256,34 +256,156 @@ export function resolveInsightSourceAction(
   return { kind: 'none' };
 }
 
-function cleanTopicLabel(rawLabel: string): string | null {
-  const name = splitSourcePath(rawLabel || '').name || rawLabel || '';
-  const stripped = name
-    .replace(/\.[a-z0-9]{2,5}$/i, '')
-    .replace(/^\d{4}[-_.]?\d{2}[-_.]?\d{2}[\s\-_·]*/, '')
-    .replace(/^\[(语音书签|语音|屏幕|文档)[^\]]*\]\s*/, '')
-    .replace(/\s*·\s*(本次窗口观察|可见窗口|记忆图谱|已核验工作背景).*$/, '')
+const GENERIC_HEADING_STOPWORDS = new Set([
+  '总结',
+  '小结',
+  '结论',
+  '核心结论',
+  '总体结论',
+  '概述',
+  '简介',
+  '背景',
+  '说明',
+  '备注',
+  '补充',
+  '补充说明',
+  '提示',
+  '注意事项',
+  '参考',
+  '参考来源',
+  '来源',
+  '依据',
+  '目录',
+  '其他',
+  '下一步',
+  '建议',
+  '行动建议',
+  '总结建议',
+  '回答',
+  '回复',
+]);
+
+function sanitizeFollowupText(raw: string): string {
+  return (raw || '')
+    .replace(/^\s*(?:[-*•·]|(?:\d{1,2}[.)、]))\s*/, '')
+    .replace(/^[「『“"'`]+|[」』”"'`]+$/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
-  if (!stripped || stripped.length < 2) return null;
-  if (['关联来源', '已核验工作背景', '本轮对话上下文', '本次提问'].includes(stripped)) return null;
-  return stripped.length > 16 ? `${stripped.slice(0, 16)}…` : stripped;
+}
+
+function normalizeForComparison(text: string): string {
+  return text.toLowerCase().replace(/[\s，。！？、；：:,.!?\-—_()（）「」『』《》"']/g, '');
+}
+
+function clampChipLabel(text: string, maxChars = 24): string {
+  const chars = Array.from(text);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : text;
+}
+
+function cleanExtractedPoint(raw: string): string | null {
+  const cleaned = raw
+    .replace(/^\s*(?:[一二三四五六七八九十]+[、.．]|\d{1,2}[.)、])\s*/, '')
+    .replace(/[`*_~]/g, '')
+    .replace(/\[[^\]]+\]\([^)]+\)/g, '')
+    .replace(/\[S?\d+\]/g, '')
+    .replace(/[：:；;，,。！？!?.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  const len = Array.from(cleaned).length;
+  if (len < 3 || len > 28) return null;
+  if (GENERIC_HEADING_STOPWORDS.has(cleaned)) return null;
+  if (/^(?:https?:|www\.|\d{4}[-/.]\d{1,2})/i.test(cleaned)) return null;
+  if (/^[0-9.%+\-/\s]+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function extractAnswerPoints(answer: string, questionNorm: string): string[] {
+  const points: string[] = [];
+  const seen = new Set<string>();
+  const addPoint = (candidate: string | null) => {
+    if (!candidate || points.length >= 6) return;
+    const norm = normalizeForComparison(candidate);
+    if (!norm || norm.length < 3 || seen.has(norm)) return;
+    if (questionNorm && (norm === questionNorm || (norm.length >= 6 && questionNorm.includes(norm) && norm.length >= questionNorm.length * 0.85))) {
+      return;
+    }
+    seen.add(norm);
+    points.push(candidate);
+  };
+
+  // Strip fenced code blocks so code symbols aren't treated as conversation headings
+  const prose = answer.replace(/```[\s\S]*?```/g, '\n');
+
+  // 1. Markdown headings (## / ### / ####)
+  for (const m of prose.matchAll(/^\s*#{1,4}\s+([^\n]+)/gm)) {
+    addPoint(cleanExtractedPoint(m[1]));
+  }
+
+  // 2. Bold lead-ins on bullet/numbered lines or standalone paragraphs: - **Point**：...
+  for (const m of prose.matchAll(/(?:^|\n)\s*(?:[-*•]|\d{1,2}[.)、])?\s*\*\*([^*\n]{3,28})\*\*/g)) {
+    addPoint(cleanExtractedPoint(m[1]));
+  }
+
+  // 3. Explicit Chinese quoted concepts 「...」 / 《...》 actually discussed in answer
+  for (const m of prose.matchAll(/[「《]([^」》\n]{3,24})[」》]/g)) {
+    addPoint(cleanExtractedPoint(m[1]));
+  }
+
+  return points;
 }
 
 /**
- * Generates up to 3 concise, contextually grounded follow-up chips for the latest
- * completed answer when idle. Strictly anchored to real citations, evolutions, or commitments.
+ * Generates up to 3 truly contextual follow-up chips for the latest completed answer:
+ * 1. Strongly prioritizes real LLM-generated `llmFollowups` produced for this exact turn.
+ * 2. When `llmFollowups` is absent/empty, anchors strictly to explicit decision evolutions,
+ *    open commitments, and concrete topics/headings actually discussed in `question + answer`
+ *    (never stamping cookie-cutter filename templates onto unrelated conversations).
+ * 3. Returns `[]` for brief chitchat or answers without concrete follow-up hooks.
  */
 export function buildContextualFollowups(input: {
   question: string;
   answer: string;
+  llmFollowups?: readonly string[];
   citations?: readonly ChatCitation[];
   decisionEvolutions?: readonly DecisionEvolution[];
   openCommitments?: readonly OpenCommitment[];
 }): ContextualFollowupChip[] {
   const answer = (input.answer || '').trim();
-  if (answer.length < 24) return [];
+  const questionNorm = normalizeForComparison(input.question || '');
+
+  // Priority 1: Real LLM-native contextual follow-ups from backend
+  if (Array.isArray(input.llmFollowups) && input.llmFollowups.length > 0) {
+    const llmChips: ContextualFollowupChip[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < input.llmFollowups.length; i++) {
+      const clean = sanitizeFollowupText(input.llmFollowups[i]);
+      const charLen = Array.from(clean).length;
+      if (charLen < 4 || charLen > 48) continue;
+      const norm = normalizeForComparison(clean);
+      if (!norm || seen.has(norm)) continue;
+      if (questionNorm && norm === questionNorm) continue;
+      seen.add(norm);
+      llmChips.push({
+        id: `llm-followup-${llmChips.length}`,
+        label: clampChipLabel(clean, 24),
+        prompt: clean,
+        kind: 'llm',
+      });
+      if (llmChips.length >= 3) break;
+    }
+    if (llmChips.length > 0) {
+      return llmChips;
+    }
+  }
+
+  const hasStructuredIntel =
+    (input.decisionEvolutions?.length ?? 0) > 0 ||
+    (input.openCommitments?.length ?? 0) > 0;
+  if (answer.length < 36 && !hasStructuredIntel) return [];
 
   const questionLower = (input.question || '').toLowerCase();
+  const combinedText = `${input.question || ''}\n${answer}`;
   const chips: ContextualFollowupChip[] = [];
   const seenLabels = new Set<string>();
   const pushChip = (chip: ContextualFollowupChip) => {
@@ -292,20 +414,27 @@ export function buildContextualFollowups(input: {
     chips.push(chip);
   };
 
-  // 1. Grounded in explicit decision evolutions
+  // Priority 2a: Explicit decision evolutions grounded in this turn's conversation
   const firstEvo = input.decisionEvolutions?.[0];
-  if (firstEvo?.subject) {
-    const subj = firstEvo.subject.slice(0, 14);
+  if (
+    firstEvo?.subject &&
+    (combinedText.includes(firstEvo.subject) || firstEvo.subject.length <= 16)
+  ) {
+    const subj = clampChipLabel(firstEvo.subject.trim(), 14);
     pushChip({
       id: `evo-${subj}`,
       label: `深挖「${subj}」变更原因`,
-      prompt: `请基于已有记录，详细说明「${firstEvo.subject}」为什么从「${firstEvo.previous.value}」调整为「${firstEvo.latest.value}」，以及影响范围。`,
+      prompt: `请基于已有记录，详细说明「${firstEvo.subject}」为什么从「${firstEvo.previous.value}」调整为「${firstEvo.latest.value}」，以及具体影响范围。`,
       kind: 'decision',
     });
   }
 
-  // 2. Grounded in explicit open commitments
-  if ((input.openCommitments?.length ?? 0) > 0) {
+  // Priority 2b: Explicit open commitments extracted for this turn
+  if (
+    (input.openCommitments?.length ?? 0) > 0 &&
+    !questionLower.includes('优先级') &&
+    !questionLower.includes('排序')
+  ) {
     pushChip({
       id: 'commit-plan',
       label: '按优先级整理跟进清单',
@@ -314,59 +443,77 @@ export function buildContextualFollowups(input: {
     });
   }
 
-  // 3. Grounded in cited sources / entities
-  const citations = (input.citations || []).filter(c => !isQuestionCitation(c) && c.label !== '本轮对话上下文');
-  const uniqueTopics: string[] = [];
-  for (const c of citations) {
-    const topic = cleanTopicLabel(c.label);
-    if (topic && !uniqueTopics.includes(topic)) {
-      uniqueTopics.push(topic);
+  // Priority 2c: Concrete topics/headings/points extracted directly from the actual answer
+  const points = extractAnswerPoints(answer, questionNorm);
+  const mentionsRisk = /(风险|卡点|阻塞|隐患|分歧|问题|瓶颈|异常|失败|冲突)/.test(answer);
+  const mentionsCompare = /(方案|对比|选型|架构|权衡|取舍|策略|优缺点|路线)/.test(answer);
+  const mentionsPlan = /(步骤|计划|阶段|排期|推进|落地|里程碑|行动|清单)/.test(answer);
+
+  if (points[0]) {
+    const p1 = clampChipLabel(points[0], 14);
+    if (mentionsRisk && !questionLower.includes('应对') && !questionLower.includes('解决方案')) {
+      pushChip({
+        id: `content-risk-${p1}`,
+        label: `针对「${p1}」给出应对方案`,
+        prompt: `针对刚才提到的「${points[0]}」，请深入分析根本原因并给出可落地的具体应对方案与规避建议。`,
+        kind: 'content',
+      });
+    } else if (mentionsCompare && !questionLower.includes('取舍')) {
+      pushChip({
+        id: `content-compare-${p1}`,
+        label: `细化「${p1}」的利弊与取舍`,
+        prompt: `请围绕刚才提到的「${points[0]}」，进一步对比不同选择的成本、风险、适用前提与推荐结论。`,
+        kind: 'content',
+      });
+    } else if (mentionsPlan && !questionLower.includes('执行步骤')) {
+      pushChip({
+        id: `content-plan-${p1}`,
+        label: `拆解「${p1}」的执行步骤`,
+        prompt: `请将刚才提到的「${points[0]}」拆解为具体的执行步骤、关键里程碑与验收标准。`,
+        kind: 'content',
+      });
+    } else {
+      pushChip({
+        id: `content-detail-${p1}`,
+        label: `展开「${p1}」的具体细节`,
+        prompt: `请围绕刚才回答中提到的「${points[0]}」，进一步展开背景细节、关键依据与实际影响。`,
+        kind: 'content',
+      });
     }
-    if (uniqueTopics.length >= 2) break;
   }
 
-  const crossSummary = summarizeCrossModalCitations(citations);
-  const primaryTopic = uniqueTopics[0];
-
-  if (primaryTopic && !questionLower.includes('待办') && !questionLower.includes('承诺')) {
+  if (points[1] && chips.length < 3) {
+    const p2 = clampChipLabel(points[1], 14);
     pushChip({
-      id: `todo-${primaryTopic}`,
-      label: `梳理「${primaryTopic}」待办与承诺`,
-      prompt: `请结合与「${primaryTopic}」相关的本地记忆，梳理目前尚未完成的承诺、交办事项与下一步行动项。`,
-      kind: 'commitment',
+      id: `content-second-${p2}`,
+      label: `进一步分析「${p2}」`,
+      prompt: `请结合本轮上下文，进一步深入分析「${points[1]}」并补充具体例证或下一步建议。`,
+      kind: 'content',
     });
   }
 
-  if (primaryTopic && !questionLower.includes('变化') && !questionLower.includes('演进') && !questionLower.includes('对比')) {
+  if (points[2] && chips.length < 3) {
+    const p3 = clampChipLabel(points[2], 14);
     pushChip({
-      id: `evo-topic-${primaryTopic}`,
-      label: `对比「${primaryTopic}」前后决策变化`,
-      prompt: `请回顾与「${primaryTopic}」相关的历史记录与最新进展，对比前后决策方案有哪些变化或需要注意的分歧点。`,
-      kind: 'decision',
+      id: `content-third-${p3}`,
+      label: `补充「${p3}」的关键依据`,
+      prompt: `请补充说明「${points[2]}」相关的关键事实、数据依据或需要注意的前提条件。`,
+      kind: 'content',
     });
   }
 
-  if (crossSummary.isCrossModal && !questionLower.includes('跨源') && !questionLower.includes('差异')) {
-    pushChip({
-      id: 'cross-modal-diff',
-      label: '对比各来源的关键差异',
-      prompt: '请对比本次引用到的不同来源（文档、语音或屏幕记录），指出各方记录的补充细节或潜在差异。',
-      kind: 'cross_modal',
-    });
-  } else if (uniqueTopics[1]) {
-    pushChip({
-      id: `compare-${uniqueTopics[1]}`,
-      label: `结合「${uniqueTopics[1]}」补充细节`,
-      prompt: `请结合「${uniqueTopics[1]}」中的具体记录，进一步补充时间线细节和关键数据依据。`,
-      kind: 'entity',
-    });
-  } else if (primaryTopic) {
-    pushChip({
-      id: `timeline-${primaryTopic}`,
-      label: `按时间线梳理「${primaryTopic}」脉络`,
-      prompt: `请按时间先后顺序梳理与「${primaryTopic}」相关的关键节点、会议结论和文档变更。`,
-      kind: 'entity',
-    });
+  // Only add cross-modal diff when answer genuinely cites multiple modalities AND we still have room
+  if (chips.length > 0 && chips.length < 3 && !questionLower.includes('差异') && !questionLower.includes('跨源')) {
+    const citations = (input.citations || []).filter(c => !isQuestionCitation(c) && c.label !== '本轮对话上下文');
+    const crossSummary = summarizeCrossModalCitations(citations);
+    if (crossSummary.isCrossModal) {
+      pushChip({
+        id: 'cross-modal-diff',
+        label: '核对多来源细节差异',
+        prompt: '请对比本次引用到的不同来源（文档、语音或屏幕记录），指出各方记录的补充细节或潜在差异。',
+        kind: 'cross_modal',
+      });
+    }
   }
 
   return chips;

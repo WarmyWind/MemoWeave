@@ -1,15 +1,41 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { CodexToolStep } from '../../bridge';
+import type {
+  CodexToolStep,
+  CrossModalEvidenceItem,
+  CrossModalLink,
+  DecisionEvolution,
+  OpenCommitment,
+} from '../../bridge';
 
 export type ChatStreamEvent =
-  | { kind: 'delta'; id: string; text: string }
-  | { kind: 'thinking_delta'; id: string; delta?: string; text?: string }
-  | { kind: 'step'; id: string; step: CodexToolStep }
-  | { kind: 'status'; id: string; state: string; detail?: string }
-  | { kind: 'done'; id: string; state: string }
-  | { kind: 'builtin_delta'; session: string; turn: string; text: string };
+  | { kind: 'delta'; id: string; session_id?: string; text: string }
+  | { kind: 'thinking_delta'; id: string; session_id?: string; delta?: string; text?: string }
+  | { kind: 'step'; id: string; session_id?: string; step: CodexToolStep }
+  | { kind: 'status'; id: string; session_id?: string; state: string; detail?: string }
+  | {
+      kind: 'done';
+      id: string;
+      session_id?: string;
+      state: string;
+      followups?: string[];
+      cross_modal_evidence?: CrossModalEvidenceItem[];
+      cross_modal_links?: CrossModalLink[];
+      decision_evolutions?: DecisionEvolution[];
+      open_commitments?: OpenCommitment[];
+    }
+  | {
+      kind: 'error';
+      id: string;
+      session_id?: string;
+      state?: string;
+      detail?: string;
+      error_code?: string;
+      error_detail?: string;
+    }
+  | { kind: 'builtin_delta'; session: string; turn: string; text: string }
+  | { kind: 'builtin_done'; session: string; turn: string; state: string; followups?: string[] };
 
 export function useExternalChatStream(handlers: {
   onDelta: (id: string, chunk: string) => void;

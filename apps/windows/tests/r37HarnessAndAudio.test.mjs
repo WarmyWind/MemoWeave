@@ -127,7 +127,10 @@ test('Track 22C: inline transcript edit validation, toast copy, and structural w
   assert.equal(media.formatTranscriptEditToast(2), '已保存转录修改并更新索引 · 已自动推荐 2 条热词候选');
 
   const chatSrc = fs.readFileSync(path.resolve(root, 'src/features/chat/ChatPane.tsx'), 'utf8');
-  assert.match(chatSrc, /onThinkingDelta/);
+  assert.match(chatSrc, /chatBackgroundStore/);
+  assert.match(chatSrc, /thinkingByTurn/);
+  const bgStoreSrc = fs.readFileSync(path.resolve(root, 'src/features/chat/chatBackgroundStore.ts'), 'utf8');
+  assert.match(bgStoreSrc, /thinking_delta/);
   const streamSrc = fs.readFileSync(path.resolve(root, 'src/features/chat/useChatStream.ts'), 'utf8');
   assert.match(streamSrc, /thinking_delta/);
   const extSrc = fs.readFileSync(path.resolve(root, 'src/features/settings/ExternalAgentsPane.tsx'), 'utf8');

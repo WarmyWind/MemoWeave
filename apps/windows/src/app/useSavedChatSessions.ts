@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { request, type SavedChatSession } from '../bridge';
 import { subscribeStateChange } from '../lib/useEventSync';
+import { chatBackgroundStore } from '../features/chat/chatBackgroundStore';
 
 export interface SelectedSessionRequest {
   nonce: number;
@@ -62,6 +63,7 @@ export function useSavedChatSessions(connected: boolean) {
 
   const onDeleteSession = useCallback(async (sessionId: string) => {
     const backup = sessionsRef.current.find(s => s.id === sessionId);
+    chatBackgroundStore.deleteSession(sessionId);
     try {
       const v = await request({ kind: 'delete_chat_session', session_id: sessionId });
       if (!aliveRef.current || v.kind !== 'chat_sessions') return;
@@ -103,6 +105,7 @@ export function useSavedChatSessions(connected: boolean) {
       const v = await request({ kind: 'save_chat_session', session: updated });
       if (!aliveRef.current || v.kind !== 'chat_sessions') return;
       setSessions(v.sessions);
+      chatBackgroundStore.syncSavedSessionsMetadata(v.sessions);
       setSelectedSessionRequest(cur =>
         cur && cur.session.id === updated.id ? { ...cur, session: updated } : cur,
       );
@@ -118,6 +121,7 @@ export function useSavedChatSessions(connected: boolean) {
       const v = await request({ kind: 'save_chat_session', session: updated });
       if (aliveRef.current && v.kind === 'chat_sessions') {
         setSessions(v.sessions);
+        chatBackgroundStore.syncSavedSessionsMetadata(v.sessions);
       }
     } catch (e) {
       toast.error((e as Error).message || '更新置顶状态失败');

@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Loader2,
   Pencil,
   Pin,
   Search,
@@ -61,6 +62,8 @@ export function AppSidebar({
   initialSettingsQuery = '',
   chatSessions = [],
   activeChatSessionId = '',
+  streamingSessionIds,
+  unreadReadySessionIds,
   onExitSettings,
   onSelectSettingsGroup,
   onOpenSearch,
@@ -101,6 +104,8 @@ export function AppSidebar({
   initialSettingsQuery?: string;
   chatSessions?: SavedChatSession[];
   activeChatSessionId?: string;
+  streamingSessionIds?: ReadonlySet<string>;
+  unreadReadySessionIds?: ReadonlySet<string>;
   onExitSettings: () => void;
   onSelectSettingsGroup: (target: SettingsTarget) => void;
   onOpenSearch: () => void;
@@ -422,14 +427,17 @@ export function AppSidebar({
                     <ul>
                       {group.items.map(session => {
                         const isActive = !settings && !onboardingOpen && page === 'chat' && session.id === activeChatSessionId;
+                        const isStreaming = Boolean(streamingSessionIds?.has(session.id));
+                        const isUnreadReady = !isStreaming && !isActive && Boolean(unreadReadySessionIds?.has(session.id));
                         const isEditing = editingSessionId === session.id;
                         const isConfirming = confirmDeleteId === session.id;
                         const isMobile = session.source === 'mobile' || session.backend === 'mobile';
                         return (
                           <li
                             key={session.id}
-                            className={`rail-history-item${isActive ? ' is-active' : ''}`}
+                            className={`rail-history-item${isActive ? ' is-active' : ''}${isStreaming ? ' is-streaming' : ''}`}
                             data-pinned={session.pinned || undefined}
+                            data-streaming={isStreaming ? 'true' : undefined}
                           >
                             {isEditing ? (
                               <form
@@ -484,12 +492,32 @@ export function AppSidebar({
                                   type="button"
                                   className="rail-history-row-btn"
                                   aria-current={isActive ? 'true' : undefined}
-                                  title={session.title || '未命名对话'}
+                                  title={isStreaming ? `${session.title || '未命名对话'} · 正在生成回答` : (session.title || '未命名对话')}
                                   onClick={() => onSelectChatSession?.(session)}
                                 >
                                   {session.pinned && <Pin size={11} strokeWidth={2} className="rail-history-mark is-pin" aria-hidden="true" />}
                                   {isMobile && <Smartphone size={11} strokeWidth={1.9} className="rail-history-mark is-mobile" aria-hidden="true" />}
                                   <span className="rail-history-row-title">{session.title || '未命名对话'}</span>
+                                  {isStreaming && (
+                                    <span
+                                      className="rail-history-status is-streaming"
+                                      data-testid={`rail-history-spinner-${session.id}`}
+                                      role="status"
+                                      aria-label="正在生成回答"
+                                      title="正在后台生成回答"
+                                    >
+                                      <Loader2 size={13} strokeWidth={2.1} className="spin" aria-hidden="true" />
+                                    </span>
+                                  )}
+                                  {isUnreadReady && (
+                                    <span
+                                      className="rail-history-status is-ready-dot"
+                                      data-testid={`rail-history-ready-${session.id}`}
+                                      role="status"
+                                      aria-label="后台回答已生成"
+                                      title="后台回答已生成"
+                                    />
+                                  )}
                                 </button>
                                 <div className="rail-history-row-actions">
                                   {onTogglePinChatSession && (

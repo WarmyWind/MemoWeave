@@ -169,6 +169,7 @@ pub struct ChatConfig {
 }
 struct Message {
     notice: Option<Arc<memoweave_notifications::Producer>>,
+    session_id: Option<String>,
     digest: String,
     run: RunId,
     epochs: Epochs,
@@ -195,6 +196,7 @@ struct Message {
     cross_modal_links: Vec<CrossModalLink>,
     decision_evolutions: Vec<DecisionEvolution>,
     open_commitments: Vec<OpenCommitment>,
+    followups: Vec<String>,
     status: String,
     detail: String,
     error_code: Option<String>,
@@ -225,6 +227,9 @@ impl Drop for Message {
         for oc in &mut self.open_commitments {
             oc.text.zeroize();
             oc.evidence_quote.zeroize();
+        }
+        for fu in &mut self.followups {
+            fu.zeroize();
         }
     }
 }
@@ -259,6 +264,10 @@ impl Message {
             oc.evidence_quote.zeroize();
         }
         self.open_commitments.clear();
+        for fu in &mut self.followups {
+            fu.zeroize();
+        }
+        self.followups.clear();
         self.error_code = None;
         self.error_detail = None;
     }
@@ -758,6 +767,21 @@ impl RootChatService {
         input_ids: &[RunId],
         history: &[ChatHistoryTurn],
     ) -> Result<DesktopView, UiError> {
+        self.send_with_inputs_history_and_session(id, text, event_refs, input_ids, history, None)
+    }
+    pub fn send_with_inputs_history_and_session(
+        self: &Arc<Self>,
+        id: RunId,
+        text: &str,
+        event_refs: &[EntityId],
+        input_ids: &[RunId],
+        history: &[ChatHistoryTurn],
+        session_id: Option<&str>,
+    ) -> Result<DesktopView, UiError> {
+        let clean_session_id = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
         if text.trim().is_empty()
             || text.len() > 16384
             || event_refs.len() > 20
@@ -788,7 +812,7 @@ impl RootChatService {
         let digest = format!(
             "{:x}",
             Sha256::digest(
-                serde_json::to_vec(&(text, event_refs, input_ids, &bounded_history))
+                serde_json::to_vec(&(text, event_refs, input_ids, &bounded_history, &clean_session_id))
                     .map_err(|_| stale())?
             )
         );
@@ -799,7 +823,7 @@ impl RootChatService {
             }
             return Ok(DesktopView::ChatAccepted { run_id: id });
         }
-        if messages.len() >= 32 || messages.values().filter(|m| m.working).count() >= 2 {
+        if messages.len() >= 32 || messages.values().filter(|m| m.working).count() >= 4 {
             return Err(error("chat_busy", "请等待当前问题，或清除较早的对话。"));
         }
         let run = (self.config.begin_run)(input_ids)?;
@@ -821,6 +845,7 @@ impl RootChatService {
             id,
             Message {
                 notice: self.begin_notice(id),
+                session_id: clean_session_id,
                 digest,
                 run,
                 epochs: state.context.epochs.clone(),
@@ -847,6 +872,7 @@ impl RootChatService {
                 cross_modal_links: vec![],
                 decision_evolutions: vec![],
                 open_commitments: vec![],
+                followups: vec![],
                 status: "retrieving".into(),
                 detail: "正在检索本机工作记忆…".into(),
                 error_code: None,
@@ -895,7 +921,7 @@ impl RootChatService {
     ) -> Result<DesktopView, UiError> {
         let state = (self.config.authority)();
         let mut all = self.messages.lock().map_err(|_| stale())?;
-        if all.values().filter(|m| m.working).count() >= 2 {
+        if all.values().filter(|m| m.working).count() >= 4 {
             return Err(error("chat_busy", "请等待当前问题处理完成。"));
         }
         let m = all.get_mut(&id).ok_or_else(stale)?;
@@ -1208,12 +1234,16 @@ impl RootChatService {
                 {
                     append_thinking_capped(&mut m.thinking_summary, &delta);
                     if let Some(cb) = &stream_thinking {
-                        cb(serde_json::json!({
+                        let mut evt = serde_json::json!({
                             "kind": "thinking_delta",
                             "id": id,
                             "delta": delta,
                             "text": delta,
-                        }));
+                        });
+                        if let Some(sid) = &m.session_id {
+                            evt["session_id"] = serde_json::json!(sid);
+                        }
+                        cb(evt);
                     }
                 }
             });
@@ -1274,6 +1304,8 @@ impl RootChatService {
             } else {
                 None
             };
+            let delta_filter =
+                Arc::new(Mutex::new(crate::chat_followups::FollowupStreamFilter::new()));
             let work_options = match exec_mode {
                 CodexExecutionMode::ReadOnly => {
                     // Decouple host shell/file execution permissions from MemoWeave's controlled
@@ -1289,6 +1321,7 @@ impl RootChatService {
                         let svc_delta = Arc::downgrade(self);
                         let stream_step = self.config.on_stream.clone();
                         let stream_delta = self.config.on_stream.clone();
+                        let delta_filter = delta_filter.clone();
                         Some(WorkDispatchOptions {
                             mode: CodexWorkMode::ReadOnly,
                             workspace_dir: target_ws,
@@ -1307,16 +1340,27 @@ impl RootChatService {
                                     }
                                     m.detail = step.summary.clone();
                                     if let Some(cb) = &stream_step {
-                                        cb(serde_json::json!({
+                                        let mut evt = serde_json::json!({
                                             "kind": "step",
                                             "id": id,
                                             "step": step,
-                                        }));
+                                        });
+                                        if let Some(sid) = &m.session_id {
+                                            evt["session_id"] = serde_json::json!(sid);
+                                        }
+                                        cb(evt);
                                     }
                                 }
                             }),
                             on_delta: Some(Arc::new(move |delta| {
                                 if delta.is_empty() {
+                                    return;
+                                }
+                                let visible = delta_filter
+                                    .lock()
+                                    .map(|mut f| f.push(&delta))
+                                    .unwrap_or(delta);
+                                if visible.is_empty() {
                                     return;
                                 }
                                 if let Some(svc) = svc_delta.upgrade()
@@ -1326,16 +1370,20 @@ impl RootChatService {
                                     && !m.closed
                                 {
                                     let buf = m.markdown.get_or_insert_with(String::new);
-                                    if buf.len() + delta.len() <= (512 << 10) {
-                                        buf.push_str(&delta);
+                                    if buf.len() + visible.len() <= (512 << 10) {
+                                        buf.push_str(&visible);
                                     }
                                     m.status = "answering".into();
                                     if let Some(cb) = &stream_delta {
-                                        cb(serde_json::json!({
+                                        let mut evt = serde_json::json!({
                                             "kind": "delta",
                                             "id": id,
-                                            "text": delta,
-                                        }));
+                                            "text": visible,
+                                        });
+                                        if let Some(sid) = &m.session_id {
+                                            evt["session_id"] = serde_json::json!(sid);
+                                        }
+                                        cb(evt);
                                     }
                                 }
                             })),
@@ -1362,6 +1410,7 @@ impl RootChatService {
                     let svc_delta = Arc::downgrade(self);
                     let stream_step = self.config.on_stream.clone();
                     let stream_delta = self.config.on_stream.clone();
+                    let delta_filter = delta_filter.clone();
                     let signal = approval_signal.clone();
                     let permit_cancel = cancel.clone();
                     let work_mode = if exec_mode == CodexExecutionMode::FullAccess {
@@ -1387,16 +1436,27 @@ impl RootChatService {
                                 }
                                 m.detail = step.summary.clone();
                                 if let Some(cb) = &stream_step {
-                                    cb(serde_json::json!({
+                                    let mut evt = serde_json::json!({
                                         "kind": "step",
                                         "id": id,
                                         "step": step,
-                                    }));
+                                    });
+                                    if let Some(sid) = &m.session_id {
+                                        evt["session_id"] = serde_json::json!(sid);
+                                    }
+                                    cb(evt);
                                 }
                             }
                         }),
                         on_delta: Some(Arc::new(move |delta| {
                             if delta.is_empty() {
+                                return;
+                            }
+                            let visible = delta_filter
+                                .lock()
+                                .map(|mut f| f.push(&delta))
+                                .unwrap_or(delta);
+                            if visible.is_empty() {
                                 return;
                             }
                             if let Some(svc) = svc_delta.upgrade()
@@ -1406,16 +1466,20 @@ impl RootChatService {
                                 && !m.closed
                             {
                                 let buf = m.markdown.get_or_insert_with(String::new);
-                                if buf.len() + delta.len() <= (512 << 10) {
-                                    buf.push_str(&delta);
+                                if buf.len() + visible.len() <= (512 << 10) {
+                                    buf.push_str(&visible);
                                 }
                                 m.status = "answering".into();
                                 if let Some(cb) = &stream_delta {
-                                    cb(serde_json::json!({
+                                    let mut evt = serde_json::json!({
                                         "kind": "delta",
                                         "id": id,
-                                        "text": delta,
-                                    }));
+                                        "text": visible,
+                                    });
+                                    if let Some(sid) = &m.session_id {
+                                        evt["session_id"] = serde_json::json!(sid);
+                                    }
+                                    cb(evt);
                                 }
                             }
                         })),
@@ -1747,6 +1811,9 @@ impl RootChatService {
                         "state": "answering",
                         "detail": m.detail,
                     });
+                    if let Some(sid) = &m.session_id {
+                        evt["session_id"] = serde_json::json!(sid);
+                    }
                     if !m.cross_modal_evidence.is_empty() {
                         evt["cross_modal_evidence"] = serde_json::json!(m.cross_modal_evidence);
                     }
@@ -1793,10 +1860,27 @@ impl RootChatService {
                 }
             };
             drop(_retrieval_bridge_guard);
+            let trailing_delta = delta_filter
+                .lock()
+                .map(|mut f| f.finish())
+                .unwrap_or_default();
             let mut all = self.messages.lock().map_err(|_| stale())?;
             let m = all.get_mut(&id).ok_or_else(stale)?;
             if !self.current(m) || m.attempt != attempt {
                 return Err(stale());
+            }
+            if !trailing_delta.is_empty()
+                && let Some(cb) = &self.config.on_stream
+            {
+                let mut tr_evt = serde_json::json!({
+                    "kind": "delta",
+                    "id": id,
+                    "text": trailing_delta,
+                });
+                if let Some(sid) = &m.session_id {
+                    tr_evt["session_id"] = serde_json::json!(sid);
+                }
+                cb(tr_evt);
             }
             m.pending_approval = None;
             m.status = match &result.reply {
@@ -1805,14 +1889,17 @@ impl RootChatService {
                 ContextModelReply::Stopped => "stopped",
             }
             .into();
+            let mut final_reply = result.reply;
             if let ContextModelReply::WorkAnswer {
                 markdown,
                 tool_steps,
-            } = &result.reply
+            } = &final_reply
             {
                 if !tool_steps.is_empty() {
                     m.tool_steps = tool_steps.clone();
                 }
+                let (clean_markdown, extracted_followups) =
+                    crate::chat_followups::extract_and_strip_followups(markdown);
                 let used_sources: Vec<String> = citations
                     .iter()
                     .filter(|c| c.id.starts_with('S') && c.source_kind.as_deref() != Some("context"))
@@ -1830,12 +1917,13 @@ impl RootChatService {
                     schema_version: 1,
                     title: "工作回复".into(),
                     blocks: vec![ReportBlock::Paragraph {
-                        text: markdown.clone(),
+                        text: clean_markdown.clone(),
                         sources: used_sources,
                     }],
                     source_index,
                 };
-                m.markdown = Some(markdown.clone());
+                m.markdown = Some(clean_markdown);
+                m.followups = extracted_followups;
                 let rejected_count = m
                     .tool_steps
                     .iter()
@@ -1860,12 +1948,18 @@ impl RootChatService {
                     uncertainty: vec![],
                 }));
             } else {
-                m.detail = match &result.reply {
+                if let ContextModelReply::Answer(draft) = &mut final_reply {
+                    m.followups =
+                        crate::chat_followups::strip_followups_from_report_ast(&mut draft.ast);
+                } else {
+                    m.followups.clear();
+                }
+                m.detail = match &final_reply {
                     ContextModelReply::Clarification(q) => q.clone(),
                     ContextModelReply::Stopped => "本次回答已停止。".into(),
                     _ => "仅回答问题，未创建工作任务或保存产物。".into(),
                 };
-                m.reply = Some(result.reply);
+                m.reply = Some(final_reply);
             }
             m.citations = citations;
             if let Some(cb) = &self.config.on_stream {
@@ -1874,6 +1968,12 @@ impl RootChatService {
                     "id": id,
                     "state": m.status,
                 });
+                if let Some(sid) = &m.session_id {
+                    done_evt["session_id"] = serde_json::json!(sid);
+                }
+                if !m.followups.is_empty() {
+                    done_evt["followups"] = serde_json::json!(m.followups);
+                }
                 if !m.cross_modal_evidence.is_empty() {
                     done_evt["cross_modal_evidence"] = serde_json::json!(m.cross_modal_evidence);
                 }
@@ -1905,6 +2005,7 @@ impl RootChatService {
         error_code: Option<String>,
         error_detail: Option<String>,
     ) {
+        let mut emit_evt: Option<serde_json::Value> = None;
         if let Ok(mut all) = self.messages.lock()
             && let Some(m) = all.get_mut(&id)
             && m.attempt == attempt
@@ -1915,6 +2016,27 @@ impl RootChatService {
             m.detail = detail.into();
             m.error_code = error_code;
             m.error_detail = error_detail;
+            if self.config.on_stream.is_some() {
+                let mut evt = serde_json::json!({
+                    "kind": "error",
+                    "id": id,
+                    "state": "failed",
+                    "detail": m.detail,
+                });
+                if let Some(sid) = &m.session_id {
+                    evt["session_id"] = serde_json::json!(sid);
+                }
+                if let Some(ec) = &m.error_code {
+                    evt["error_code"] = serde_json::json!(ec);
+                }
+                if let Some(ed) = &m.error_detail {
+                    evt["error_detail"] = serde_json::json!(ed);
+                }
+                emit_evt = Some(evt);
+            }
+        }
+        if let (Some(cb), Some(evt)) = (&self.config.on_stream, emit_evt) {
+            cb(evt);
         }
     }
     fn finish_worker(&self, id: RunId, attempt: JobId) {
@@ -2012,6 +2134,7 @@ impl RootChatService {
                 cross_modal_links: m.cross_modal_links.clone(),
                 decision_evolutions: m.decision_evolutions.clone(),
                 open_commitments: m.open_commitments.clone(),
+                followups: m.followups.clone(),
                 query_revision: m.query_revision,
                 can_adjust: !m.working && m.request.is_some(),
                 scope_label: match m.project {
@@ -2085,8 +2208,21 @@ impl RootChatService {
             m.approval_signal.1.notify_all();
             m.clear_response();
             m.detail.zeroize();
-            (m.run, m.working)
+            (m.run, m.working, m.session_id.clone())
         };
+        if cleanup.1
+            && let Some(cb) = &self.config.on_stream
+        {
+            let mut stop_evt = serde_json::json!({
+                "kind": "done",
+                "id": id,
+                "state": "stopped",
+            });
+            if let Some(sid) = &cleanup.2 {
+                stop_evt["session_id"] = serde_json::json!(sid);
+            }
+            cb(stop_evt);
+        }
         // No provider deletion receipt is claimed while a worker is active.
         // LIF's deny gate changes before waiting for that worker to finish.
         (self.config.invalidate_run)(cleanup.0)?;
@@ -2170,12 +2306,14 @@ impl DesktopCore for ChatDesktopAdapter {
                 event_refs,
                 input_ids,
                 history,
-            } => self.chat.send_with_inputs_and_history(
+                session_id,
+            } => self.chat.send_with_inputs_history_and_session(
                 request.request_id,
                 text,
                 event_refs,
                 input_ids,
                 history,
+                session_id.as_deref(),
             ),
             DesktopAction::ChatRead { id } => self.chat.read(*id),
             DesktopAction::ChatClose { id } => self.chat.close(*id),
@@ -2366,6 +2504,7 @@ mod tests {
             cross_modal_links: links,
             decision_evolutions: evos,
             open_commitments: commits,
+            followups: vec!["核对极星网关灰度回滚步骤".into()],
             query_revision: 1,
             can_adjust: true,
             scope_label: "已连接本机工作记忆".into(),
@@ -2373,6 +2512,28 @@ mod tests {
         let val = serde_json::to_value(&msg).unwrap();
         assert_eq!(val["citations"][0]["modality"], "voice");
         assert_eq!(val["citations"][0]["citation_tag"], "[语音 · 2026-12-24 14:30]");
+        assert_eq!(val["followups"][0], "核对极星网关灰度回滚步骤");
+
+        // Verify ReportAst follow-up stripping cleans paragraph text and returns followups
+        let mut ast = ReportAst {
+            schema_version: 1,
+            title: "项目汇总".into(),
+            blocks: vec![ReportBlock::Paragraph {
+                text: "极星网关已进入灰度阶段。\n<!-- memoweave-followups: [\"核对极星网关灰度监控告警\", \"确认全量发布审批人\"] -->".into(),
+                sources: vec![],
+            }],
+            source_index: vec![],
+        };
+        let extracted = crate::chat_followups::strip_followups_from_report_ast(&mut ast);
+        assert_eq!(
+            extracted,
+            vec!["核对极星网关灰度监控告警", "确认全量发布审批人"]
+        );
+        if let ReportBlock::Paragraph { text, .. } = &ast.blocks[0] {
+            assert_eq!(text, "极星网关已进入灰度阶段。");
+        } else {
+            panic!("expected paragraph");
+        }
         assert_eq!(val["cross_modal_evidence"][0]["modality"], "voice");
         assert_eq!(val["cross_modal_links"][0]["modality_b"], "screen");
         assert_eq!(val["decision_evolutions"][0]["latest"]["value"], "PostgreSQL");

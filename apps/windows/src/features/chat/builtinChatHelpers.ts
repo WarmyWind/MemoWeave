@@ -175,6 +175,7 @@ export function buildBuiltinSavedTurns(
       cross_modal_links: t.cross_modal_links?.length ? t.cross_modal_links.slice(0, 8) : undefined,
       decision_evolutions: t.decision_evolutions?.length ? t.decision_evolutions.slice(0, 6) : undefined,
       open_commitments: t.open_commitments?.length ? t.open_commitments.slice(0, 8) : undefined,
+      followups: t.followups?.length ? t.followups.slice(0, 3) : undefined,
       state: t.state,
       tool_steps: (t.steps ?? []).map(s => ({
         id: s.id,

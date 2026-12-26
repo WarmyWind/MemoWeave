@@ -1622,15 +1622,19 @@ impl DesktopCore for DesktopRoot {
                 event_refs,
                 input_ids,
                 history,
+                session_id,
             } => {
                 self.ensure_agent_choice(false)?;
-                return self.chat_service_for_send()?.send_with_inputs_and_history(
-                    request.request_id,
-                    text,
-                    event_refs,
-                    input_ids,
-                    history,
-                );
+                return self
+                    .chat_service_for_send()?
+                    .send_with_inputs_history_and_session(
+                        request.request_id,
+                        text,
+                        event_refs,
+                        input_ids,
+                        history,
+                        session_id.as_deref(),
+                    );
             }
             DesktopAction::ChatRead { id } => return self.chat_service()?.read(*id),
             DesktopAction::ChatClose { id } => return self.chat_service()?.close(*id),

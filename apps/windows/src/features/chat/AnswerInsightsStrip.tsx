@@ -33,6 +33,7 @@ export interface AnswerInsightsStripProps {
   crossModalLinks?: readonly CrossModalLink[];
   decisionEvolutions?: readonly DecisionEvolution[];
   openCommitments?: readonly OpenCommitment[];
+  followups?: readonly string[];
   completedCommitmentIds?: ReadonlySet<string>;
   showFollowups?: boolean;
   disabled?: boolean;
@@ -49,6 +50,7 @@ export const AnswerInsightsStrip = memo(function AnswerInsightsStrip({
   crossModalLinks,
   decisionEvolutions,
   openCommitments,
+  followups: llmFollowups,
   completedCommitmentIds,
   showFollowups = false,
   disabled = false,
@@ -77,12 +79,13 @@ export const AnswerInsightsStrip = memo(function AnswerInsightsStrip({
         ? buildContextualFollowups({
             question,
             answer,
+            llmFollowups,
             citations,
             decisionEvolutions,
             openCommitments,
           })
         : [],
-    [showFollowups, onSelectFollowup, question, answer, citations, decisionEvolutions, openCommitments],
+    [showFollowups, onSelectFollowup, question, answer, llmFollowups, citations, decisionEvolutions, openCommitments],
   );
 
   async function handleComplete(item: OpenCommitment) {

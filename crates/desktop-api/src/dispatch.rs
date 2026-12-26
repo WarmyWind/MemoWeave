@@ -264,6 +264,12 @@ pub fn dispatch(
         {
             return Err(error("invalid_request", "审批请求标识无效，请重试。"));
         }
+        DesktopAction::ChatSendWithHistory {
+            session_id: Some(sid),
+            ..
+        } if sid.trim().is_empty() || sid.len() > 128 || sid.chars().any(char::is_control) => {
+            return Err(error("invalid_request", "会话标识无效。"));
+        }
         DesktopAction::ChatSendWithInputs {
             text,
             event_refs,

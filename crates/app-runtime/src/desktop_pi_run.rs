@@ -142,6 +142,7 @@ impl DesktopPi {
             cross_modal_links: vec![],
             decision_evolutions: vec![],
             open_commitments: vec![],
+            followups: vec![],
             tool_calls: 0,
             model_requests: 0,
             steps: vec![],
@@ -340,6 +341,8 @@ impl DesktopPi {
                 }
                 if let Some(format)=retry_format {
                     model_text=format!("The user explicitly requested a new attempt at only the missing {format} draft from this work request. The preparation target is already bound by Core. Do not select another target, repeat a previously saved format, send anything or operate an application. Read authorized evidence as needed and propose one new, uniquely named file in {format}. The app will ask for explicit approval.\n{model_text}");
+                } else {
+                    model_text.push_str(crate::chat_followups::FOLLOWUPS_PROMPT_INSTRUCTION);
                 }
                 if let Ok(mut view)=session.view.lock()&&let Some(turn)=view.turns.iter_mut().find(|t|t.id==run){turn.state="preparing_model".into();}
                 let mut process = session.process.lock().map_err(|_| PiError::Unavailable)?;
@@ -359,6 +362,8 @@ impl DesktopPi {
                     }
                     *process = Some(opened);
                 }
+                let mut followup_filter = crate::chat_followups::FollowupStreamFilter::new();
+                let mut raw_answer = String::new();
                 let mut update = |event| {
                     // The driver just checked full authority for this frame;
                     // keep the immediate atomic stop check before storing it.
@@ -374,8 +379,10 @@ impl DesktopPi {
                                 turn.state = "thinking".into();
                             }
                             PiUpdate::Text(text) => {
-                                turn.answer.push_str(&text);
-                                if !text.is_empty() {
+                                raw_answer.push_str(&text);
+                                let visible = followup_filter.push(&text);
+                                turn.answer.push_str(&visible);
+                                if !visible.is_empty() {
                                     turn.state = "responding".into();
                                     if let Ok(slot) = self.stream_event.lock()
                                         && let Some(cb) = slot.as_ref()
@@ -384,7 +391,7 @@ impl DesktopPi {
                                             "kind": "builtin_delta",
                                             "session": id,
                                             "turn": run,
-                                            "text": text,
+                                            "text": visible,
                                         }));
                                     }
                                 }
@@ -520,6 +527,34 @@ impl DesktopPi {
                 if !matches!(&result, Ok(r) if r.outcome == PiOutcome::Completed) {
                     process.take();
                 }
+                let trailing = followup_filter.finish();
+                if !trailing.is_empty()
+                    && !poll_cancel()
+                    && let Ok(mut view) = session.view.lock()
+                    && let Some(turn) = view.turns.iter_mut().find(|t| t.id == run)
+                {
+                    turn.answer.push_str(&trailing);
+                    if let Ok(slot) = self.stream_event.lock()
+                        && let Some(cb) = slot.as_ref()
+                    {
+                        cb(json!({
+                            "kind": "builtin_delta",
+                            "session": id,
+                            "turn": run,
+                            "text": trailing,
+                        }));
+                    }
+                }
+                let (clean_answer, extracted_followups) =
+                    crate::chat_followups::extract_and_strip_followups(&raw_answer);
+                if let Ok(mut view) = session.view.lock()
+                    && let Some(turn) = view.turns.iter_mut().find(|t| t.id == run)
+                {
+                    if !raw_answer.is_empty() {
+                        turn.answer = clean_answer;
+                    }
+                    turn.followups = extracted_followups;
+                }
                 result
             });
         #[cfg(test)]
@@ -557,6 +592,7 @@ impl DesktopPi {
             !files.is_empty()
         };
         let mut drop_process = false;
+        let mut builtin_done_evt: Option<serde_json::Value> = None;
         if let Ok(mut view) = session.view.lock() {
             view.busy = false;
             view.approval = None;
@@ -615,7 +651,23 @@ impl DesktopPi {
                     _ => "failed",
                 }
                 .into();
+                let mut done_evt = json!({
+                    "kind": "builtin_done",
+                    "session": id,
+                    "turn": run,
+                    "state": turn.state,
+                });
+                if !turn.followups.is_empty() {
+                    done_evt["followups"] = json!(turn.followups);
+                }
+                builtin_done_evt = Some(done_evt);
             }
+        }
+        if let Some(done_evt) = builtin_done_evt
+            && let Ok(slot) = self.stream_event.lock()
+            && let Some(cb) = slot.as_ref()
+        {
+            cb(done_evt);
         }
         if drop_process && let Ok(mut p) = session.process.lock() {
             p.take();
