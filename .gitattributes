@@ -3,6 +3,9 @@
 # and source-assertion tests stay identical on all runners.
 * text=auto eol=lf
 
+# Preserve exact byte-for-byte CRLF hash pinned in specs/ingestion/import-runtime.json
+workers/import/dependencies.lock.json text eol=crlf
+
 # Binary assets
 *.png binary
 *.jpg binary

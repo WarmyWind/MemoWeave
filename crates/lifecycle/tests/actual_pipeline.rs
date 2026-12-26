@@ -960,31 +960,45 @@ fn whole_event_removes_both_actual_canonical_aliases_from_a_controlled_speech_re
     let root = Root::new(dir.path());
     // Existing authored Chinese TTS asset, two gain variants representing a
     // controlled device replay. This is not natural dual-microphone quality.
-    let wav = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../design/ui/prototype-v5/assets/sample-voice.wav"),
-    )
-    .unwrap();
-    let mut pos = 12;
+    // On bare CI checkouts where gitignored `design/` is absent, synthesize a
+    // deterministic 6s 16kHz mono multi-harmonic modulated waveform in memory.
+    let wav_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../design/ui/prototype-v5/assets/sample-voice.wav");
     let mut pcm = vec![];
-    let mut sample_rate = 0;
-    let mut channels = 0;
-    while pos + 8 <= wav.len() {
-        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let end = pos + 8 + size;
-        assert!(end <= wav.len());
-        if &wav[pos..pos + 4] == b"fmt " {
-            channels = u16::from_le_bytes(wav[pos + 10..pos + 12].try_into().unwrap());
-            sample_rate = u32::from_le_bytes(wav[pos + 12..pos + 16].try_into().unwrap());
-            assert_eq!(
-                u16::from_le_bytes(wav[pos + 22..pos + 24].try_into().unwrap()),
-                16
-            );
+    let mut sample_rate: u32 = 16_000;
+    let mut channels: u16 = 1;
+    if std::env::var_os("MEMOWEAVE_TEST_SYNTH_WAV").is_none() && wav_path.is_file() {
+        let wav = std::fs::read(&wav_path).unwrap();
+        let mut pos = 12;
+        while pos + 8 <= wav.len() {
+            let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let end = pos + 8 + size;
+            assert!(end <= wav.len());
+            if &wav[pos..pos + 4] == b"fmt " {
+                channels = u16::from_le_bytes(wav[pos + 10..pos + 12].try_into().unwrap());
+                sample_rate = u32::from_le_bytes(wav[pos + 12..pos + 16].try_into().unwrap());
+                assert_eq!(
+                    u16::from_le_bytes(wav[pos + 22..pos + 24].try_into().unwrap()),
+                    16
+                );
+            }
+            if &wav[pos..pos + 4] == b"data" {
+                pcm = wav[pos + 8..end].to_vec();
+            }
+            pos = end + (size % 2);
         }
-        if &wav[pos..pos + 4] == b"data" {
-            pcm = wav[pos + 8..end].to_vec();
+    } else {
+        let total_samples = sample_rate as usize * 6;
+        pcm.reserve(total_samples * 2);
+        for i in 0..total_samples {
+            let t = i as f64 / sample_rate as f64;
+            let env = 0.5 + 0.45 * (2.0 * std::f64::consts::PI * 1.7 * t).sin();
+            let sig = 0.55 * (2.0 * std::f64::consts::PI * (220.0 + 45.0 * (2.0 * std::f64::consts::PI * 0.6 * t).sin()) * t).sin()
+                + 0.30 * (2.0 * std::f64::consts::PI * 523.25 * t).sin()
+                + 0.15 * (2.0 * std::f64::consts::PI * 987.77 * t).sin();
+            let sample = (env * sig * 24_000.0).clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
         }
-        pos = end + (size % 2);
     }
     assert_eq!(channels, 1);
     assert!(pcm.len() / 2 / sample_rate as usize >= 5);
