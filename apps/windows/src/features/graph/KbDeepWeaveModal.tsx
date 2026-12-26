@@ -27,10 +27,10 @@ import {
   buildResumeWeaveRunPayload,
   buildStartWeaveRunPayload,
   computeWeaveProgressPercent,
+  describeWeavePauseState,
   formatDurationEstimate,
   formatTokenCount,
   formatWeaveBudgetCap,
-  formatWeavePauseReason,
   formatWeaveStageLabel,
   isWeaveIpcUnavailableError,
   pickPausedResumeBudget,
@@ -40,6 +40,7 @@ import {
   WEAVE_SCOPE_OPTIONS,
   WEAVE_STAGE_STEPS,
 } from './weaveHelpers';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import './kb-modals.css';
 import './weave-cockpit.css';
 
@@ -69,8 +70,10 @@ export function KbDeepWeaveModal({
   const [estimating, setEstimating] = useState(false);
   const [estimateError, setEstimateError] = useState('');
   const [unsupportedBackend, setUnsupportedBackend] = useState(false);
+  const isPausedOrFailed =
+    activeRun?.status === 'paused' || activeRun?.status === 'failed';
   const [budgetTokens, setBudgetTokens] = useState<number>(() =>
-    activeRun?.status === 'paused'
+    isPausedOrFailed
       ? pickPausedResumeBudget(activeRun)
       : pickSuggestedTokenBudget(initialEstimate),
   );
@@ -80,7 +83,7 @@ export function KbDeepWeaveModal({
   onCloseRef.current = onClose;
 
   const isRunningOrPaused =
-    activeRun?.status === 'running' || activeRun?.status === 'paused';
+    activeRun?.status === 'running' || isPausedOrFailed;
 
   useEffect(() => {
     if (!open) return;
@@ -97,9 +100,9 @@ export function KbDeepWeaveModal({
   }, [open]);
 
   useEffect(() => {
-    if (!open || activeRun?.status !== 'paused') return;
+    if (!open || !isPausedOrFailed) return;
     setBudgetTokens(pickPausedResumeBudget(activeRun));
-  }, [open, activeRun?.run_id, activeRun?.status, activeRun?.max_token_budget, activeRun?.pause_reason]);
+  }, [open, isPausedOrFailed, activeRun?.run_id, activeRun?.status, activeRun?.max_token_budget, activeRun?.pause_reason]);
 
   useEffect(() => {
     if (!open || isRunningOrPaused) return;
@@ -124,7 +127,7 @@ export function KbDeepWeaveModal({
           setUnsupportedBackend(true);
           setEstimate(null);
         } else {
-          setEstimateError(err instanceof Error ? err.message : '预估深度梳理额度失败，请稍后重试');
+          setEstimateError(humanizeUiError(err, '预估深度梳理额度失败（本机数据安全），请稍后重试。'));
         }
       })
       .finally(() => {
@@ -149,7 +152,7 @@ export function KbDeepWeaveModal({
       onRunUpdated(next);
       toast.success('已启动 AI 深度梳理，可随时关闭窗口转入后台运行');
     } catch (err) {
-      setEstimateError(err instanceof Error ? err.message : '启动深度梳理失败');
+      setEstimateError(humanizeUiError(err, '启动深度梳理失败（本机数据安全），请稍后重试。'));
     } finally {
       setActionBusy(false);
     }
@@ -163,7 +166,7 @@ export function KbDeepWeaveModal({
       onRunUpdated(next);
       toast.success(cancel ? '已停止本次深度梳理（已完成结果已保留）' : '已暂停深度梳理，可随时从断点继续');
     } catch (err) {
-      toast.warning(err instanceof Error ? err.message : '操作深度梳理任务失败');
+      toast.warning(humanizeUiError(err, '操作深度梳理任务失败，请稍后重试。'));
     } finally {
       setActionBusy(false);
     }
@@ -179,7 +182,7 @@ export function KbDeepWeaveModal({
       onRunUpdated(next);
       toast.success('已从上次断点继续深度梳理');
     } catch (err) {
-      toast.warning(err instanceof Error ? err.message : '恢复深度梳理失败');
+      toast.warning(humanizeUiError(err, '恢复深度梳理失败（已完成进度已保留），请核对设置后重试。'));
     } finally {
       setActionBusy(false);
     }
@@ -188,6 +191,7 @@ export function KbDeepWeaveModal({
   const stageIdx = resolveWeaveStageIndex(activeRun?.stage);
   const progressPct = computeWeaveProgressPercent(activeRun);
   const liveTokens = (activeRun?.tokens_in ?? 0) + (activeRun?.tokens_out ?? 0);
+  const pausePresentation = isPausedOrFailed ? describeWeavePauseState(activeRun) : null;
 
   const modalContent = (
     <div
@@ -225,8 +229,10 @@ export function KbDeepWeaveModal({
               <div className="weave-estimate-card" data-testid="weave-live-progress-panel">
                 <div className="weave-estimate-head">
                   <strong style={{ fontSize: 'var(--type-sm)' }}>
-                    {activeRun.status === 'paused'
-                      ? '深度梳理已暂停（断点已安全保存）'
+                    {isPausedOrFailed
+                      ? activeRun.status === 'failed'
+                        ? '深度梳理已中断（已完成进度已安全保留）'
+                        : '深度梳理已暂停（断点已安全保存）'
                       : formatWeaveStageLabel(activeRun.stage)}
                   </strong>
                   <span className="weave-engine-pill">
@@ -260,7 +266,7 @@ export function KbDeepWeaveModal({
 
                 <div className="weave-progress-track" role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100}>
                   <div
-                    className={`weave-progress-fill${activeRun.status === 'paused' ? ' is-paused' : ''}`}
+                    className={`weave-progress-fill${isPausedOrFailed ? ' is-paused' : ''}`}
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
@@ -277,14 +283,38 @@ export function KbDeepWeaveModal({
                   </span>
                 </div>
 
-                {activeRun.pause_reason && (
+                {(pausePresentation || activeRun.pause_reason || activeRun.error_message) && (
                   <div className="weave-token-warning" role="status" data-testid="weave-pause-reason">
                     <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
-                    <p>{formatWeavePauseReason(activeRun.pause_reason)}</p>
+                    <div className="weave-warning-body">
+                      <p>{pausePresentation?.headline ?? humanizeUiError(activeRun.error_message || activeRun.pause_reason)}</p>
+                      {pausePresentation?.detail && (
+                        <p className="weave-error-detail" data-testid="weave-error-detail">
+                          <strong>详细说明：</strong>
+                          {pausePresentation.detail}
+                        </p>
+                      )}
+                      {pausePresentation?.showModelSettingsAction && onOpenModelSettings && (
+                        <div className="weave-warning-actions">
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            data-testid="weave-check-model-btn"
+                            onClick={() => {
+                              onClose();
+                              onOpenModelSettings();
+                            }}
+                          >
+                            <Settings size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                            <span>前往检查模型连接</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
 
-                {activeRun.status === 'paused' && (
+                {isPausedOrFailed && (
                   <div className="weave-budget-row" data-testid="weave-paused-budget-selector">
                     <span className="weave-section-label" style={{ marginBottom: 0 }}>
                       继续梳理的 Token 预算上限
@@ -455,7 +485,7 @@ export function KbDeepWeaveModal({
                 <Square size={12.5} strokeWidth={2} aria-hidden="true" />
                 <span>停止梳理</span>
               </button>
-              {activeRun.status === 'paused' ? (
+              {isPausedOrFailed ? (
                 <>
                   <button type="button" className="btn-secondary" onClick={onClose}>
                     稍后处理
@@ -468,7 +498,7 @@ export function KbDeepWeaveModal({
                     onClick={() => void handleResume()}
                   >
                     <Play size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>继续梳理</span>
+                    <span>{pausePresentation?.resumeLabel ?? '继续梳理'}</span>
                   </button>
                 </>
               ) : (

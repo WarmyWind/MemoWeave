@@ -5,6 +5,7 @@ import type {
   KbWeaveScope,
   KbWorkstreamItem,
 } from '../../bridge';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 
 export const WEAVE_SCOPE_OPTIONS: ReadonlyArray<{
   value: KbWeaveScope;
@@ -115,21 +116,115 @@ export function formatWeaveBudgetCap(maxTokenBudget?: number | null): string {
   return budget > 0 ? `上限 ${formatTokenCount(budget)}` : '不限额度';
 }
 
-export function formatWeavePauseReason(reason?: string | null): string {
+export function formatWeavePauseReason(
+  reason?: string | null,
+  errorMessage?: string | null,
+): string {
   const trimmed = (reason || '').trim();
-  if (!trimmed) return '任务已在当前断点安全暂停，可调整预算上限后继续梳理。';
+  const detail = (errorMessage || '').trim();
+  if (!trimmed) {
+    if (detail) return humanizeUiError(detail);
+    return '任务已在当前断点安全暂停（已完成结果已保留），可调整预算上限后继续梳理。';
+  }
   switch (trimmed.toLowerCase()) {
+    case 'llm_error_auto_paused':
+      return '模型调用遇到异常，深度梳理已在当前断点安全暂停（已完成结果已保留）。请核对模型连接、登录状态或记忆读取授权后点击「重试继续」。';
     case 'token_budget_reached':
       return '已达到本次 Token 预算上限，任务已在当前断点安全暂停。可在下方切换为「不设上限」或调高预算上限后继续梳理。';
+    case 'auth_or_quota':
+    case 'missing_authentication':
+    case 'unauthorized':
+      return '模型登录已过期、未开启记忆读取授权或额度不足，任务已在当前断点安全暂停（已产出结果已保留）。请前往模型设置核对后点击「重试继续」。';
+    case 'rate_limited':
+    case 'quota_exceeded':
+      return '当前模型触发频率限制或额度已满，任务已在当前断点安全暂停（已完成结果已保留）。请稍候片刻重试或切换模型。';
+    case 'network_timeout':
+    case 'timeout':
+    case 'timed_out':
+      return '连接模型服务超时，任务已在当前断点安全暂停（已完成结果已保留）。请检查网络或代理设置后点击「重试继续」。';
+    case 'model_unavailable':
+    case 'not_configured':
+      return '当前 AI 模型暂不可用，任务已在当前断点安全暂停。请前往模型设置检查连接后再重试。';
     case 'user_paused':
       return '已手动暂停本次深度梳理，已完成进度与产出已安全保留，可随时继续。';
     case 'interrupted_restart':
       return '上次深度梳理因应用重启中断，断点已自动保存，可从断点继续。';
     case 'emergency_stop':
       return '已响应紧急停止指令暂停本次深度梳理，解除后可从断点继续。';
+    case 'failed':
+      return '深度梳理执行中断，已完成进度与产出已保留。请检查模型连接后点击「重试继续」。';
     default:
-      return trimmed;
+      return humanizeUiError(
+        { code: trimmed, message: detail || trimmed },
+        '深度梳理已在当前断点安全暂停（已完成结果已保留），请核对配置后重试。',
+      );
   }
+}
+
+export interface WeavePausePresentation {
+  headline: string;
+  detail: string | null;
+  dockTag: string;
+  isBudgetPause: boolean;
+  showModelSettingsAction: boolean;
+  resumeLabel: string;
+}
+
+const MODEL_RELATED_PAUSE_CODES = new Set([
+  'llm_error_auto_paused',
+  'auth_or_quota',
+  'missing_authentication',
+  'unauthorized',
+  'rate_limited',
+  'quota_exceeded',
+  'network_timeout',
+  'timeout',
+  'timed_out',
+  'model_unavailable',
+  'not_configured',
+  'failed',
+]);
+
+export function describeWeavePauseState(
+  run?: Pick<KbWeaveRunStatusView, 'status' | 'pause_reason' | 'error_message'> | null,
+): WeavePausePresentation {
+  const code = (run?.pause_reason || '').trim().toLowerCase();
+  const isFailed = run?.status === 'failed';
+  const isBudgetPause = code === 'token_budget_reached';
+  const rawErr = (run?.error_message || '').trim();
+  const humanizedErr = rawErr ? humanizeUiError(rawErr) : '';
+  const headline = formatWeavePauseReason(
+    run?.pause_reason || (isFailed ? 'failed' : null),
+    rawErr || null,
+  );
+  // Avoid repeating identical text if headline already equals humanizedErr
+  const detail = humanizedErr && humanizedErr !== headline ? humanizedErr : null;
+  const showModelSettingsAction =
+    isFailed ||
+    MODEL_RELATED_PAUSE_CODES.has(code) ||
+    /模型|授权|登录|额度|代理|连接/.test(detail || '');
+  const dockTag = isBudgetPause
+    ? '已达预算上限（可调整额度）'
+    : showModelSettingsAction
+      ? '模型调用异常（断点已保留）'
+      : code === 'emergency_stop'
+        ? '已响应急停暂停'
+        : code === 'interrupted_restart'
+          ? '重启断点待继续'
+          : '断点已安全保存';
+  const resumeLabel = isBudgetPause
+    ? '继续梳理'
+    : showModelSettingsAction
+      ? '重试继续'
+      : '继续梳理';
+  return {
+    headline,
+    detail,
+    dockTag,
+    isBudgetPause,
+    showModelSettingsAction,
+    resumeLabel,
+  };
 }
 
 /**

@@ -3,6 +3,7 @@ import { ArrowRight, Check, ChevronDown, Cpu, Loader2, Power, RefreshCw, RotateC
 import { toast } from 'sonner';
 import { request, type AgentSelection, type AgentSettings, type ExternalAgent, type ExternalBackend, type HarnessTuningPref } from '../../bridge';
 import { UiPopover } from '../../components/ui/Popover';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import { getExternalAgentsCache, setExternalAgentsCache } from '../../lib/settingsCache';
 import { harnessLabel, normalizeReasoning, reasoningLabel, SUPPORTED_EXTERNAL_BACKENDS } from '../settings/harnesses';
 
@@ -62,15 +63,21 @@ export function TurnFeedback({
     );
   }
 
-  const trimmedDetail = (detail ?? '').trim();
+  const rawDetail = (detail ?? '').trim();
+  const trimmedDetail = failure && rawDetail
+    ? humanizeUiError({ code: errorCode, message: rawDetail })
+    : rawDetail;
   const trimmedErr = (errorDetail ?? '').trim();
   const trimmedCode = (errorCode ?? '').trim();
+  const displayDetail = trimmedDetail || (failure && (trimmedErr || trimmedCode)
+    ? humanizeUiError({ code: trimmedCode, message: trimmedErr || trimmedCode })
+    : '');
   const hasSeparateDiag = Boolean(
     failure &&
-      ((trimmedErr && !trimmedDetail.includes(trimmedErr)) ||
-        (trimmedCode && !trimmedDetail.includes(trimmedCode))),
+      trimmedErr &&
+      !displayDetail.includes(trimmedErr),
   );
-  const diagText = trimmedCode && trimmedErr ? `${trimmedCode}: ${trimmedErr}` : (trimmedErr || trimmedCode);
+  const diagText = trimmedCode && trimmedErr ? `${trimmedCode}: ${trimmedErr}` : trimmedErr;
 
   return (
     <div
@@ -82,16 +89,12 @@ export function TurnFeedback({
     >
       <div className="turn-feedback-body">
         <strong>{label}</strong>
-        {detail && <p>{detail}</p>}
+        {displayDetail && <p>{displayDetail}</p>}
         {hasSeparateDiag && (
-          diagText.length > 120 ? (
-            <details className="turn-feedback-diag">
-              <summary>诊断详情{trimmedCode ? ` (${trimmedCode})` : ''}</summary>
-              <code>{diagText}</code>
-            </details>
-          ) : (
-            <p className="turn-feedback-code"><code>{diagText}</code></p>
-          )
+          <details className="turn-feedback-diag">
+            <summary>查看技术详情</summary>
+            <code>{diagText}</code>
+          </details>
         )}
       </div>
       {(onRetry || (actionLabel && onAction)) && (

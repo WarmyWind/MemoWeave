@@ -1713,6 +1713,7 @@ export function MemoryGraphPane({
           }}
           onDismissCompleted={runId => setDismissedWeaveRunId(runId)}
           onOpenModal={() => setDeepWeaveOpen(true)}
+          onOpenModelSettings={onOpenModelSettings}
           onOpenCockpit={() => {
             openCockpitPanel();
             if (weaveRun?.run_id) setDismissedWeaveRunId(weaveRun.run_id);

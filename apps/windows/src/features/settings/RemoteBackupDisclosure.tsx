@@ -15,6 +15,7 @@ import {
 } from '../../bridge';
 import { UiSelect } from '../../components/ui/Select';
 import { UiSwitch } from '../../components/ui/Switch';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import {
   buildRemoteDownloadPath,
   formatByteSize,
@@ -430,7 +431,7 @@ export function RemoteBackupDisclosure({
         {config?.last_error && (
           <div className="bkp-banner is-warn" role="status">
             <strong>最近后台同步提示</strong>
-            <span>{config.last_error}</span>
+            <span>{humanizeUiError(config.last_error, '上次云端备份同步未能完成（本机数据安全），请检查网络或配置后重试。')}</span>
           </div>
         )}
         {remoteItems !== null && (
@@ -442,9 +443,9 @@ export function RemoteBackupDisclosure({
           />
         )}
         {testRes && (
-          <div className={`bkp-banner ${testRes.reachable ? 'is-ok' : 'is-err'}`} role="status">
-            <strong>{testRes.reachable ? `连接正常（HTTP ${testRes.status_code ?? 200} · ${testRes.latency_ms} ms）` : '远端连接失败'}</strong>
-            {testRes.error && <span>{testRes.error}</span>}
+          <div className={`bkp-banner ${testRes.reachable ? 'is-ok' : 'is-warn'}`} role="status">
+            <strong>{testRes.reachable ? `连接正常（HTTP ${testRes.status_code ?? 200} · ${testRes.latency_ms} ms）` : '远端连接测试未通过'}</strong>
+            {testRes.error && <span>{humanizeUiError(testRes.error, '无法连通远端备份地址（本机数据安全），请核对地址、网络与凭据。')}</span>}
           </div>
         )}
         {uploadRes && (

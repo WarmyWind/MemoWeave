@@ -1,5 +1,6 @@
 import { Fragment, memo } from 'react';
 import type { ChatCitation, OpenCommitment } from '../../bridge';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import { AnswerInsightsStrip } from './AnswerInsightsStrip';
 import { BuiltinAnswer } from './BuiltinAnswer';
 import { astToText, readAnswerAst, StructuredAstAnswer } from './ChatAnswerView';
@@ -81,7 +82,9 @@ export const ChatLlmTurnArticle = memo(function ChatLlmTurnArticle({
     ? undefined
     : isBudgetError
       ? resolveEgressBudgetMessage(e.message.detail)
-      : e.message.detail;
+      : e.message.detail
+        ? humanizeUiError({ code: e.message.error_code, message: e.message.detail })
+        : undefined;
 
   return (
     <Fragment>

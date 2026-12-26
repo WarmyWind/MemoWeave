@@ -1035,3 +1035,216 @@ fn resume_paused_150k_run_with_zero_budget_clears_cap_and_completes_past_150k() 
         "resumed unlimited run must cleanly exceed 300,000 total tokens"
     );
 }
+
+#[test]
+fn prompt_byte_clamp_keeps_dense_cjk_batches_under_pi_32kb_limit() {
+    let dense_body = "华东区域跨部门月度运营复盘与履约考核标准对齐会议纪要，涵盖调账单复核流程、开票时效指标及异常升级责任矩阵。".repeat(32);
+    let items: Vec<estimator::EligibleWeaveItem> = (0..6)
+        .map(|i| estimator::EligibleWeaveItem {
+            item_key: format!("timeline:dense-{i}"),
+            kind: "meeting".into(),
+            title: format!("密集中文会议纪要第 {i} 份"),
+            body: dense_body.clone(),
+            occurred_ms: 1_760_000_000_000 + i * 1_000,
+            occurred_date: "2026-12-26".into(),
+            content_sha256: format!("hash-{i}"),
+            est_tokens: 1_900,
+            source_label: None,
+            project_id: None,
+        })
+        .collect();
+    let cands: Vec<prompts::CandidateNodeSnippet> = (0..12)
+        .map(|i| prompts::CandidateNodeSnippet {
+            id: format!("node-cand-{i}"),
+            kind: "project".into(),
+            title: format!("候选工作主线项目第 {i} 号"),
+            summary: "核心跨部门协同推进项目摘要文本，用于验证候选节点上下文注入体积限制。".repeat(3),
+        })
+        .collect();
+    let prompt = prompts::build_stage1_distill_prompt(&items, &cands);
+    assert!(
+        prompt.len() < 32_768,
+        "Stage 1 prompt byte length {} must stay strictly under Pi's 32,768-byte protocol limit",
+        prompt.len()
+    );
+    assert!(prompt.contains("只读结构化提炼阶段"));
+}
+
+#[test]
+fn llm_error_auto_paused_persists_human_chinese_message_and_remains_resumable() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "note".into(),
+                title: "鉴权过期暂停续跑验证".into(),
+                body: "验证模型鉴权失效触发自动暂停后，状态文案为清晰中文且重新登录后可直接恢复。".into(),
+                occurred_date: today,
+                occurred_time: "14:30".into(),
+                tags: vec![],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let auth_ok = Arc::new(AtomicBool::new(false));
+    let auth_cb = auth_ok.clone();
+    let hook: WeaveLlmHook = Arc::new(move |prompt, _| {
+        if !auth_cb.load(Ordering::Acquire) {
+            return Err(ReadonlyLlmError::with_status(
+                ReadonlyLlmErrorKind::AuthOrQuota,
+                Some(401),
+                "当前外部代理登录授权已过期或未完成鉴权，已安全保存进度；请前往「设置 → AI 模型与代理」重新登录后点击「继续梳理」。",
+            ));
+        }
+        let text = if prompt.contains("只读结构化提炼阶段") {
+            r#"{"entities":[],"claims":[],"relations":[]}"#
+        } else {
+            r#"{"relations":[],"workstreams":[],"insights":[]}"#
+        };
+        Ok(MeteredCompletion {
+            text: text.into(),
+            input_tokens: 180,
+            output_tokens: 60,
+            model_id: "gemini-4-neon".into(),
+            provider_id: "google-ai-ultra".into(),
+            latency_ms: 15,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("Pi CLI · gemini-4-neon".into(), false)));
+
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(1_000),
+            max_token_budget: Some(0),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(paused) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id.clone()),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.pause_reason.as_deref(), Some("llm_error_auto_paused"));
+    assert!(paused.finished_ms.is_none());
+    let msg = paused.error_message.as_deref().unwrap_or("");
+    assert!(msg.contains("重新登录"), "expected calm Chinese recovery guidance, got: {msg}");
+    assert!(!msg.contains("missing_authentication") && !msg.contains("HttpError"));
+
+    // Simulate re-authentication -> resuming completes cleanly with error_message cleared!
+    auth_ok.store(true, Ordering::Release);
+    ask(
+        &root,
+        DesktopAction::KbResumeWeaveRun {
+            run_id: started.run_id.clone(),
+            max_token_budget: Some(0),
+        },
+    )
+    .unwrap();
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(done.status, "completed");
+    assert!(done.error_message.is_none());
+    assert!(done.pause_reason.is_none());
+}
+
+#[test]
+fn backend_routing_priority_honors_agent_choice_overrides_and_fallbacks() {
+    use estimator::{WeaveBackendProbe, select_weave_backend_probe};
+    let ready_pi = WeaveBackendProbe {
+        label: "Pi CLI · gemini-4-neon".into(),
+        is_local_model: false,
+        llm_ready: true,
+        unavailable_reason: None,
+    };
+    let unconsented_pi = WeaveBackendProbe {
+        label: "Pi CLI · gemini-4-neon".into(),
+        is_local_model: false,
+        llm_ready: false,
+        unavailable_reason: Some("外部代理未开启记忆授权".into()),
+    };
+    let ready_builtin = WeaveBackendProbe {
+        label: "内置模型 · deepseek-chat".into(),
+        is_local_model: false,
+        llm_ready: true,
+        unavailable_reason: None,
+    };
+    let unconsented_builtin = WeaveBackendProbe {
+        label: "内置模型 · deepseek-chat".into(),
+        is_local_model: false,
+        llm_ready: false,
+        unavailable_reason: Some("内置模型未开启记忆授权".into()),
+    };
+
+    // 1. prefers_external=true selects ready Pi CLI even if built-in exists & is unconsented
+    let p1 = select_weave_backend_probe(
+        None,
+        true,
+        Some(unconsented_builtin.clone()),
+        Some(ready_pi.clone()),
+    );
+    assert!(p1.llm_ready && p1.label == "Pi CLI · gemini-4-neon");
+
+    // 2. prefers_external=true falls back cleanly to ready built-in when external isn't consented
+    let p2 = select_weave_backend_probe(
+        None,
+        true,
+        Some(ready_builtin.clone()),
+        Some(unconsented_pi.clone()),
+    );
+    assert!(p2.llm_ready && p2.label == "内置模型 · deepseek-chat");
+
+    // 3. prefers_external=false falls back cleanly to ready Pi CLI when built-in isn't consented
+    let p3 = select_weave_backend_probe(
+        None,
+        false,
+        Some(unconsented_builtin.clone()),
+        Some(ready_pi.clone()),
+    );
+    assert!(p3.llm_ready && p3.label == "Pi CLI · gemini-4-neon");
+
+    // 4. Explicit engine_override="external" does NOT silently fall back to built-in
+    let p4 = select_weave_backend_probe(
+        Some("external"),
+        false,
+        Some(ready_builtin.clone()),
+        Some(unconsented_pi.clone()),
+    );
+    assert!(!p4.llm_ready && p4.label == "Pi CLI · gemini-4-neon");
+
+    // 5. Explicit engine_override="builtin" does NOT silently fall back to external
+    let p5 = select_weave_backend_probe(
+        Some("builtin"),
+        true,
+        Some(unconsented_builtin),
+        Some(ready_pi),
+    );
+    assert!(!p5.llm_ready && p5.label == "内置模型 · deepseek-chat");
+}

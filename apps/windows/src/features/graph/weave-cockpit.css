@@ -156,6 +156,25 @@
   margin: 0;
   text-wrap: pretty;
 }
+.weave-warning-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.weave-error-detail {
+  color: var(--ink);
+  opacity: 0.92;
+  overflow-wrap: anywhere;
+}
+.weave-warning-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
 
 .weave-budget-row {
   display: flex;
@@ -293,6 +312,13 @@
 .weave-dock-copy small {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+.weave-dock-subnote {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--warning) !important;
 }
 .weave-dock-mini-bar {
   width: 88px;

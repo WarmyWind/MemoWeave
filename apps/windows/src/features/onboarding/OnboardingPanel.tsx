@@ -121,7 +121,7 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
        <p>开启本机工作记忆后，可以长期保存并组织你导入的文档与采集记录。</p>
        <MemorySettingsPane connected={connected} refreshRevision={refreshRevision} onChanged={onChanged}/>
        <ModelMemorySettings connected={connected} memoryEnabled={memoryEnabled} refreshRevision={refreshRevision}
-        onChanged={onModelChanged} onOpenModel={()=>void guide.visit(0)}/>
+        context="onboarding" onChanged={async()=>{onModelChanged();await onChanged()}} onOpenModel={()=>void guide.visit(0)}/>
        <ImportTray connected={connected} refreshRevision={refreshRevision} onChanged={onChanged} onStartFolderImport={onStartFolderImport}/>
       </>:step===2?<>
        <p>织记围绕三个核心视图组织你的日常工作，点击下方卡片可随时跳转体验：</p>

@@ -77,6 +77,66 @@ pub(crate) fn is_local_choice(choice: &memoweave_model_gateway::llm_settings::Ll
     is_loopback_url(&choice.endpoint) || choice.base_url.as_deref().is_some_and(is_loopback_url)
 }
 
+pub(crate) fn select_weave_backend_probe(
+    engine_override: Option<&str>,
+    prefers_external: bool,
+    builtin_probe: Option<WeaveBackendProbe>,
+    external_probe: Option<WeaveBackendProbe>,
+) -> WeaveBackendProbe {
+    let norm_override = engine_override
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let explicit_external = norm_override == "external";
+    let explicit_builtin = norm_override == "builtin";
+    let prefer_external = explicit_external || (!explicit_builtin && prefers_external);
+
+    if prefer_external {
+        if let Some(ext) = external_probe.as_ref().filter(|p| p.llm_ready) {
+            return ext.clone();
+        }
+        if !explicit_external
+            && let Some(bi) = builtin_probe.as_ref().filter(|p| p.llm_ready)
+        {
+            return bi.clone();
+        }
+        if let Some(ext) = external_probe {
+            return ext;
+        }
+        if !explicit_external
+            && let Some(bi) = builtin_probe
+        {
+            return bi;
+        }
+    } else {
+        if let Some(bi) = builtin_probe.as_ref().filter(|p| p.llm_ready) {
+            return bi.clone();
+        }
+        if !explicit_builtin
+            && let Some(ext) = external_probe.as_ref().filter(|p| p.llm_ready)
+        {
+            return ext.clone();
+        }
+        if let Some(bi) = builtin_probe {
+            return bi;
+        }
+        if !explicit_builtin
+            && let Some(ext) = external_probe
+        {
+            return ext;
+        }
+    }
+
+    WeaveBackendProbe {
+        label: "未配置模型".into(),
+        is_local_model: false,
+        llm_ready: false,
+        unavailable_reason: Some(
+            "尚未配置可用的大语言模型或已授权外部代理，可先前往「设置 → AI 模型与代理」连接模型，或使用底部「0 Token 本地去重」。".into(),
+        ),
+    }
+}
+
 pub(crate) fn detect_active_weave_backend(
     root: &DesktopRoot,
     engine_override: Option<&str>,
@@ -100,73 +160,72 @@ pub(crate) fn detect_active_weave_backend(
         };
     }
 
-    let prefer_external = engine_override
-        .map(str::trim)
-        .is_some_and(|e| e.eq_ignore_ascii_case("external"));
-
-    if !prefer_external
-        && let Ok((settings, runtime_ready, _)) = root.llm_ref().snapshot()
-        && let Some(choice) = settings.choice
-    {
-        let local = is_local_choice(&choice);
-        let label = if local {
-            format!("本机模型 · {}", choice.model)
-        } else {
-            format!("内置模型 · {}", choice.model)
-        };
-        if !runtime_ready {
-            return WeaveBackendProbe {
+    let builtin_probe = root
+        .llm_ref()
+        .snapshot()
+        .ok()
+        .and_then(|(settings, runtime_ready, _)| {
+            let choice = settings.choice?;
+            let local = is_local_choice(&choice);
+            let label = if local {
+                format!("本机模型 · {}", choice.model)
+            } else {
+                format!("内置模型 · {}", choice.model)
+            };
+            if !runtime_ready {
+                return Some(WeaveBackendProbe {
+                    label,
+                    is_local_model: local,
+                    llm_ready: false,
+                    unavailable_reason: Some(
+                        "内置模型运行时尚未就绪，请先前往「设置 → AI 模型与代理」核对本地组件。".into(),
+                    ),
+                });
+            }
+            if !local && !crate::desktop_pi::memory_access(root.profile(), root.llm_ref()) {
+                return Some(WeaveBackendProbe {
+                    label,
+                    is_local_model: false,
+                    llm_ready: false,
+                    unavailable_reason: Some(
+                        "尚未开启内置模型记忆读取授权，请在「设置 → AI 模型与代理」开启后再运行深度梳理。".into(),
+                    ),
+                });
+            }
+            Some(WeaveBackendProbe {
                 label,
                 is_local_model: local,
-                llm_ready: false,
-                unavailable_reason: Some("内置模型运行时尚未就绪，请先核对本地组件。".into()),
-            };
-        }
-        if !local && !crate::desktop_pi::memory_access(root.profile(), root.llm_ref()) {
-            return WeaveBackendProbe {
-                label,
-                is_local_model: false,
-                llm_ready: false,
-                unavailable_reason: Some(
-                    "尚未开启内置模型记忆读取授权，请在设置中确认授权后再运行深度梳理。".into(),
-                ),
-            };
-        }
-        return WeaveBackendProbe {
-            label,
-            is_local_model: local,
-            llm_ready: true,
-            unavailable_reason: None,
-        };
-    }
+                llm_ready: true,
+                unavailable_reason: None,
+            })
+        });
 
-    if let Some((display_label, allowed)) = root.weave_external_backend_status() {
+    let external_probe = root.weave_external_backend_status().map(|(display_label, allowed)| {
         if !allowed {
-            return WeaveBackendProbe {
+            WeaveBackendProbe {
                 label: display_label.clone(),
                 is_local_model: false,
                 llm_ready: false,
                 unavailable_reason: Some(format!(
-                    "当前外部代理（{display_label}）未开启记忆读取授权，请先开启授权或配置内置模型。"
+                    "当前已连接「{display_label}」，但尚未开启「允许外部代理读取相关长期记忆」授权；请前往「设置 → AI 模型与代理」开启记忆授权，或切换已授权的内置模型。"
                 )),
-            };
+            }
+        } else {
+            WeaveBackendProbe {
+                label: display_label,
+                is_local_model: false,
+                llm_ready: true,
+                unavailable_reason: None,
+            }
         }
-        return WeaveBackendProbe {
-            label: display_label,
-            is_local_model: false,
-            llm_ready: true,
-            unavailable_reason: None,
-        };
-    }
+    });
 
-    WeaveBackendProbe {
-        label: "未配置模型".into(),
-        is_local_model: false,
-        llm_ready: false,
-        unavailable_reason: Some(
-            "尚未配置可用的大语言模型或已授权外部代理，可先前往设置配置模型或使用零消耗本地整理。".into(),
-        ),
-    }
+    select_weave_backend_probe(
+        engine_override,
+        root.weave_prefers_external_agent(),
+        builtin_probe,
+        external_probe,
+    )
 }
 
 /// Collects active, non-archived items eligible for knowledge weaving within `scope`.

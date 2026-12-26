@@ -51,9 +51,29 @@ fn parse_error(err: ImportError) -> UiError {
                 "检测到不受支持的活动脚本或外部引用，出于安全已拒绝解析。",
             ),
             "binary_not_text" => error("import_binary_text", "文件不是有效的 UTF-8 纯文本。"),
-            other => error(
+            "empty_document" | "empty_text" | "no_text_extracted" => error(
+                "import_empty_document",
+                "未从该文件中提取到可阅读的文字内容，请确认文件非空白或未加密。",
+            ),
+            "encrypted_pdf" | "password_protected" => error(
+                "import_encrypted",
+                "该文件受密码保护，当前无法直接解析；解除密码后可重新导入。",
+            ),
+            "unsupported_format" | "unsupported_extension" => error(
+                "import_unsupported_format",
+                "暂不支持解析该文件格式，当前支持文本、Word、PDF、图片与音频。",
+            ),
+            "corrupted_archive" | "invalid_zip" | "archive_limit" | "zip_bomb" => error(
+                "import_corrupted_archive",
+                "该文档压缩结构异常或已损坏，出于安全已停止解析，请确认文件完整后重试。",
+            ),
+            "ocr_unavailable" | "asr_unavailable" => error(
+                "import_worker_unavailable",
+                "本机识别组件暂未就绪，请稍候或前往设置检查本机运行组件状态。",
+            ),
+            _ => error(
                 "import_failed",
-                &format!("资料尚未完成解析（{other}），请核对文件后重试。"),
+                "该资料未能完成解析，请确认文件完整且未加密后重试。",
             ),
         },
         ImportError::Timeout => error("import_timeout", "资料解析超时，请缩小文件或分段后重试。"),

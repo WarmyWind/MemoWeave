@@ -153,7 +153,10 @@ pub(crate) fn invoke_metered_with_retry(
                 return Ok(comp);
             }
             Err(err) => {
-                if attempt < backoff_secs.len() && err.is_retryable() {
+                if attempt < backoff_secs.len()
+                    && (err.is_retryable()
+                        || (attempt == 0 && err.kind == ReadonlyLlmErrorKind::InvalidOutput))
+                {
                     if !sleep_with_cancel(
                         Duration::from_secs(backoff_secs[attempt]),
                         root,
@@ -174,7 +177,7 @@ pub(crate) fn invoke_metered_with_retry(
     }
     Err(ReadonlyLlmError::new(
         ReadonlyLlmErrorKind::Failed,
-        "深度梳理模型调用失败",
+        "深度梳理模型调用未完成，已安全保存进度；请检查模型连接后点击「继续梳理」。",
     ))
 }
 
@@ -196,40 +199,96 @@ fn invoke_once(
         return hook(prompt, cancel);
     }
 
-    let prefer_external = engine_override
+    let norm_override = engine_override
         .map(str::trim)
-        .is_some_and(|e| e.eq_ignore_ascii_case("external"));
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let explicit_external = norm_override == "external";
+    let explicit_builtin = norm_override == "builtin";
+    let prefer_external =
+        explicit_external || (!explicit_builtin && root.weave_prefers_external_agent());
 
-    if !prefer_external
-        && let Ok((settings, runtime_ready, _)) = root.llm_ref().snapshot()
-        && let Some(choice) = settings.choice
-        && runtime_ready
-    {
-        let local = estimator::is_local_choice(&choice);
-        if !local && !crate::desktop_pi::memory_access(root.profile(), root.llm_ref()) {
+    let builtin_state = root
+        .llm_ref()
+        .snapshot()
+        .ok()
+        .and_then(|(settings, runtime_ready, _)| {
+            let choice = settings.choice?;
+            let local = estimator::is_local_choice(&choice);
+            let consented =
+                local || crate::desktop_pi::memory_access(root.profile(), root.llm_ref());
+            Some((runtime_ready, consented))
+        });
+    let external_state = root.weave_external_backend_transport();
+
+    let call_builtin = || -> Result<MeteredCompletion, ReadonlyLlmError> {
+        root.llm_ref()
+            .complete_text_readonly_metered(prompt, timeout, cancel)
+    };
+    let call_external =
+        |transport: Arc<crate::codex_dispatch::CodexTransport>| -> Result<MeteredCompletion, ReadonlyLlmError> {
+            transport.invoke_readonly_json_metered(prompt, timeout, cancel)
+        };
+
+    if prefer_external {
+        if let Some((transport, true)) = external_state {
+            return call_external(transport);
+        }
+        if !explicit_external && matches!(builtin_state, Some((true, true))) {
+            return call_builtin();
+        }
+        if external_state.is_some() {
             return Err(ReadonlyLlmError::new(
                 ReadonlyLlmErrorKind::AuthOrQuota,
-                "未开启内置模型记忆读取授权",
+                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启记忆授权后点击「继续梳理」。",
             ));
         }
-        return root
-            .llm_ref()
-            .complete_text_readonly_metered(prompt, timeout, cancel);
-    }
-
-    if let Some((transport, allowed)) = root.weave_external_backend_transport() {
-        if !allowed {
+        if !explicit_external && let Some((runtime_ready, consented)) = builtin_state {
+            if !runtime_ready {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::Unavailable,
+                    "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对组件后重试。",
+                ));
+            }
+            if !consented {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::AuthOrQuota,
+                    "内置模型尚未开启记忆读取授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启授权后点击「继续梳理」。",
+                ));
+            }
+        }
+    } else {
+        if matches!(builtin_state, Some((true, true))) {
+            return call_builtin();
+        }
+        if !explicit_builtin && let Some((transport, true)) = external_state {
+            return call_external(transport);
+        }
+        if let Some((runtime_ready, consented)) = builtin_state {
+            if !runtime_ready {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::Unavailable,
+                    "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对组件后重试。",
+                ));
+            }
+            if !consented {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::AuthOrQuota,
+                    "内置模型尚未开启记忆读取授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启授权后点击「继续梳理」。",
+                ));
+            }
+        }
+        if !explicit_builtin && external_state.is_some() {
             return Err(ReadonlyLlmError::new(
                 ReadonlyLlmErrorKind::AuthOrQuota,
-                "外部代理未开启记忆读取授权",
+                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启记忆授权后点击「继续梳理」。",
             ));
         }
-        return transport.invoke_readonly_json_metered(prompt, timeout, cancel);
     }
 
     Err(ReadonlyLlmError::new(
         ReadonlyLlmErrorKind::Unavailable,
-        "尚未配置可用的深度梳理模型",
+        "尚未配置可用的深度梳理模型，已安全保存进度；请前往「设置 → AI 模型与代理」连接模型后再继续。",
     ))
 }
 
@@ -410,7 +469,7 @@ pub(crate) fn run_deep_weave_worker(
                 &root,
                 &prompt,
                 engine_override.as_deref(),
-                Duration::from_secs(60),
+                Duration::from_secs(150),
                 &cancel,
                 &pause,
                 &abort_in_flight,
@@ -553,7 +612,7 @@ pub(crate) fn run_deep_weave_worker(
                 &root,
                 &prompt,
                 engine_override.as_deref(),
-                Duration::from_secs(60),
+                Duration::from_secs(150),
                 &cancel,
                 &pause,
                 &abort_in_flight,
@@ -696,7 +755,7 @@ pub(crate) fn run_deep_weave_worker(
                 &root,
                 &prompt,
                 engine_override.as_deref(),
-                Duration::from_secs(60),
+                Duration::from_secs(150),
                 &cancel,
                 &pause,
                 &abort_in_flight,
@@ -784,7 +843,7 @@ pub(crate) fn run_deep_weave_worker(
                 &root,
                 &prompt,
                 engine_override.as_deref(),
-                Duration::from_secs(60),
+                Duration::from_secs(150),
                 &cancel,
                 &pause,
                 &abort_in_flight,

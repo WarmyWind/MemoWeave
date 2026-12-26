@@ -15,6 +15,7 @@ import {
 } from '../../bridge';
 import { InlineAlert } from '../../components/ui/InlineAlert';
 import { UiSelect } from '../../components/ui/Select';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import { ModelMemorySettings } from './ModelMemorySettings';
 import { PiLocalAuthBar } from './PiLocalAuthBar';
 import { openSafeExternalUrl, PiOAuthCard } from './PiOAuthCard';
@@ -422,8 +423,10 @@ export function LlmSettingsPane({
   const failureMessage = ERRORS[failureCode]
     || (/client_credentials_required|Google AI Ultra requires|app-registered/i.test(rawFailureMsg)
       ? ERRORS.client_credentials_required
-      : rawFailureMsg)
-    || '连接尚未通过。';
+      : humanizeUiError(
+          { code: failureCode, message: rawFailureMsg },
+          '连接尚未通过（本机数据安全），请核对模型配置或网络后重试。',
+        ));
   const hasLegacySecret = !!(settings?.has_api_key ?? settings?.has_credential) &&
     settings?.choice?.provider === choice.provider &&
     settings?.choice?.endpoint === choice.endpoint;
@@ -673,6 +676,7 @@ export function LlmSettingsPane({
         <ModelMemorySettings
           {...memoryPermissions}
           connected={connected}
+          scope="builtin"
           expectedModelRevision={settings?.revision}
           disabled={locked || dirty}
           onChanged={onChanged}

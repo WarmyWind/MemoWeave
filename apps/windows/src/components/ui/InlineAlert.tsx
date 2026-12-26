@@ -1,4 +1,5 @@
 import { AlertCircle, AlertTriangle, ArrowRight, Info, X } from 'lucide-react';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 
 export function InlineAlert({
   tone = 'warning',
@@ -16,10 +17,11 @@ export function InlineAlert({
   role?: 'alert' | 'status';
 }) {
   const Icon = tone === 'warning' ? AlertTriangle : tone === 'info' ? Info : AlertCircle;
+  const safeMessage = humanizeUiError(message, message);
   return (
     <div className="ui-inline-alert" data-tone={tone} role={role}>
       <Icon className="ui-inline-alert-icon" strokeWidth={1.75} aria-hidden="true" />
-      <span className="ui-inline-alert-msg">{message}</span>
+      <span className="ui-inline-alert-msg">{safeMessage}</span>
       {actionLabel && onAction && (
         <button type="button" className="ui-inline-alert-action" onClick={onAction}>
           <span>{actionLabel}</span>

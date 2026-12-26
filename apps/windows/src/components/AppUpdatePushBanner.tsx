@@ -1,6 +1,7 @@
 import { ArrowDownToLine, ExternalLink, RotateCcw, Sparkles, X } from 'lucide-react';
 import type { AppAutoUpdateController } from '../features/updates/useAppAutoUpdate';
 import { describeAppUpdateStatus } from '../features/settings/updaterHelpers';
+import { humanizeUiError } from '../lib/humanizeUiError';
 
 export function AppUpdatePushBanner({
   updater,
@@ -16,6 +17,9 @@ export function AppUpdatePushBanner({
     .map(l => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim())
     .find(Boolean);
   const hasError = Boolean(updater.error);
+  const safeError = hasError
+    ? humanizeUiError(updater.error, '升级暂未完成（本机数据安全），请检查网络后重试。')
+    : '';
 
   return (
     <div
@@ -32,8 +36,8 @@ export function AppUpdatePushBanner({
         </span>
         <strong>{summary.headline}</strong>
         {hasError ? (
-          <span className="app-update-push-warn" title={updater.error}>
-            升级暂未完成：{updater.error}
+          <span className="app-update-push-warn" title={safeError}>
+            升级暂未完成：{safeError}
           </span>
         ) : firstNoteLine ? (
           <span className="app-update-push-note" title={firstNoteLine}>

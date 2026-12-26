@@ -19,6 +19,7 @@ import {
 } from '../../bridge';
 import type { SelectedSessionRequest } from '../../app/useSavedChatSessions';
 import { InlineAlert } from '../../components/ui/InlineAlert';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import { splitSourcePath } from '../../lib/formatPath';
 import { subscribeStateChange } from '../../lib/useEventSync';
 import {
@@ -486,7 +487,7 @@ export function ChatPane({
                       entry: {
                         ...it.entry,
                         pending: false,
-                        message: { ...it.entry.message, state: 'unavailable', detail: (e as Error).message, pending_approval: null, can_adjust: false },
+                        message: { ...it.entry.message, state: 'unavailable', detail: humanizeUiError(e, '对话读取暂时中断，请重试。'), pending_approval: null, can_adjust: false },
                       },
                     }
                   : it,
@@ -938,7 +939,7 @@ export function ChatPane({
       onRemoveQuote();
     } catch (failure) {
       if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
-      const msg = (failure as Error).message || '本轮对话未能完成，请重试。';
+      const msg = humanizeUiError(failure, '本轮对话未能完成（本机数据安全），请重试。');
       const code = (failure as { code?: string }).code ?? '';
       setError(msg);
       setErrorCode(code);

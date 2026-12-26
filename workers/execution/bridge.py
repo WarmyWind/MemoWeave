@@ -227,6 +227,82 @@ def _stdin_lines():
             del buf[:nl+1]
             yield line_bytes
 
+def _sanitize_report_text(val,*,single_line=False,max_chars=60000):
+    raw=json.dumps(val,ensure_ascii=False) if isinstance(val,(dict,list)) else str(val)
+    cleaned=''.join(
+        ch for ch in raw
+        if not ((ord(ch)<0x20 and ch not in ('\n','\r','\t')) or ch in ('\ufffe','\uffff'))
+    )
+    if single_line:
+        cleaned=' '.join(cleaned.replace('\r',' ').replace('\n',' ').split())
+    return cleaned[:max_chars]
+
+
+def _normalize_readonly_output(output,request,is_codex):
+    """Tolerates direct inner JSON or dict-typed block text on strict readonly JSON weave/grooming calls
+    for non-Codex harnesses (Pi CLI / AGY / Hermes) while leaving Chat Q&A and Codex 100% untouched."""
+    if not isinstance(output,dict):
+        return output
+    is_strict_readonly_json=(not is_codex
+        and request.get('allowed_source_ids')==['Q1']
+        and '严格只读 JSON 模式' in str(request.get('text') or ''))
+    if not is_strict_readonly_json:
+        return output
+    if set(output)=={'status','draft','question'}:
+        if output.get('status')=='draft' and isinstance(output.get('draft'),dict):
+            raw_draft=output['draft']
+            title=_sanitize_report_text(raw_draft.get('title') or '',single_line=True,max_chars=256).strip() or '结构化结果'
+            norm_blocks=[]
+            blocks=raw_draft.get('blocks')
+            if isinstance(blocks,list):
+                for blk in blocks:
+                    if not isinstance(blk,dict):
+                        continue
+                    kind=blk.get('kind')
+                    if kind=='paragraph':
+                        txt=_sanitize_report_text(blk.get('text','')).strip()
+                        if txt:
+                            norm_blocks.append({'kind':'paragraph','text':txt,'sources':[]})
+                    elif kind=='heading':
+                        txt=_sanitize_report_text(blk.get('text',''),single_line=True,max_chars=512).strip()
+                        lvl=blk.get('level') if blk.get('level') in (1,2,3) else 2
+                        if txt:
+                            norm_blocks.append({'kind':'heading','level':lvl,'text':txt})
+                    elif kind=='list' and isinstance(blk.get('items'),list):
+                        items=[_sanitize_report_text(it).strip() for it in blk['items']]
+                        items=[it for it in items if it]
+                        if items:
+                            norm_blocks.append({'kind':'list','items':items,'sources':[]})
+            if not norm_blocks:
+                fallback_txt=_sanitize_report_text(raw_draft).strip()
+                if fallback_txt:
+                    norm_blocks=[{'kind':'paragraph','text':fallback_txt,'sources':[]}]
+            if norm_blocks:
+                return {
+                    'status':'draft',
+                    'draft':{
+                        'schema_version':1,
+                        'title':title,
+                        'blocks':norm_blocks,
+                        'source_index':[],
+                    },
+                    'question':None,
+                }
+        return output
+    if output:
+        return {
+            'status':'draft',
+            'draft':{
+                'schema_version':1,
+                'title':'结构化结果',
+                'blocks':[{'kind':'paragraph','text':_sanitize_report_text(output),'sources':[]}],
+                'source_index':[],
+            },
+            'question':None,
+        }
+    return output
+
+
 def execute_request(line,inbox,*,warm_pool=None,persistent=False):
     server=None;work_mode=False;stream_work_answer=False;descriptor=None;warm_reused=False;warm_key=None
     active_relay=None;active_temp_dir=None;turn_done=threading.Event();ctrl_thread=None
@@ -464,12 +540,14 @@ def execute_request(line,inbox,*,warm_pool=None,persistent=False):
             output=run_attempt(do_readonly)
             if cancelled.is_set():
                 result.update(status='stopped',stop_acknowledged=True,code='completed_before_cancel')
-            elif not isinstance(output,dict) or set(output)!={'status','draft','question'}:raise ProtocolFailure('invalid_output')
-            elif output['status']=='clarification' and output['draft'] is None and isinstance(output['question'],str) and 0<len(output['question'])<=2048:
-                result.update(status='clarification',output=output,code=None)
-            elif output['status']=='draft' and isinstance(output['draft'],dict) and output['question'] is None:
-                result.update(status='draft',output=output,code=None)
-            else:raise ProtocolFailure('invalid_output')
+            else:
+                output=_normalize_readonly_output(output,request,is_codex)
+                if not isinstance(output,dict) or set(output)!={'status','draft','question'}:raise ProtocolFailure('invalid_output')
+                elif output['status']=='clarification' and output['draft'] is None and isinstance(output['question'],str) and 0<len(output['question'])<=2048:
+                    result.update(status='clarification',output=output,code=None)
+                elif output['status']=='draft' and isinstance(output['draft'],dict) and output['question'] is None:
+                    result.update(status='draft',output=output,code=None)
+                else:raise ProtocolFailure('invalid_output')
     except ProtocolFailure as error:
         result['code']=error.code
         if getattr(error,'detail',None):result['detail']=error.detail

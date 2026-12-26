@@ -178,6 +178,23 @@ pub(crate) fn is_quote_grounded(quote: &str, haystack: &str) -> bool {
     hits * 10 >= total * 6
 }
 
+const MAX_WEAVE_PROMPT_UTF8_BYTES: usize = 28_000;
+
+/// Safely clamps a prompt to `max_bytes` UTF-8 bytes on a valid char boundary so
+/// built-in Pi (`32,768`-byte protocol cap) never rejects dense multi-item CJK batches.
+pub(crate) fn clamp_prompt_utf8_bytes(prompt: String, max_bytes: usize) -> String {
+    if prompt.len() <= max_bytes {
+        return prompt;
+    }
+    let mut end = max_bytes.min(prompt.len());
+    while end > 0 && !prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = prompt[..end].to_owned();
+    truncated.push_str("\n…（后续文本已按模型上下文上限截断，请仅依据上方内容输出 JSON）");
+    truncated
+}
+
 /// Stage 1 Map prompt: open-schema semantic extraction grounded against Top-12 candidate nodes.
 pub(crate) fn build_stage1_distill_prompt(
     batch: &[EligibleWeaveItem],
@@ -201,7 +218,7 @@ pub(crate) fn build_stage1_distill_prompt(
             )
         })
         .collect();
-    format!(
+    clamp_prompt_utf8_bytes(format!(
         "你是织记（MemoWeave）知识编织引擎（只读结构化提炼阶段）。禁止调用任何工具，禁止虚构原文不存在的事实或 ID。\n\
          请完全依据原文自身的领域语言（不套用固定行业模板），提炼关键实体、开放属性事实（保留真实指标口径/时间有效期）及跨条目语义关系。\n\
          要求：\n\
@@ -221,7 +238,7 @@ pub(crate) fn build_stage1_distill_prompt(
         },
         batch.len(),
         item_lines.join("\n\n")
-    )
+    ), MAX_WEAVE_PROMPT_UTF8_BYTES)
 }
 
 /// Stage 2 Cross-Document Semantic Relation Discovery prompt driven by `weaving_topology`.
@@ -266,7 +283,7 @@ pub(crate) fn build_stage2_link_prompt(
     } else {
         existing_edge_ids_hint.join(", ")
     };
-    format!(
+    clamp_prompt_utf8_bytes(format!(
         "你是织记（MemoWeave）跨文档语义关联发现引擎（只读）。禁止调用工具，严禁编造不在列表中的节点 ID。\n\
          下方是一组跨目录/跨模态候选节点（含当前孤立或仅有目录挂接的节点）。请识别它们之间真实存在的深层语义关系（如依赖、阻塞、因果、制度约束、口径冲突、方案替代、后续跟进、归属同一工作脉络等），忽略牵强附会。\n\
          若发现新关系实质替代了已有旧关系，可在 supersedes_edge_id 中填写对应旧边 ID。\n\
@@ -279,7 +296,7 @@ pub(crate) fn build_stage2_link_prompt(
         node_lines.join("\n"),
         pair_lines.join("\n"),
         edge_hint
-    )
+    ), MAX_WEAVE_PROMPT_UTF8_BYTES)
 }
 
 /// Stage 3 Bi-Temporal Workstream Reconstruction prompt.
@@ -307,7 +324,7 @@ pub(crate) fn build_stage3_workstream_prompt(
         .take(40)
         .map(|(f, r, t, note)| format!("- {f} --[{r}]--> {t} ({note})"))
         .collect();
-    format!(
+    clamp_prompt_utf8_bytes(format!(
         "你是织记（MemoWeave）工作脉络重构引擎（只读）。禁止调用工具，严禁编造不存在的节点 ID。\n\
          请将下方活跃节点与跨文档语义关系，按真实工作推进脉络（而非死板文件夹）自然聚合成 1~8 条清晰的工作脉络（Workstreams），可涵盖周期例行、专项推进、制度治理、问题排障、跨团队协同等任意形态。\n\
          若与【已有工作脉络】对应，请复用其 id。\n\
@@ -327,7 +344,7 @@ pub(crate) fn build_stage3_workstream_prompt(
         } else {
             edge_lines.join("\n")
         }
-    )
+    ), MAX_WEAVE_PROMPT_UTF8_BYTES)
 }
 
 /// Stage 4 Reduce: Beyond-Human Strategic Insight Synthesis prompt.
@@ -369,7 +386,7 @@ pub(crate) fn build_stage4_insight_prompt(
         .take(16)
         .map(|i| format!("- [{}] {}", i.status, i.title))
         .collect();
-    format!(
+    clamp_prompt_utf8_bytes(format!(
         "你是织记（MemoWeave）战略洞察引擎（只读）。禁止调用工具，严禁编造事实或不存在的 evidence_refs。\n\
          请跨越多条工作脉络、语义冲突与待跟进事项，提炼「超越单文档直觉、真正值得用户马上采取行动」的 1~8 条高价值洞察，严格归入以下 5 类之一：\n\
          - hidden_dependency：隐性跨脉络依赖（脉络A的关键节点受脉络B隐性阻塞或前置依赖）\n\
@@ -388,7 +405,7 @@ pub(crate) fn build_stage4_insight_prompt(
         if edge_lines.is_empty() { "（无）".to_owned() } else { edge_lines.join("\n") },
         if todo_lines.is_empty() { "（无）".to_owned() } else { todo_lines.join("\n") },
         if dismissed_titles.is_empty() { "（无）".to_owned() } else { dismissed_titles.join("\n") },
-    )
+    ), MAX_WEAVE_PROMPT_UTF8_BYTES)
 }
 
 pub(crate) fn parse_stage1_output(

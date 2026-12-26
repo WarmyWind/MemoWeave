@@ -12,6 +12,7 @@ import {
 } from '../../bridge';
 import { UiSelect } from '../../components/ui/Select';
 import { UiSwitch } from '../../components/ui/Switch';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import {
   OFFICIAL_GITHUB_RELEASES_URL,
   OFFICIAL_GITHUB_REPO,
@@ -380,7 +381,7 @@ export function AppUpdaterCard({
               {summary.signatureVerified ? summary.signatureLabel : 'GitHub 官方 HTTPS 通道'}
             </span>
           </div>
-          {result.message && <p className="rdist-update-msg">{result.message}</p>}
+          {result.message && <p className="rdist-update-msg">{humanizeUiError(result.message, result.message)}</p>}
           {result.pub_date && <small className="bkp-muted-line">发布时间：{result.pub_date}</small>}
           {result.release_notes && (
             <pre className="rdist-release-notes">{result.release_notes}</pre>
@@ -438,7 +439,7 @@ export function AppUpdaterCard({
 
       {error && (
         <div className="rdist-inline-err-row" role="alert">
-          <p className="bkp-inline-err">{error}</p>
+          <p className="bkp-inline-err">{humanizeUiError(error, '检查或安装更新时遇到问题（本机数据安全），请稍后重试。')}</p>
           <button
             type="button"
             className="btn-secondary rdist-retry-btn"

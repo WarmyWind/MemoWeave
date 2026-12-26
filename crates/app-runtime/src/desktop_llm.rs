@@ -185,25 +185,85 @@ fn classify_pi_failure(detail: Option<PiFailureDetail>) -> (ReadonlyLlmErrorKind
 
 fn map_pi_cancelled(stopped_or_cancelled: bool, timed_out: bool) -> ReadonlyLlmError {
     if !stopped_or_cancelled && timed_out {
-        ReadonlyLlmError::new(ReadonlyLlmErrorKind::Timeout, "模型只读推理超时")
+        ReadonlyLlmError::new(
+            ReadonlyLlmErrorKind::Timeout,
+            "内置模型本轮响应超时，已安全保存进度；请检查网络或稍候点击「继续梳理」。",
+        )
     } else {
         ReadonlyLlmError::new(ReadonlyLlmErrorKind::Cancelled, "模型只读推理已取消")
+    }
+}
+
+fn humanize_pi_model_failure(
+    kind: ReadonlyLlmErrorKind,
+    detail: Option<PiFailureDetail>,
+) -> &'static str {
+    match kind {
+        ReadonlyLlmErrorKind::RateLimited => {
+            "内置模型服务请求过于频繁触发限流，已安全保存进度；请稍候 1–2 分钟后点击「继续梳理」。"
+        }
+        ReadonlyLlmErrorKind::AuthOrQuota => match detail.and_then(|d| d.http_status) {
+            Some(402) => {
+                "内置模型账号额度或账单配额不足，已安全保存进度；请检查账号余额或切换模型后点击「继续梳理」。"
+            }
+            _ => {
+                "内置模型鉴权失效或无访问权限，已安全保存进度；请前往「设置 → AI 模型与代理」检查密钥或重新登录后点击「继续梳理」。"
+            }
+        },
+        ReadonlyLlmErrorKind::ContextLimit => {
+            "本批内容长度超出当前模型上下文上限，已安全保存进度；建议切换更大上下文模型后点击「继续梳理」。"
+        }
+        ReadonlyLlmErrorKind::Timeout => {
+            "内置模型本轮响应超时，已安全保存进度；请检查网络后点击「继续梳理」。"
+        }
+        ReadonlyLlmErrorKind::TransientUpstream => {
+            "内置模型上游服务连接波动或响应中断，已安全保存进度；请稍候点击「继续梳理」。"
+        }
+        _ => match detail.map(|d| d.code) {
+            Some(PiFailureCode::ModelAdmissionDenied) => {
+                "内置模型请求未通过授权校验，已安全保存进度；请检查模型连接设置后重试。"
+            }
+            Some(
+                PiFailureCode::InvalidToolArguments
+                | PiFailureCode::MissingToolOutput
+                | PiFailureCode::DuplicateItem,
+            ) => "内置模型本轮输出格式异常，已安全保存进度；点击「继续梳理」将自动重试本批。",
+            _ => "内置模型本轮推理未完成，已安全保存进度；请检查模型连接与额度后点击「继续梳理」。",
+        },
     }
 }
 
 fn map_pi_error(err: PiError, stopped_or_cancelled: bool, timed_out: bool) -> ReadonlyLlmError {
     match err {
         PiError::Cancelled => map_pi_cancelled(stopped_or_cancelled, timed_out),
-        PiError::Timeout => ReadonlyLlmError::new(ReadonlyLlmErrorKind::Timeout, "模型只读推理超时"),
-        PiError::Unavailable => ReadonlyLlmError::new(ReadonlyLlmErrorKind::Unavailable, "内置模型运行时不可用"),
-        PiError::BudgetExhausted => {
-            ReadonlyLlmError::new(ReadonlyLlmErrorKind::AuthOrQuota, "模型调用额度已达上限")
-        }
+        PiError::Timeout => ReadonlyLlmError::new(
+            ReadonlyLlmErrorKind::Timeout,
+            "内置模型本轮响应超时，已安全保存进度；请检查网络后点击「继续梳理」。",
+        ),
+        PiError::Unavailable => ReadonlyLlmError::new(
+            ReadonlyLlmErrorKind::Unavailable,
+            "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对组件。",
+        ),
+        PiError::BudgetExhausted => ReadonlyLlmError::new(
+            ReadonlyLlmErrorKind::AuthOrQuota,
+            "内置模型单轮调用额度已达上限，已安全保存进度；请稍候点击「继续梳理」。",
+        ),
         PiError::ModelFailed(detail) => {
             let (kind, status) = classify_pi_failure(Some(detail));
-            ReadonlyLlmError::with_status(kind, status, format!("深度模型推理失败：{:?}", detail.code))
+            ReadonlyLlmError::with_status(
+                kind,
+                status,
+                humanize_pi_model_failure(kind, Some(detail)),
+            )
         }
-        other => ReadonlyLlmError::new(ReadonlyLlmErrorKind::Failed, format!("深度模型推理失败：{other}")),
+        PiError::Protocol => ReadonlyLlmError::new(
+            ReadonlyLlmErrorKind::InvalidOutput,
+            "内置模型本轮请求或输出格式异常，已安全保存进度；点击「继续梳理」可重试本批。",
+        ),
+        PiError::EnvelopeRejected | PiError::HostRejected => ReadonlyLlmError::new(
+            ReadonlyLlmErrorKind::Failed,
+            "内置模型连接校验未通过，已安全保存进度；请前往「设置 → AI 模型与代理」重新核对模型配置。",
+        ),
     }
 }
 
@@ -404,7 +464,7 @@ impl ReadonlyPiSession {
             return Err(ReadonlyLlmError::with_status(
                 kind,
                 status,
-                "深度模型推理失败",
+                humanize_pi_model_failure(kind, res.failure_detail),
             ));
         }
         if out.trim().is_empty() {
@@ -1030,6 +1090,41 @@ mod global_stop_tests {
         let cancel_err = map_pi_error(PiError::Cancelled, true, true);
         assert_eq!(cancel_err.kind, ReadonlyLlmErrorKind::Cancelled);
         assert!(cancel_err.should_auto_pause());
+
+        // Zero raw Rust Debug names (`IncompleteStream`, `HttpError`) or snake_case codes in Pi error messages
+        let proto_err = map_pi_error(PiError::Protocol, false, false);
+        assert_eq!(proto_err.kind, ReadonlyLlmErrorKind::InvalidOutput);
+        assert!(!proto_err.message.contains("pi_protocol_rejected"));
+        let inc_err = map_pi_error(
+            PiError::ModelFailed(PiFailureDetail {
+                code: PiFailureCode::IncompleteStream,
+                http_status: Some(502),
+            }),
+            false,
+            false,
+        );
+        assert_eq!(inc_err.kind, ReadonlyLlmErrorKind::TransientUpstream);
+        assert!(!inc_err.message.contains("IncompleteStream"));
+        let auth401 = map_pi_error(
+            PiError::ModelFailed(PiFailureDetail {
+                code: PiFailureCode::HttpError,
+                http_status: Some(401),
+            }),
+            false,
+            false,
+        );
+        assert_eq!(auth401.kind, ReadonlyLlmErrorKind::AuthOrQuota);
+        assert!(auth401.message.contains("鉴权") && !auth401.message.contains("HttpError"));
+        let non_completed_402 = humanize_pi_model_failure(
+            ReadonlyLlmErrorKind::AuthOrQuota,
+            Some(PiFailureDetail {
+                code: PiFailureCode::HttpError,
+                http_status: Some(402),
+            }),
+        );
+        assert!(non_completed_402.contains("额度"));
+        let non_completed_none = humanize_pi_model_failure(ReadonlyLlmErrorKind::RateLimited, None);
+        assert!(non_completed_none.contains("限流"));
 
         let dir = tempfile::tempdir().unwrap();
         let profile = LocalProfile::open(dir.path()).unwrap();

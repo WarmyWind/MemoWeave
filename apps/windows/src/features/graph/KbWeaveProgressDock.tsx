@@ -1,14 +1,16 @@
 import { useState } from 'react';
-import { CheckCircle2, Loader2, Pause, Play, Sparkles, Square, X } from 'lucide-react';
+import { CheckCircle2, Loader2, Pause, Play, Settings, Sparkles, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   kbPauseOrCancelWeaveRun,
   kbResumeWeaveRun,
   type KbWeaveRunStatusView,
 } from '../../bridge';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import {
   buildResumeWeaveRunPayload,
   computeWeaveProgressPercent,
+  describeWeavePauseState,
   formatTokenCount,
   formatWeaveBudgetCap,
   formatWeaveStageLabel,
@@ -22,6 +24,7 @@ interface Props {
   onDismissCompleted?: (runId: string) => void;
   onOpenModal: () => void;
   onOpenCockpit: () => void;
+  onOpenModelSettings?: () => void;
 }
 
 export function KbWeaveProgressDock({
@@ -32,12 +35,13 @@ export function KbWeaveProgressDock({
   onDismissCompleted,
   onOpenModal,
   onOpenCockpit,
+  onOpenModelSettings,
 }: Props) {
   const [busy, setBusy] = useState(false);
 
   if (!run) return null;
   const isRunning = run.status === 'running';
-  const isPaused = run.status === 'paused';
+  const isPaused = run.status === 'paused' || run.status === 'failed';
   const isCompleted =
     run.status === 'completed' && run.run_id !== dismissedCompletedRunId;
 
@@ -45,6 +49,10 @@ export function KbWeaveProgressDock({
 
   const pct = computeWeaveProgressPercent(run);
   const usedTokens = (run.tokens_in ?? 0) + (run.tokens_out ?? 0);
+  const pauseInfo = isPaused ? describeWeavePauseState(run) : null;
+  const dockTooltip = pauseInfo
+    ? [pauseInfo.headline, pauseInfo.detail].filter(Boolean).join('\n')
+    : undefined;
 
   async function handlePauseOrStop(cancel: boolean) {
     if (!run || busy) return;
@@ -54,7 +62,7 @@ export function KbWeaveProgressDock({
       onRunUpdated(next);
       toast.success(cancel ? '已停止深度梳理（已完成结果已保留）' : '已暂停深度梳理');
     } catch (err) {
-      toast.warning(err instanceof Error ? err.message : '操作失败，请稍后重试');
+      toast.warning(humanizeUiError(err, '操作失败，请稍后重试。'));
     } finally {
       setBusy(false);
     }
@@ -62,7 +70,7 @@ export function KbWeaveProgressDock({
 
   async function handleResume() {
     if (!run || busy) return;
-    if ((run.pause_reason || '').trim().toLowerCase() === 'token_budget_reached') {
+    if (pauseInfo?.isBudgetPause) {
       onOpenModal();
       return;
     }
@@ -74,7 +82,7 @@ export function KbWeaveProgressDock({
       onRunUpdated(next);
       toast.success('已从断点继续深度梳理');
     } catch (err) {
-      toast.warning(err instanceof Error ? err.message : '恢复失败，请稍后重试');
+      toast.warning(humanizeUiError(err, '恢复失败（已完成进度已保留），请核对设置后重试。'));
     } finally {
       setBusy(false);
     }
@@ -96,12 +104,12 @@ export function KbWeaveProgressDock({
           <CheckCircle2 size={14} style={{ color: 'var(--positive)', flexShrink: 0 }} aria-hidden="true" />
         )}
 
-        <div className="weave-dock-copy">
+        <div className="weave-dock-copy" title={dockTooltip}>
           <strong>
             {isCompleted
               ? `AI 深度梳理已完成 · 新增 ${run.workstreams_upserted} 条脉络、${run.insights_created} 项行动洞察`
               : isPaused
-                ? 'AI 深度梳理已暂停'
+                ? `AI 深度梳理已暂停 · ${pauseInfo?.dockTag ?? '断点已安全保存'}`
                 : formatWeaveStageLabel(run.stage)}
           </strong>
           {!isCompleted && (
@@ -115,6 +123,11 @@ export function KbWeaveProgressDock({
               <small data-testid="weave-dock-token-readout">
                 {pct}% · 已用 {formatTokenCount(usedTokens)} Token · {formatWeaveBudgetCap(run.max_token_budget)}
               </small>
+              {pauseInfo?.detail && (
+                <small className="weave-dock-subnote" data-testid="weave-dock-error-note" title={pauseInfo.detail}>
+                  · {pauseInfo.detail}
+                </small>
+              )}
             </>
           )}
         </div>
@@ -148,8 +161,19 @@ export function KbWeaveProgressDock({
         ) : (
           <>
             <button type="button" className="weave-dock-btn" onClick={onOpenModal}>
-              查看详情
+              {pauseInfo?.showModelSettingsAction ? '查看原因' : '查看详情'}
             </button>
+            {isPaused && pauseInfo?.showModelSettingsAction && onOpenModelSettings && (
+              <button
+                type="button"
+                className="weave-dock-btn"
+                data-testid="weave-dock-check-model-btn"
+                onClick={onOpenModelSettings}
+              >
+                <Settings size={11.5} strokeWidth={2} aria-hidden="true" />
+                <span>检查模型</span>
+              </button>
+            )}
             {isPaused ? (
               <button
                 type="button"
@@ -159,9 +183,9 @@ export function KbWeaveProgressDock({
               >
                 <Play size={11.5} strokeWidth={2} aria-hidden="true" />
                 <span>
-                  {(run.pause_reason || '').trim().toLowerCase() === 'token_budget_reached'
+                  {pauseInfo?.isBudgetPause
                     ? '调整额度继续'
-                    : '继续'}
+                    : pauseInfo?.resumeLabel ?? '继续'}
                 </span>
               </button>
             ) : (

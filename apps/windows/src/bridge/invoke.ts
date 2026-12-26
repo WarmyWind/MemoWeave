@@ -1,11 +1,14 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { humanizeUiError } from '../lib/humanizeUiError';
 
 export class BridgeError extends Error {
+  public rawMessage: string;
   constructor(
     public code: string,
     message: string,
   ) {
-    super(message);
+    super(humanizeUiError({ code, message }, '操作暂未完成（本机数据安全），请稍后重试。'));
+    this.rawMessage = message;
   }
 }
 

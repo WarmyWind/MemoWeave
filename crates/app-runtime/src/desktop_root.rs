@@ -228,15 +228,29 @@ impl DesktopRoot {
             && crate::desktop_agent::allowed(&self.profile, model_provider)
             && crate::agent_background::allowed(&self.profile, model_provider)
     }
+    pub(crate) fn weave_prefers_external_agent(&self) -> bool {
+        self.agent_choice
+            .as_ref()
+            .and_then(|s| s.snapshot().ok())
+            .is_some_and(|saved| saved.choice.external_binding().is_some())
+    }
     pub(crate) fn weave_external_backend_status(&self) -> Option<(String, bool)> {
         let rt = self.agent.lock().ok()?;
         let r = rt.as_ref()?;
         let allowed = self.weave_external_provider_allowed(&r.backend.model_provider);
+        let harness_label = match r.harness_id {
+            "pi" => "Pi CLI",
+            "codex" => "Codex",
+            "claude" => "Claude Code",
+            "agy" => "Antigravity",
+            "hermes" => "Hermes",
+            other => other,
+        };
         let m = r.backend.model.trim();
         let label = if m.is_empty() {
-            format!("外部代理 · {}", r.harness_id)
+            harness_label.to_owned()
         } else {
-            format!("外部代理 · {} ({m})", r.harness_id)
+            format!("{harness_label} · {m}")
         };
         Some((label, allowed))
     }

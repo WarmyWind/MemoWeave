@@ -2689,6 +2689,67 @@ class NextGenPlatformTests(unittest.TestCase):
         sec_res = gate_mod._check_security_and_compliance(check_staging=False)
         self.assertTrue(sec_res['passed'], f'security guard failed: {sec_res["tail"]}')
 
+    def test_bridge_normalizes_pi_readonly_json_and_preserves_strict_chat_ast(self):
+        ro_req = {
+            'allowed_source_ids': ['Q1'],
+            'text': '你正运行在严格只读 JSON 模式（禁止调用任何工具）。\n请输出 entities/claims/relations JSON。',
+        }
+        # 1. Direct inner Stage-1 JSON from Pi CLI is wrapped into a valid ReportAST draft
+        raw_stage1 = {'entities': [{'label': '华东履约'}], 'claims': [], 'relations': []}
+        wrapped = bridge._normalize_readonly_output(raw_stage1, ro_req, is_codex=False)
+        self.assertEqual(wrapped['status'], 'draft')
+        self.assertIsNone(wrapped['question'])
+        self.assertEqual(wrapped['draft']['schema_version'], 1)
+        self.assertEqual(wrapped['draft']['source_index'], [])
+        self.assertEqual(json.loads(wrapped['draft']['blocks'][0]['text']), raw_stage1)
+
+        # 2. Dict-typed blocks[0].text, unknown fields, multiline title & empty blocks are strictly sanitized
+        dict_block = {
+            'status': 'draft',
+            'draft': {
+                'schema_version': 99,
+                'title': '第一行\n第二行\r\x00',
+                'extra_unknown_key': 'must_be_stripped',
+                'blocks': [{
+                    'kind': 'paragraph',
+                    'text': {'workstreams': [{'id': 'ws:1'}]},
+                    'sources': ['FAKE'],
+                    'unknown_block_key': 123,
+                }],
+                'source_index': [{'id': 'FAKE', 'label': 'hallucinated'}],
+            },
+            'question': 'should_be_cleared_in_readonly_json',
+        }
+        norm = bridge._normalize_readonly_output(dict_block, ro_req, is_codex=False)
+        self.assertEqual(set(norm['draft'].keys()), {'schema_version', 'title', 'blocks', 'source_index'})
+        self.assertEqual(norm['draft']['schema_version'], 1)
+        self.assertNotIn('\n', norm['draft']['title'])
+        self.assertNotIn('\r', norm['draft']['title'])
+        self.assertEqual(norm['draft']['source_index'], [])
+        self.assertEqual(set(norm['draft']['blocks'][0].keys()), {'kind', 'text', 'sources'})
+        self.assertEqual(norm['draft']['blocks'][0]['sources'], [])
+        self.assertEqual(json.loads(norm['draft']['blocks'][0]['text']), {'workstreams': [{'id': 'ws:1'}]})
+
+        empty_blocks_draft = {
+            'status': 'draft',
+            'draft': {'schema_version': 1, 'title': '', 'blocks': [], 'source_index': [], 'entities': ['A']},
+            'question': None,
+        }
+        norm_empty = bridge._normalize_readonly_output(empty_blocks_draft, ro_req, is_codex=False)
+        self.assertEqual(len(norm_empty['draft']['blocks']), 1)
+        self.assertIn('entities', norm_empty['draft']['blocks'][0]['text'])
+
+        # 3. Normal Chat Q&A and Codex envelopes (including malformed draft+question / schema_version:2) are 100% UNTOUCHED!
+        chat_req = {'allowed_source_ids': ['Q1', 'S1'], 'text': '总结今天会议纪要'}
+        self.assertEqual(bridge._normalize_readonly_output(raw_stage1, chat_req, is_codex=False), raw_stage1)
+        malformed_chat_env = {
+            'status': 'draft',
+            'draft': {'schema_version': 2, 'title': '', 'blocks': []},
+            'question': 'non_null_must_fail_validation',
+        }
+        self.assertIs(bridge._normalize_readonly_output(malformed_chat_env, chat_req, is_codex=False), malformed_chat_env)
+        self.assertIs(bridge._normalize_readonly_output(malformed_chat_env, ro_req, is_codex=True), malformed_chat_env)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
