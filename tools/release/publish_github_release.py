@@ -275,6 +275,10 @@ def should_skip_existing_asset(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    if hasattr(sys.stderr, 'reconfigure'):
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', default=DEFAULT_REPO, help='Target GitHub repo owner/name')
     parser.add_argument('--version', default=None, help='Desktop release version (default: tauri.conf.json)')

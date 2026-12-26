@@ -60,6 +60,7 @@ jobs:
         shell: pwsh
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           @'
@@ -88,7 +89,7 @@ jobs:
 
   windows-rust-workspace:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -102,6 +103,7 @@ jobs:
         shell: pwsh
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') {

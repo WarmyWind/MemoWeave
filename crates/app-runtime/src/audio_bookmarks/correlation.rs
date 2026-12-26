@@ -20,6 +20,101 @@ pub(super) fn parse_pending_mobile_source_id(raw: &str) -> Option<(i64, Option<i
     }
 }
 
+fn parse_hms_prefix(line: &str) -> Option<NaiveTime> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 10
+        || bytes[0] != b'['
+        || bytes[3] != b':'
+        || bytes[6] != b':'
+        || bytes[9] != b']'
+        || !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+        || !bytes[5].is_ascii_digit()
+        || !bytes[7].is_ascii_digit()
+        || !bytes[8].is_ascii_digit()
+    {
+        return None;
+    }
+    let h: u32 = ((bytes[1] - b'0') * 10 + (bytes[2] - b'0')) as u32;
+    let m: u32 = ((bytes[4] - b'0') * 10 + (bytes[5] - b'0')) as u32;
+    let s: u32 = ((bytes[7] - b'0') * 10 + (bytes[8] - b'0')) as u32;
+    NaiveTime::from_hms_opt(h, m, s)
+}
+
+/// Picks `Asia/Shanghai` over `primary_tz` when the body's first `[HH:MM:SS]`
+/// timestamp aligns strictly closer to `entry_start_ms` in `Asia/Shanghai`
+/// (prevents UTC / non-UTC+8 hosts from misreading `+08:00` transcript prefixes
+/// as `+8h` later inside the 12-hour span window).
+pub(super) fn prefer_shanghai_over_tz<Tz: TimeZone>(
+    body: &str,
+    entry_start_ms: i64,
+    primary_tz: &Tz,
+) -> bool {
+    let Some(first_t) = body
+        .lines()
+        .find_map(|raw| parse_hms_prefix(raw.trim_start()))
+    else {
+        return false;
+    };
+    let Some(start_utc) = chrono::DateTime::from_timestamp_millis(entry_start_ms) else {
+        return false;
+    };
+    let max_reasonable_ms = entry_start_ms.saturating_add(12 * 3_600_000);
+    let primary_date = start_utc.with_timezone(primary_tz).date_naive();
+    let primary_err = resolve_hms_in_tz(
+        primary_tz,
+        primary_date,
+        first_t,
+        entry_start_ms,
+        max_reasonable_ms,
+    )
+    .map(|ms| ms.abs_diff(entry_start_ms));
+
+    let sh = &chrono_tz::Asia::Shanghai;
+    let sh_date = start_utc.with_timezone(sh).date_naive();
+    let sh_err = resolve_hms_in_tz(sh, sh_date, first_t, entry_start_ms, max_reasonable_ms)
+        .map(|ms| ms.abs_diff(entry_start_ms));
+
+    match (primary_err, sh_err) {
+        (Some(p), Some(s)) => s < p,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn correlate_bookmark_in_tz<Tz: TimeZone>(
+    body: &str,
+    entry_start_ms: i64,
+    target_ms: i64,
+    tz: &Tz,
+) -> Option<String> {
+    let start_local = chrono::DateTime::from_timestamp_millis(entry_start_ms)?.with_timezone(tz);
+    let base_date = start_local.date_naive();
+    let max_reasonable_ms = entry_start_ms.saturating_add(12 * 3_600_000);
+    let mut best: Option<(u64, String)> = None;
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        let Some(t) = parse_hms_prefix(line) else {
+            continue;
+        };
+        let Some(line_ms) = resolve_hms_in_tz(tz, base_date, t, entry_start_ms, max_reasonable_ms)
+        else {
+            continue;
+        };
+        let text = line[10..].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let delta = target_ms.abs_diff(line_ms);
+        if best.as_ref().is_none_or(|(best_d, _)| delta < *best_d) {
+            best = Some((delta, text.to_owned()));
+        }
+    }
+    best.map(|(_, text)| text)
+}
+
 /// Correlates a voice bookmark to the nearest timestamped `[HH:MM:SS]` transcript line
 /// inside a coalesced multi-segment voice timeline body (handling midnight rollover cleanly).
 #[allow(dead_code)]
@@ -34,56 +129,13 @@ pub(crate) fn correlate_bookmark_to_segment_line(
     } else {
         bookmark_created_ms
     };
-    let tz = &chrono::Local;
-    let start_local = chrono::DateTime::from_timestamp_millis(entry_start_ms)?.with_timezone(tz);
-    let base_date = start_local.date_naive();
-    let max_reasonable_ms = entry_start_ms.saturating_add(12 * 3_600_000);
-    let mut best: Option<(u64, String)> = None;
-
-    for raw_line in body.lines() {
-        let line = raw_line.trim();
-        let bytes = line.as_bytes();
-        if bytes.len() < 10
-            || bytes[0] != b'['
-            || bytes[3] != b':'
-            || bytes[6] != b':'
-            || bytes[9] != b']'
-            || !bytes[1].is_ascii_digit()
-            || !bytes[2].is_ascii_digit()
-            || !bytes[4].is_ascii_digit()
-            || !bytes[5].is_ascii_digit()
-            || !bytes[7].is_ascii_digit()
-            || !bytes[8].is_ascii_digit()
-        {
-            continue;
-        }
-        let h: u32 = ((bytes[1] - b'0') * 10 + (bytes[2] - b'0')) as u32;
-        let m: u32 = ((bytes[4] - b'0') * 10 + (bytes[5] - b'0')) as u32;
-        let s: u32 = ((bytes[7] - b'0') * 10 + (bytes[8] - b'0')) as u32;
-        let Some(t) = NaiveTime::from_hms_opt(h, m, s) else {
-            continue;
-        };
-        let line_ms = resolve_hms_in_tz(tz, base_date, t, entry_start_ms, max_reasonable_ms)
-            .or_else(|| {
-                let sh = &chrono_tz::Asia::Shanghai;
-                let sh_date = chrono::DateTime::from_timestamp_millis(entry_start_ms)?
-                    .with_timezone(sh)
-                    .date_naive();
-                resolve_hms_in_tz(sh, sh_date, t, entry_start_ms, max_reasonable_ms)
-            });
-        let Some(line_ms) = line_ms else {
-            continue;
-        };
-        let text = line[10..].trim();
-        if text.is_empty() {
-            continue;
-        }
-        let delta = target_ms.abs_diff(line_ms);
-        if best.as_ref().is_none_or(|(best_d, _)| delta < *best_d) {
-            best = Some((delta, text.to_owned()));
-        }
+    if prefer_shanghai_over_tz(body, entry_start_ms, &chrono::Local) {
+        correlate_bookmark_in_tz(body, entry_start_ms, target_ms, &chrono_tz::Asia::Shanghai)
+    } else {
+        correlate_bookmark_in_tz(body, entry_start_ms, target_ms, &chrono::Local).or_else(|| {
+            correlate_bookmark_in_tz(body, entry_start_ms, target_ms, &chrono_tz::Asia::Shanghai)
+        })
     }
-    best.map(|(_, text)| text)
 }
 
 pub(super) fn resolve_hms_in_tz<Tz: TimeZone>(
@@ -123,25 +175,7 @@ pub(super) fn parse_last_hms_line_ms_in_tz<Tz: TimeZone>(
 
     for raw_line in body.lines() {
         let line = raw_line.trim_start();
-        let bytes = line.as_bytes();
-        if bytes.len() < 10
-            || bytes[0] != b'['
-            || bytes[3] != b':'
-            || bytes[6] != b':'
-            || bytes[9] != b']'
-            || !bytes[1].is_ascii_digit()
-            || !bytes[2].is_ascii_digit()
-            || !bytes[4].is_ascii_digit()
-            || !bytes[5].is_ascii_digit()
-            || !bytes[7].is_ascii_digit()
-            || !bytes[8].is_ascii_digit()
-        {
-            continue;
-        }
-        let h: u32 = ((bytes[1] - b'0') * 10 + (bytes[2] - b'0')) as u32;
-        let m: u32 = ((bytes[4] - b'0') * 10 + (bytes[5] - b'0')) as u32;
-        let s: u32 = ((bytes[7] - b'0') * 10 + (bytes[8] - b'0')) as u32;
-        let Some(t) = NaiveTime::from_hms_opt(h, m, s) else {
+        let Some(t) = parse_hms_prefix(line) else {
             continue;
         };
         if let Some(cand_ms) =
@@ -154,11 +188,16 @@ pub(super) fn parse_last_hms_line_ms_in_tz<Tz: TimeZone>(
 }
 
 /// Extracts the latest `[HH:MM:SS]` line timestamp (anchored to `entry_start_ms`)
-/// from a coalesced voice timeline entry body using the local system timezone,
-/// falling back to `Asia/Shanghai` only if unavailable/unmatched. Handles midnight rollover cleanly.
+/// from a coalesced voice timeline entry body using the timezone whose anchor best
+/// matches the first `[HH:MM:SS]` prefix (local system timezone vs `Asia/Shanghai`).
 pub(super) fn parse_last_hms_line_ms(body: &str, entry_start_ms: i64) -> Option<i64> {
-    parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono::Local)
-        .or_else(|| parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono_tz::Asia::Shanghai))
+    if prefer_shanghai_over_tz(body, entry_start_ms, &chrono::Local) {
+        parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono_tz::Asia::Shanghai)
+    } else {
+        parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono::Local).or_else(|| {
+            parse_last_hms_line_ms_in_tz(body, entry_start_ms, &chrono_tz::Asia::Shanghai)
+        })
+    }
 }
 
 /// Computes a voice timeline entry's tight actual recording span `[entry_start_ms, entry_end_ms]`:

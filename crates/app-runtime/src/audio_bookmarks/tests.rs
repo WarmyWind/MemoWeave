@@ -652,4 +652,17 @@
         )
         .unwrap();
         assert_eq!(matched_line, "确认最终报价为 88 万元");
+
+        // Regression guard for UTC / non-UTC+8 hosts: Asia/Shanghai [10:00:00] must
+        // prefer Asia/Shanghai over UTC rather than drifting +8h inside the 12h window.
+        assert!(prefer_shanghai_over_tz(
+            "[10:00:00] 开场议程讨论\n[10:10:12] 确认最终报价为 88 万元",
+            t_start,
+            &chrono::Utc,
+        ));
+        assert!(!prefer_shanghai_over_tz(
+            "[02:00:00] UTC session start\n[02:10:12] UTC decision",
+            t_start,
+            &chrono::Utc,
+        ));
     }

@@ -579,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 1
 
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
