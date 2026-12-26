@@ -457,9 +457,19 @@ export function KbDeepWeaveModal({
                   {!estimate.llm_ready ? (
                     <div className="weave-token-warning" role="status" data-testid="weave-no-llm-notice">
                       <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" />
-                      <p>
-                        <strong>当前尚未配置可用的大模型</strong>：请先前往模型设置完成连接，或先使用零消耗「0 Token 本地去重」进行基础整理。
-                      </p>
+                      {estimate.warning_message?.trim() ? (
+                        <p>
+                          <strong>当前模型暂未就绪</strong>：
+                          {humanizeUiError(
+                            estimate.warning_message,
+                            '请先前往「设置 → 模型与对话」核对连接与授权，或先使用零消耗「0 Token 本地去重」进行基础整理。',
+                          )}
+                        </p>
+                      ) : (
+                        <p>
+                          <strong>当前尚未配置可用的大模型</strong>：请先前往「设置 → 模型与对话」完成连接，或先使用零消耗「0 Token 本地去重」进行基础整理。
+                        </p>
+                      )}
                     </div>
                   ) : (
                     <div className="weave-token-warning" role="status" data-testid="weave-high-token-warning">

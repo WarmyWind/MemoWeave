@@ -1248,3 +1248,42 @@ fn backend_routing_priority_honors_agent_choice_overrides_and_fallbacks() {
     );
     assert!(!p5.llm_ready && p5.label == "内置模型 · deepseek-chat");
 }
+
+#[test]
+fn stage4_prompt_maps_workstream_health_statuses_to_chinese() {
+    use crate::kb_store::StoredWorkstream;
+    let mk = |id: &str, status: &str| StoredWorkstream {
+        id: id.into(),
+        title: format!("脉络-{id}"),
+        workstream_kind: "专项推进".into(),
+        cadence: "weekly".into(),
+        health_status: status.into(),
+        summary_md: "概要".into(),
+        current_state: "推进中".into(),
+        milestones_json: "[]".into(),
+        member_node_ids: vec!["node:1".into()],
+        key_people_ids: vec![],
+        evidence_refs: vec!["node:1".into()],
+        valid_from_ms: None,
+        valid_until_ms: None,
+        last_activity_ms: 0,
+        origin: "llm_weave".into(),
+        user_pinned: false,
+        archived: false,
+        run_id: None,
+        created_ms: 0,
+        updated_ms: 0,
+    };
+    let ws = vec![
+        mk("ws:1", "on_track"),
+        mk("ws:2", "at_risk"),
+        mk("ws:3", "stalled"),
+        mk("ws:4", "completed"),
+    ];
+    let p4 = prompts::build_stage4_insight_prompt(&ws, &[], &[], &[]);
+    assert!(p4.contains("[专项推进 | 正常推进]"), "p4={p4}");
+    assert!(p4.contains("[专项推进 | 存在风险]"));
+    assert!(p4.contains("[专项推进 | 推进受阻]"));
+    assert!(p4.contains("[专项推进 | 已完成]"));
+    assert!(!p4.contains("on_track"), "Stage 4 prompt must not echo raw on_track: {p4}");
+}

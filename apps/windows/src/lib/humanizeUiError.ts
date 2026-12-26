@@ -85,10 +85,12 @@ export const KNOWN_UI_ERROR_CODE_MAP: Readonly<Record<string, string>> = {
     '本次执行遇到异常并已安全中止（已完成的数据与进度已保留）。请核对配置后重试。',
   weave_spawn_failed:
     '后台深度梳理启动受阻（本机数据安全）。请稍候片刻重试，如持续出现可重启织记。',
+  sandbox_not_confirmed:
+    '外部代理执行环境权限校验未通过（本机数据安全）。请前往「设置 → 模型与对话 → 外部代理」重新检测或核对执行权限后重试。',
 };
 
 const TECHNICAL_LEAK_RE =
-  /(?:\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ERR_NETWORK|ENOENT|EACCES|EPERM|EBUSY|SQLITE_[A-Z_]+|HTTP\s*(?:401|403|404|408|429|500|502|503|504)|status(?:\s+code)?\s*[:=]?\s*(?:401|403|429|500|502|503|504)|Unauthorized|Forbidden|Bad Gateway|Service Unavailable|Gateway Timeout|Too Many Requests|Internal Server Error|Rate limit|insufficient_quota|invalid_api_key|resource_exhausted|SyntaxError|TypeError|ReferenceError|RangeError|JSON\.parse|Unexpected token|serde_json|rusqlite|EOF while parsing|panicked at|os error \d+|failed to fetch|connection refused|timed out|dns error|certificate|self-signed|tls handshake)\b|Traceback \(most recent call last\)|unwrap\(\)|\b(?:llm_error_auto_paused|token_budget_reached|weave_budget_already_reached|auth_or_quota|missing_authentication|network_timeout|model_unavailable|background_not_ready|core_unavailable|user_paused|interrupted_restart|emergency_stop)\b)/i;
+  /(?:\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ERR_NETWORK|ENOENT|EACCES|EPERM|EBUSY|SQLITE_[A-Z_]+|HTTP\s*(?:401|403|404|408|429|500|502|503|504)|status(?:\s+code)?\s*[:=]?\s*(?:401|403|429|500|502|503|504)|Unauthorized|Forbidden|Bad Gateway|Service Unavailable|Gateway Timeout|Too Many Requests|Internal Server Error|Rate limit|insufficient_quota|invalid_api_key|resource_exhausted|SyntaxError|TypeError|ReferenceError|RangeError|JSON\.parse|Unexpected token|serde_json|rusqlite|EOF while parsing|panicked at|os error \d+|failed to fetch|connection refused|timed out|dns error|certificate|self-signed|tls handshake)\b|Traceback \(most recent call last\)|unwrap\(\)|\b(?:llm_error_auto_paused|token_budget_reached|weave_budget_already_reached|auth_or_quota|missing_authentication|network_timeout|model_unavailable|background_not_ready|core_unavailable|user_paused|interrupted_restart|emergency_stop|sandbox_not_confirmed)\b)/i;
 
 export function isRawTechnicalErrorText(text: string): boolean {
   const s = text.trim();
@@ -132,7 +134,7 @@ function matchTechnicalPattern(text: string): string | null {
 
   // Embedded known snake_case tokens
   const snakeMatch = s.match(
-    /\b(llm_error_auto_paused|token_budget_reached|weave_budget_already_reached|auth_or_quota|missing_authentication|network_timeout|model_unavailable|background_not_ready|core_unavailable|user_paused|interrupted_restart|emergency_stop|rate_limited|quota_exceeded|insufficient_quota|invalid_api_key)\b/i,
+    /\b(llm_error_auto_paused|token_budget_reached|weave_budget_already_reached|auth_or_quota|missing_authentication|network_timeout|model_unavailable|background_not_ready|core_unavailable|user_paused|interrupted_restart|emergency_stop|rate_limited|quota_exceeded|insufficient_quota|invalid_api_key|sandbox_not_confirmed)\b/i,
   );
   if (snakeMatch) {
     const hit = KNOWN_UI_ERROR_CODE_MAP[snakeMatch[1].toLowerCase()];

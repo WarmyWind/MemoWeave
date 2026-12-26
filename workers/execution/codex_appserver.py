@@ -667,7 +667,8 @@ class AppServer:
         response=self.request('thread/start',thread_args)
         self.thread=response.get('thread',{}).get('id')
         sandbox=response.get('sandbox',{})
-        if not self.thread or response.get('thread',{}).get('ephemeral') is not True or sandbox.get('type')!=expected_sandbox or sandbox.get('networkAccess') is not False:
+        allowed_sandboxes=('workspaceWrite','readOnly') if expected_sandbox=='workspaceWrite' else (expected_sandbox,)
+        if not self.thread or response.get('thread',{}).get('ephemeral') is not True or sandbox.get('type') not in allowed_sandboxes or sandbox.get('networkAccess') is not False:
             raise ProtocolFailure('sandbox_not_confirmed')
         if response.get('approvalPolicy')!=expected_policy or Path(response.get('cwd','')).resolve()!=Path(cwd).resolve():raise ProtocolFailure('thread_scope_not_confirmed')
         if response.get('instructionSources'):raise ProtocolFailure('foreign_instruction_sources')

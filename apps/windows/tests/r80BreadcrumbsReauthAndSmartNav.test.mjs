@@ -40,6 +40,7 @@ const humanizeMod = await loadTs('src/lib/humanizeUiError.ts');
 const closeDialogMod = await loadTs('src/features/source-controls/DesktopCloseDialog.tsx');
 const providerPickerMod = await loadTs('src/features/settings/PiProviderPicker.tsx');
 const piContractsMod = await loadTs('src/features/settings/piContracts.ts');
+const deepWeaveModalMod = await loadTs('src/features/graph/KbDeepWeaveModal.tsx');
 
 function walkFiles(dir, exts) {
   const out = [];
@@ -448,4 +449,80 @@ test('R80-T6: Onboarding heading hides non-keyboard focus box, PiProviderPicker 
   const convSrc = fs.readFileSync(path.resolve(root, 'src/features/chat/ConversationPane.tsx'), 'utf8');
   assert.ok(convSrc.includes('props.newChatNonce'));
   assert.ok(convSrc.includes('props.folderImportTrigger?.nonce'));
+});
+
+// ---------------------------------------------------------------------------
+// R80-T7 (#465/#466 P3 #1 + sandbox_not_confirmed defense-in-depth)
+// ---------------------------------------------------------------------------
+test('R80-T7: KbDeepWeaveModal surfaces backend warning_message when !llm_ready and humanizeUiError maps sandbox_not_confirmed', () => {
+  const { humanizeUiError } = humanizeMod;
+
+  const bareSandbox = humanizeUiError('sandbox_not_confirmed');
+  assert.ok(bareSandbox.includes('设置 → 模型与对话 → 外部代理'), bareSandbox);
+  assert.ok(!bareSandbox.includes('sandbox_not_confirmed'), bareSandbox);
+
+  const wrappedSandbox = humanizeUiError(
+    '本次回答未完成，请核对连接、授权或预算。（sandbox_not_confirmed）',
+  );
+  assert.ok(wrappedSandbox.includes('设置 → 模型与对话 → 外部代理'), wrappedSandbox);
+  assert.ok(!wrappedSandbox.includes('sandbox_not_confirmed'), wrappedSandbox);
+
+  const codexNoConsentHtml = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: null,
+      initialEstimate: {
+        scope: 'recent_7d',
+        pending_items: 10,
+        cached_items: 0,
+        estimated_input_tokens: 12000,
+        estimated_output_tokens: 3000,
+        estimated_total_tokens: 15000,
+        estimated_llm_calls: 3,
+        estimated_duration_secs: 20,
+        llm_ready: false,
+        is_local_model: false,
+        backend_label: 'Codex · gpt-6.3-astra',
+        warning_message:
+          '当前外部代理（Codex · gpt-6.3-astra）尚未开启本机记忆读取授权，请在「设置 → 模型与对话 → 外部代理」开启后再启动深度梳理。',
+      },
+      onClose: () => {},
+      onRunUpdated: () => {},
+      onOpenModelSettings: () => {},
+    }),
+  );
+  assert.ok(codexNoConsentHtml.includes('data-testid="weave-no-llm-notice"'), codexNoConsentHtml);
+  assert.ok(codexNoConsentHtml.includes('当前模型暂未就绪'), codexNoConsentHtml);
+  assert.ok(codexNoConsentHtml.includes('尚未开启本机记忆读取授权'), codexNoConsentHtml);
+  assert.ok(
+    !codexNoConsentHtml.includes('当前尚未配置可用的大模型'),
+    `Must not show unconfigured headline when backend warning_message explains missing memory consent: ${codexNoConsentHtml}`,
+  );
+
+  // When warning_message is empty/absent, falls back to clean unconfigured headline
+  const emptyWarningHtml = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: null,
+      initialEstimate: {
+        scope: 'recent_7d',
+        pending_items: 10,
+        cached_items: 0,
+        estimated_input_tokens: 12000,
+        estimated_output_tokens: 3000,
+        estimated_total_tokens: 15000,
+        estimated_llm_calls: 3,
+        estimated_duration_secs: 20,
+        llm_ready: false,
+        is_local_model: false,
+        backend_label: '',
+        warning_message: '',
+      },
+      onClose: () => {},
+      onRunUpdated: () => {},
+      onOpenModelSettings: () => {},
+    }),
+  );
+  assert.ok(emptyWarningHtml.includes('当前尚未配置可用的大模型'), emptyWarningHtml);
+  assert.ok(emptyWarningHtml.includes('设置 → 模型与对话'), emptyWarningHtml);
 });

@@ -299,6 +299,16 @@ pub(crate) fn build_stage2_link_prompt(
     ), MAX_WEAVE_PROMPT_UTF8_BYTES)
 }
 
+fn health_status_zh(status: &str) -> &str {
+    match status.trim() {
+        "on_track" => "正常推进",
+        "at_risk" => "存在风险",
+        "stalled" => "推进受阻",
+        "completed" => "已完成",
+        other => other,
+    }
+}
+
 /// Stage 3 Bi-Temporal Workstream Reconstruction prompt.
 pub(crate) fn build_stage3_workstream_prompt(
     nodes: &[StoredKbNode],
@@ -308,7 +318,15 @@ pub(crate) fn build_stage3_workstream_prompt(
     let existing_lines: Vec<String> = existing_workstreams
         .iter()
         .take(16)
-        .map(|w| format!("- id={} 标题={} 类别={} 状态={}", w.id, w.title, w.workstream_kind, w.health_status))
+        .map(|w| {
+            format!(
+                "- id={} 标题={} 类别={} 状态={}",
+                w.id,
+                w.title,
+                w.workstream_kind,
+                health_status_zh(&w.health_status)
+            )
+        })
         .collect();
     let node_lines: Vec<String> = nodes
         .iter()
@@ -362,7 +380,7 @@ pub(crate) fn build_stage4_insight_prompt(
                 "- id={} [{} | {}] {} | 现状: {} | 成员节点: [{}] | 证据: [{}]",
                 w.id,
                 w.workstream_kind,
-                w.health_status,
+                health_status_zh(&w.health_status),
                 w.title,
                 w.current_state.chars().take(140).collect::<String>(),
                 w.member_node_ids.iter().take(8).cloned().collect::<Vec<_>>().join(","),
@@ -394,7 +412,7 @@ pub(crate) fn build_stage4_insight_prompt(
          - recurring_bottleneck：跨周期反复出现、久拖未决的系统性卡点\n\
          - orphan_commitment_or_drift：有承诺无跟进、或推进方向偏离既定目标\n\
          - prioritized_next_action：综合全局风险与收益后最值得优先推进的下一步行动\n\
-         每条洞察必须附带至少 1 条来自下方资料的真实 evidence_refs（格式 node:<id> 或 timeline:<uuid> 或 source:<key>），并给出具体可执行的 action_suggestion。\n\
+         每条洞察必须附带至少 1 条来自下方资料的真实 evidence_refs（格式 node:<id> 或 timeline:<uuid> 或 source:<key>），并给出具体可执行的 action_suggestion。所有标题、摘要与建议均使用自然中文表述，勿直接输出英文状态枚举。\n\
          严格只输出一个 JSON 对象：\n\
          {{\"insights\":[{{\"kind\":\"hidden_dependency|contradiction_or_supersession|recurring_bottleneck|orphan_commitment_or_drift|prioritized_next_action\",\"severity\":\"high|medium|low\",\"confidence\":0.88,\"title\":\"精炼洞察标题(<=48字)\",\"summary\":\"跨文档依据与影响分析(<=220字)\",\"action_suggestion\":\"具体可执行下一步(<=140字)\",\"workstream_ids\":[\"真实ws_id\"],\"related_node_ids\":[\"真实node_id\"],\"evidence_refs\":[\"真实证据引用\"]}}]}}\n\n\
          【工作脉络档案】\n{}\n\n\

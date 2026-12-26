@@ -471,36 +471,51 @@ fn format_send_failure(
         "memoweave: chat_send_failed run={run} attempt={attempt} egress={egress_tag} code={:?} detail={:?} not_sent={}",
         code, detail, failure.confirmed_not_sent
     );
-    let base = match (&failure.error, failure.code.as_deref()) {
+    let msg = match (&failure.error, failure.code.as_deref()) {
         (EgressError::Budget, _) => "本次回答已触达本机调用额度上限，请前往「设置 → 模型与对话 → 外部代理」提高本机调用额度上限、切换为「不限额度（订阅制推荐）」或点击「清零计数」后重试。",
-        (EgressError::Disabled, _) => "外部代理当前未启用，请在设置中开启。",
-        (_, Some("missing_authentication")) => "外部代理登录或鉴权已失效，请重新登录后重试。",
-        (_, Some("rate_limited")) => "模型服务触发限流，请稍后重试。",
+        (EgressError::Disabled, _) => "外部代理当前未启用，请前往「设置 → 模型与对话 → 外部代理」开启后再试。",
+        (_, Some("missing_authentication" | "auth_expired" | "auth_failed" | "unauthorized")) => {
+            "外部代理登录或鉴权已失效，请前往「设置 → 模型与对话 → 外部代理」点击「重新登录」完成授权后再试。"
+        }
+        (_, Some("rate_limited")) => "模型服务当前请求过于频繁触发限流，请稍候 1–2 分钟后重试。",
         (_, Some(
             "timeout" | "turn_timeout" | "get_state_timeout" | "get_available_models_timeout"
             | "set_model_timeout" | "set_thinking_level_timeout" | "bridge_deadline_no_terminal",
-        )) => "外部代理响应超时，请稍后重试。",
-        (_, Some("connection_closed" | "bridge_disconnected_no_terminal")) => {
+        )) => "外部代理本轮响应超时，请检查网络或稍后重试。",
+        (_, Some("connection_closed" | "bridge_disconnected_no_terminal" | "process_exited")) => {
             "外部代理进程意外断开，请稍后重试。"
         }
-        (_, Some("backend_changed" | "backend_configuration_changed" | "bridge_backend_mismatch")) => {
-            "外部代理模型或配置已变化，请在设置中重新检测并选择。"
+        (_, Some("bridge_spawn_failed" | "bridge_transport_failed" | "bridge_unavailable")) => {
+            "本地外部代理桥接服务暂未就绪，请前往「设置 → 模型与对话 → 外部代理」重新检测后再试。"
         }
+        (_, Some(
+            "backend_changed"
+            | "backend_configuration_changed"
+            | "bridge_backend_mismatch"
+            | "incompatible_protocol_digest"
+            | "executable_changed",
+        )) => "外部代理模型或环境配置已变化，请前往「设置 → 模型与对话 → 外部代理」重新检测并选择。",
+        (_, Some("sandbox_not_confirmed" | "thread_scope_not_confirmed")) => {
+            "外部代理当前工作区隔离策略校验未通过，建议切换为「只读模式」或检查工作目录权限后重试。"
+        }
+        (_, Some(
+            "foreign_instruction_sources"
+            | "enabled_mcp_configuration"
+            | "mcp_capabilities_exposed",
+        )) => "外部代理存在未受控的附加配置，为保护本机安全已拦截本次调用，请检查外部代理配置后重试。",
+        (_, Some("invalid_workspace")) => "当前选定的工作目录不可用，请重新选择有效的本地目录后再试。",
+        (_, Some(
+            "invalid_output"
+            | "invalid_final_json"
+            | "invalid_final_size"
+            | "invalid_generated_envelope"
+            | "missing_generated_envelope"
+            | "unexpected_native_item",
+        )) => "外部代理本轮返回内容格式异常，请重新发送问题重试。",
         (EgressError::Revoked, None) => "外部代理授权或上下文已变化，请重试。",
-        _ => "本次回答未完成，请核对连接、授权或预算。",
+        _ => "本次回答未完成，请核对外部代理连接、授权或额度后重试。",
     };
-    let suffix = match (code.as_deref(), detail.as_deref()) {
-        (Some(c), Some(d)) if d != c => format!("{c}: {d}"),
-        (Some(c), _) => c.to_owned(),
-        (None, Some(d)) => d.to_owned(),
-        (None, None) => String::new(),
-    };
-    let msg = if suffix.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{base}（{suffix}）")
-    };
-    (msg, code, detail)
+    (msg.to_owned(), code, detail)
 }
 fn evidence_display(text: &str, kind: Option<&SourceKind>) -> String {
     if kind == Some(&SourceKind::UserCorrection)
@@ -2205,6 +2220,26 @@ mod tests {
         assert!(msg.contains("设置 → 模型与对话 → 外部代理"), "msg={msg}");
         assert!(msg.contains("不限额度"), "msg={msg}");
         assert!(msg.contains("清零计数"), "msg={msg}");
+        assert!(!msg.contains("egress_budget"), "must not leak raw code: {msg}");
+
+        // Regression (#465 P2): internal driver codes like sandbox_not_confirmed must NEVER leak
+        // raw snake_case identifiers into user-facing Chinese Chat error bubbles.
+        let (sb_msg, sb_code, sb_detail) = format_send_failure(
+            RunId::new(),
+            JobId::new(),
+            ContextCallFailure {
+                error: memoweave_model_gateway::egress::EgressError::UnknownOutcome,
+                code: Some("sandbox_not_confirmed".into()),
+                detail: Some("sandbox mismatch".into()),
+                confirmed_not_sent: true,
+                warm_reused: false,
+            },
+        );
+        assert_eq!(sb_code.as_deref(), Some("sandbox_not_confirmed"));
+        assert_eq!(sb_detail.as_deref(), Some("sandbox mismatch"));
+        assert!(sb_msg.contains("隔离策略"), "sb_msg={sb_msg}");
+        assert!(!sb_msg.contains("sandbox_not_confirmed"), "leaked code: {sb_msg}");
+        assert!(!sb_msg.contains("sandbox mismatch"), "leaked raw detail: {sb_msg}");
     }
 
     #[test]

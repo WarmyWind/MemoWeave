@@ -2779,6 +2779,58 @@ class NextGenPlatformTests(unittest.TestCase):
         self.assertIs(bridge._normalize_readonly_output(malformed_chat_env, chat_req, is_codex=False), malformed_chat_env)
         self.assertIs(bridge._normalize_readonly_output(malformed_chat_env, ro_req, is_codex=True), malformed_chat_env)
 
+    def test_codex_workspace_write_accepts_stricter_readonly_sandbox_and_rejects_looser(self):
+        import codex_appserver
+
+        def run_case(mode, returned_sandbox_type, network_access=False, ephemeral=True):
+            with tempfile.TemporaryDirectory(prefix='mw-codex-sb-') as td:
+                srv = codex_appserver.AppServer.__new__(codex_appserver.AppServer)
+                srv.allow_tools = (mode != 'read_only')
+                srv.retrieval_bridge = None
+                srv.verify_tools = lambda: None
+                expected_policy = 'on-request' if mode == 'request_approval' else 'never'
+
+                def fake_request(method, params=None):
+                    if method == 'config/read':
+                        return {'config': {'mcp_servers': {}}}
+                    if method == 'thread/start':
+                        return {
+                            'thread': {'id': 'thr-1', 'ephemeral': ephemeral},
+                            'sandbox': {'type': returned_sandbox_type, 'networkAccess': network_access},
+                            'approvalPolicy': expected_policy,
+                            'cwd': td,
+                            'modelProvider': 'OpenAI',
+                            'model': 'gpt-6.3-astra',
+                        }
+                    raise AssertionError(f'unexpected method {method}')
+
+                srv.request = fake_request
+                return srv.start_thread(td, mode=mode)
+
+        # 1. Windows Codex 0.180.0 enforces stricter readOnly under request_approval/full_access -> accepted!
+        for mode in ('request_approval', 'full_access'):
+            desc_ro = run_case(mode, 'readOnly')
+            self.assertEqual(desc_ro['model'], 'gpt-6.3-astra')
+            desc_ww = run_case(mode, 'workspaceWrite')
+            self.assertEqual(desc_ww['model'], 'gpt-6.3-astra')
+            # Looser sandbox / networkAccess=True / non-ephemeral MUST still fail closed!
+            with self.assertRaises(ProtocolFailure) as ctx_danger:
+                run_case(mode, 'dangerFullAccess')
+            self.assertEqual(ctx_danger.exception.code, 'sandbox_not_confirmed')
+            with self.assertRaises(ProtocolFailure) as ctx_net:
+                run_case(mode, 'readOnly', network_access=True)
+            self.assertEqual(ctx_net.exception.code, 'sandbox_not_confirmed')
+            with self.assertRaises(ProtocolFailure) as ctx_eph:
+                run_case(mode, 'readOnly', ephemeral=False)
+            self.assertEqual(ctx_eph.exception.code, 'sandbox_not_confirmed')
+
+        # 2. read_only mode MUST NEVER accept looser workspaceWrite sandbox!
+        desc_ro_strict = run_case('read_only', 'readOnly')
+        self.assertEqual(desc_ro_strict['model_provider'], 'OpenAI')
+        with self.assertRaises(ProtocolFailure) as ctx_ro:
+            run_case('read_only', 'workspaceWrite')
+        self.assertEqual(ctx_ro.exception.code, 'sandbox_not_confirmed')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
