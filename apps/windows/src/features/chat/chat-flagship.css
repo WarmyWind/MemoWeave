@@ -29,6 +29,8 @@
 .chat-thread-inner {
   width: 100%;
   max-width: 780px;
+  min-width: 0;
+  box-sizing: border-box;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -816,6 +818,9 @@
 /* 11. Tool Steps Accordion Card (Scheme 2A: Compact Single-Line + Rich Expandable Rounds) */
 .tool-steps-accordion {
   margin: 6px 0 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   border-radius: 10px;
   border: 1px solid var(--border-subtle, var(--line));
   background: color-mix(in srgb, var(--surface) 76%, var(--paper));
@@ -1063,6 +1068,11 @@
 
 /* 12. Flagship Interactive App-Control & Workspace Cards */
 .chat-interactive-card {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 14px 16px;
   border-radius: 12px;
   border: 1px solid var(--border-subtle, var(--line));
@@ -1328,7 +1338,8 @@
   align-items: center;
   gap: 6px;
   height: 30px;
-  max-width: 240px;
+  min-width: 0;
+  max-width: min(240px, 100%);
   padding: 0 6px 0 7px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle, var(--line));
@@ -1732,12 +1743,17 @@
 /* Phase XI: Graph Knowledge Context Card attached to new Chat session */
 .chat-graph-context-card {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   margin: 0 0 12px;
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--accent-fill) 32%, var(--line));
   background: color-mix(in srgb, var(--accent-soft) 52%, var(--paper));
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 .chat-graph-context-card.is-applied {
@@ -1768,6 +1784,7 @@
 }
 .chat-graph-context-copy {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   min-width: 0;
 }
@@ -1836,7 +1853,8 @@
 .chat-graph-context-pill {
   display: inline-flex;
   align-items: center;
-  max-width: 220px;
+  min-width: 0;
+  max-width: min(220px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

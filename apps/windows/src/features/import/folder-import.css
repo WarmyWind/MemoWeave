@@ -1,7 +1,13 @@
 /* Conversational Folder Organization & Import Session Card */
 .fi-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 16px 18px;
   border: 1px solid color-mix(in srgb, var(--accent-fill) 24%, var(--line));
   border-radius: 14px;
@@ -13,21 +19,19 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: nowrap;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .fi-card-head-main {
   flex: 1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   min-width: 0;
-}
-
-@media (max-width: 640px) {
-  .fi-card-head {
-    flex-wrap: wrap;
-  }
+  max-width: 100%;
 }
 
 .fi-card-title-row {
@@ -35,6 +39,7 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .fi-stage-badge {
@@ -73,7 +78,10 @@
   font-size: 12px;
   color: var(--muted);
   font-family: var(--font-mono, ui-monospace, monospace);
-  word-break: break-all;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .fi-head-actions {
@@ -81,6 +89,7 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .fi-head-actions button {
@@ -89,9 +98,13 @@
 
 .fi-summary {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   font-size: 13px;
   line-height: 1.6;
   color: var(--ink);
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 /* Quick path picker row */
@@ -147,12 +160,15 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .fi-metric-pill {
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
+  max-width: 100%;
   padding: 6px 11px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -188,6 +204,9 @@
 
 /* Collapsible cluster preview */
 .fi-clusters-disclosure {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   border-radius: 11px;
   background: var(--surface);
@@ -199,6 +218,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 10px 13px;
   font-size: 13px;
   font-weight: 600;
@@ -206,6 +226,11 @@
   cursor: pointer;
   list-style: none;
   user-select: none;
+}
+
+.fi-clusters-disclosure > summary > span {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .fi-clusters-disclosure > summary::-webkit-details-marker {
@@ -218,14 +243,19 @@
 
 .fi-clusters-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
   padding: 4px 13px 13px;
   border-top: 1px solid var(--line);
 }
 
 .fi-cluster-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
 }
 
 .fi-cluster-section-head {
@@ -240,7 +270,9 @@
 
 .fi-cluster-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -248,7 +280,11 @@
 
 .fi-cluster-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 9px 11px;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -377,6 +413,8 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 11.5px;
   color: var(--accent);
 }
@@ -384,29 +422,41 @@
 .fi-merged-tag {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  min-width: 0;
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
   font-size: 11px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .fi-cluster-rationale {
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   color: var(--muted);
+  overflow-wrap: break-word;
 }
 
 /* Stage 2: Interactive Clarification Questions */
 .fi-questions-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .fi-questions-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--ink);
@@ -420,7 +470,11 @@
 
 .fi-question-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 11px;
@@ -429,13 +483,17 @@
 
 .fi-question-head {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
+  min-width: 0;
 }
 
 .fi-question-head strong {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--ink);
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .fi-question-head p {
@@ -443,40 +501,57 @@
   font-size: 12.5px;
   color: var(--muted);
   line-height: 1.5;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .fi-question-examples {
   display: flex;
   flex-wrap: wrap;
+  align-items: flex-start;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .fi-example-chip {
-  display: inline-flex;
-  align-items: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
-  padding: 2px 8px;
+  box-sizing: border-box;
+  padding: 3px 8px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--paper);
   font-size: 11.5px;
+  line-height: 1.45;
   font-family: var(--font-mono, ui-monospace, monospace);
   color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .fi-question-options {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .fi-option-btn {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   align-content: start;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 10px 12px;
   border: 1px solid var(--control-border);
   border-radius: 10px;
@@ -498,15 +573,19 @@
 
 .fi-option-label-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
 .fi-option-label {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink);
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .fi-option-btn[aria-pressed="true"] .fi-option-label {
@@ -522,6 +601,7 @@
   color: var(--positive);
   font-size: 10.5px;
   font-weight: 650;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -529,6 +609,9 @@
   font-size: 12px;
   line-height: 1.45;
   color: var(--muted);
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 /* Primary CTA footer */
@@ -538,6 +621,8 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   padding-top: 6px;
   border-top: 1px solid var(--line);
 }
@@ -545,6 +630,8 @@
 .fi-actions-footer-note {
   font-size: 12px;
   color: var(--muted);
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .fi-actions-footer-btns {
@@ -552,10 +639,14 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
 /* Stage 3: Completion & Live Parse Progress */
 .fi-complete-summary {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 11px 14px;
   border: 1px solid color-mix(in srgb, var(--positive) 28%, var(--line));
   border-radius: 10px;
@@ -564,11 +655,15 @@
   font-weight: 550;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
+  overflow-wrap: break-word;
 }
 
 .fi-hierarchy-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -576,7 +671,11 @@
 
 .fi-hierarchy-item {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 9px 12px;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -589,17 +688,24 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .fi-hierarchy-children {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .fi-batch-progress {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 10px 13px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -610,7 +716,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
@@ -673,6 +781,7 @@
 
 .audio-attr-banner-copy {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   min-width: 0;
 }
@@ -703,7 +812,13 @@
 
 .audio-attr-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 15px 17px;
   border: 1px solid color-mix(in srgb, var(--accent-fill) 24%, var(--line));
   border-radius: 14px;
@@ -752,12 +867,19 @@
 
 .audio-attr-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .audio-attr-item {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 11px;
@@ -788,6 +910,8 @@
 
 .audio-attr-excerpt {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   padding: 8px 11px;
   border-left: 3px solid var(--accent);
   border-radius: 0 8px 8px 0;
@@ -795,18 +919,23 @@
   font-size: 13px;
   line-height: 1.6;
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 
 .audio-attr-options {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .audio-attr-opt-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
   padding: 7px 12px;
   border: 1px solid var(--control-border);
   border-radius: 9px;

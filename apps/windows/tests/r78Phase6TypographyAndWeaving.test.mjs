@@ -543,3 +543,54 @@ test('R78-T6: weave-cockpit.css & graph-flagship.css enforce :focus-visible, red
   assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1520), false);
   assert.equal(weaveHelpersMod.shouldMutuallyExcludeGraphDrawers(1600), false);
 });
+
+// ---------------------------------------------------------------------------
+// R78-T7: Folder Organize Card & Chat Embedded Cards Zero Horizontal Blowout
+// ---------------------------------------------------------------------------
+test('R78-T7: FolderOrganizeCard and Chat embedded cards enforce minmax(0, 1fr) grid containment and wrapping chips', () => {
+  const folderCss = fs.readFileSync(path.resolve(root, 'src/features/import/folder-import.css'), 'utf8');
+  for (const sel of [
+    '.fi-card',
+    '.fi-questions-section',
+    '.fi-question-card',
+    '.fi-option-btn',
+    '.fi-clusters-body',
+    '.fi-cluster-row',
+    '.audio-attr-card',
+    '.audio-attr-item',
+  ]) {
+    const escaped = sel.replace('.', '\\.');
+    const re = new RegExp(`${escaped}\\s*\\{[^}]*grid-template-columns:\\s*minmax\\(0,\\s*1fr\\)`, 's');
+    assert.ok(re.test(folderCss), `${sel} MUST declare grid-template-columns: minmax(0, 1fr) to prevent CSS Grid min-content horizontal blowout`);
+  }
+
+  // .fi-example-chip must wrap long Windows paths and parenthetical dir lists instead of nowrap blowout
+  const exampleChipMatch = folderCss.match(/\.fi-example-chip\s*\{([^}]*)\}/s);
+  assert.ok(exampleChipMatch, '.fi-example-chip rule must exist');
+  const chipBody = exampleChipMatch[1];
+  assert.ok(chipBody.includes('white-space: normal;'), '.fi-example-chip must wrap (white-space: normal)');
+  assert.ok(chipBody.includes('overflow-wrap: anywhere;'), '.fi-example-chip must break long Windows paths cleanly');
+  assert.ok(chipBody.includes('max-width: 100%;'), '.fi-example-chip must clamp max-width: 100%');
+  assert.ok(!chipBody.includes('white-space: nowrap'), '.fi-example-chip must NOT use white-space: nowrap');
+
+  // Strategy option grid must use min(..., 100%) so 3-option cards never clip at narrow viewports
+  assert.ok(
+    /\.fi-question-options\s*\{[^}]*minmax\(min\(\d+px,\s*100%\),\s*1fr\)/s.test(folderCss),
+    '.fi-question-options must use minmax(min(..., 100%), 1fr) for responsive multi-column reflow',
+  );
+
+  // Chat embedded wrappers must preserve strict min-width: 0 / max-width: 100% containment
+  const chatCss = fs.readFileSync(path.resolve(root, 'src/features/chat/chat.css'), 'utf8');
+  assert.ok(/\.chat-message\s*\{[^}]*min-width:\s*0/s.test(chatCss), '.chat-message must enforce min-width: 0');
+  assert.ok(/\.chat-ai-body\s*\{[^}]*max-width:\s*100%/s.test(chatCss), '.chat-ai-body must enforce max-width: 100%');
+
+  const chatFlagshipCss = fs.readFileSync(path.resolve(root, 'src/features/chat/chat-flagship.css'), 'utf8');
+  assert.ok(
+    /\.chat-graph-context-card\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s.test(chatFlagshipCss),
+    '.chat-graph-context-card must enforce minmax(0, 1fr)',
+  );
+  assert.ok(
+    /\.chat-interactive-card\s*\{[^}]*max-width:\s*100%/s.test(chatFlagshipCss),
+    '.chat-interactive-card must enforce max-width: 100%',
+  );
+});

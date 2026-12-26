@@ -1,5 +1,9 @@
 .workspace-result {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 14px 16px;
   background: var(--paper);
   border: 1px solid var(--border-subtle, var(--line));

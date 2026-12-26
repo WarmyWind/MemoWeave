@@ -14,13 +14,13 @@
 .work-analysis-result ul{padding-left:22px}
 .work-analysis-result li{margin:12px 0}
 .work-analysis-result li p{margin:6px 0}
-.batch-imports{margin-top:0;display:grid;gap:12px}
+.batch-imports{margin-top:0;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0;max-width:100%}
 .import-unified-head{align-items:flex-start;flex-wrap:wrap;margin-bottom:2px}
 .import-unified-actions{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0}
 .import-unified-actions button{white-space:nowrap}
 .batch-preview{padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
 .batch-preview details{max-height:18rem;overflow:auto;margin:8px 0}
-.batch-list{display:grid;gap:6px;margin-top:4px}
+.batch-list{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;margin-top:4px;min-width:0;max-width:100%}
 .batch-list h4{margin:0 0 2px;font-size:13px;font-weight:500;color:var(--muted)}
 .batch-overview{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);font-size:12.5px}
 .batch-overview-stats{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--muted);font-size:12px}
@@ -28,7 +28,7 @@
 .batch-stat-failed{padding:1px 7px;border-radius:999px;background:var(--warning-surface);color:var(--warning);font-weight:500}
 .batch-detail{padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
 .batch-detail-list{margin:12px 0 0;padding-left:20px;list-style-type:decimal}
-.batch-item-row{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere;display:grid;gap:6px}
+.batch-item-row{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0;max-width:100%}
 .batch-item-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
 .batch-item-name{font-size:13.5px;font-weight:500;color:var(--ink);min-width:0}
 .batch-item-status-group{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px}
