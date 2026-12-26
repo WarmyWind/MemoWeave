@@ -816,3 +816,222 @@ fn p1_anti_hallucination_rejects_invented_source_refs_and_empty_stage2_quotes() 
     assert_eq!(s4.len(), 1);
     assert_eq!(s4[0].title, "真实 source 引用应放行");
 }
+
+#[test]
+fn unlimited_token_budget_zero_persists_and_runs_past_150k_without_pausing() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    for idx in 1..=10 {
+        ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "note".into(),
+                    title: format!("不设上限压测条目 #{idx}"),
+                    body: format!("第 {idx} 项全量深度梳理测试正文，用于触发多批次 Stage 1 调用。").repeat(12),
+                    occurred_date: today.clone(),
+                    occurred_time: "10:15".into(),
+                    tags: vec![],
+                    project_id: None,
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    let hook: WeaveLlmHook = Arc::new(|prompt, _| {
+        let text = if prompt.contains("只读结构化提炼阶段") {
+            r#"{"entities":[],"claims":[],"relations":[]}"#
+        } else {
+            r#"{"relations":[],"workstreams":[],"insights":[]}"#
+        };
+        Ok(MeteredCompletion {
+            text: text.into(),
+            input_tokens: 70_000,
+            output_tokens: 30_000,
+            model_id: "mock-unlimited".into(),
+            provider_id: "builtin_pi".into(),
+            latency_ms: 8,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("内置模型 · mock-unlimited".into(), false)));
+
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("all".into()),
+            confirmed_token_estimate: Some(25_000),
+            max_token_budget: Some(0),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!("expected KbWeaveStatus");
+    };
+    assert_eq!(
+        started.max_token_budget, 0,
+        "Some(0) MUST persist max_token_budget=0 (unlimited), never default to 150,000"
+    );
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!("expected completed status");
+    };
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.stage, "done");
+    assert_eq!(done.max_token_budget, 0);
+    assert!(done.pause_reason.is_none());
+    assert_eq!(done.completed_items, done.total_items);
+    let total_tokens = done.tokens_in.saturating_add(done.tokens_out);
+    assert!(
+        total_tokens > 150_000,
+        "unlimited run must cleanly surpass 150,000 tokens without pausing; got {total_tokens}"
+    );
+}
+
+#[test]
+fn resume_paused_150k_run_with_zero_budget_clears_cap_and_completes_past_150k() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    for idx in 1..=10 {
+        ask(
+            &root,
+            DesktopAction::KbCreateTimelineEntry {
+                input: KbCreateTimelineEntryInput {
+                    entry_type: "note".into(),
+                    title: format!("限额续跑切不限额度条目 #{idx}"),
+                    body: format!("第 {idx} 项测试记录，用于验证触发 15 万上限后切为 0 不设上限继续跑完。").repeat(12),
+                    occurred_date: today.clone(),
+                    occurred_time: "11:20".into(),
+                    tags: vec![],
+                    project_id: None,
+                    person_ids: vec![],
+                    todo_status: None,
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    let stage1_calls = Arc::new(AtomicUsize::new(0));
+    let s1 = stage1_calls.clone();
+    let hook: WeaveLlmHook = Arc::new(move |prompt, _| {
+        if prompt.contains("只读结构化提炼阶段") {
+            s1.fetch_add(1, Ordering::SeqCst);
+            return Ok(MeteredCompletion {
+                text: r#"{"entities":[],"claims":[],"relations":[]}"#.into(),
+                input_tokens: 100_000,
+                output_tokens: 60_000,
+                model_id: "mock-resume-unlimited".into(),
+                provider_id: "builtin_pi".into(),
+                latency_ms: 8,
+                usage_estimated: false,
+            });
+        }
+        Ok(MeteredCompletion {
+            text: r#"{"relations":[],"workstreams":[],"insights":[]}"#.into(),
+            input_tokens: 30_000,
+            output_tokens: 15_000,
+            model_id: "mock-resume-unlimited".into(),
+            provider_id: "builtin_pi".into(),
+            latency_ms: 8,
+            usage_estimated: false,
+        })
+    });
+    root.kb_weave_ref().set_test_llm_hook(
+        Some(hook),
+        Some(("内置模型 · mock-resume-unlimited".into(), false)),
+    );
+
+    // Start with default 150,000 cap -> batch 1 consumes 160,000 tokens and pauses cleanly
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("all".into()),
+            confirmed_token_estimate: Some(25_000),
+            max_token_budget: None,
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(started.max_token_budget, DEFAULT_WEAVE_TOKEN_BUDGET);
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(paused) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id.clone()),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.pause_reason.as_deref(), Some("token_budget_reached"));
+    assert_eq!(paused.max_token_budget, DEFAULT_WEAVE_TOKEN_BUDGET);
+    assert_eq!(stage1_calls.load(Ordering::SeqCst), 1);
+
+    // Resuming WITHOUT raising cap (None still keeps 150k <= 160k spent) must fail cleanly with actionable error
+    let already_reached = ask(
+        &root,
+        DesktopAction::KbResumeWeaveRun {
+            run_id: started.run_id.clone(),
+            max_token_budget: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(already_reached.code, "weave_budget_already_reached");
+
+    // Resume with `Some(0)` -> clears the old 150,000 cap, skips batch 1 cache, and completes past 300k tokens!
+    let DesktopView::KbWeaveStatus { run: Some(resumed) } = ask(
+        &root,
+        DesktopAction::KbResumeWeaveRun {
+            run_id: started.run_id.clone(),
+            max_token_budget: Some(0),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(
+        resumed.max_token_budget, 0,
+        "resuming with Some(0) MUST clear the old 150,000 cap"
+    );
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.stage, "done");
+    assert_eq!(done.max_token_budget, 0);
+    assert!(done.pause_reason.is_none());
+    assert_eq!(done.completed_items, done.total_items);
+    assert_eq!(
+        stage1_calls.load(Ordering::SeqCst),
+        2,
+        "batch 1 cached items must NOT be re-billed on resume"
+    );
+    assert!(
+        done.tokens_in.saturating_add(done.tokens_out) > 300_000,
+        "resumed unlimited run must cleanly exceed 300,000 total tokens"
+    );
+}

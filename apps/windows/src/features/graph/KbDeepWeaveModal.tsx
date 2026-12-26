@@ -24,11 +24,16 @@ import {
   type KbWeaveScope,
 } from '../../bridge';
 import {
+  buildResumeWeaveRunPayload,
+  buildStartWeaveRunPayload,
   computeWeaveProgressPercent,
   formatDurationEstimate,
   formatTokenCount,
+  formatWeaveBudgetCap,
+  formatWeavePauseReason,
   formatWeaveStageLabel,
   isWeaveIpcUnavailableError,
+  pickPausedResumeBudget,
   pickSuggestedTokenBudget,
   resolveWeaveStageIndex,
   WEAVE_BUDGET_PRESETS,
@@ -65,7 +70,9 @@ export function KbDeepWeaveModal({
   const [estimateError, setEstimateError] = useState('');
   const [unsupportedBackend, setUnsupportedBackend] = useState(false);
   const [budgetTokens, setBudgetTokens] = useState<number>(() =>
-    pickSuggestedTokenBudget(initialEstimate),
+    activeRun?.status === 'paused'
+      ? pickPausedResumeBudget(activeRun)
+      : pickSuggestedTokenBudget(initialEstimate),
   );
   const [actionBusy, setActionBusy] = useState(false);
   const estGenRef = useRef(0);
@@ -88,6 +95,11 @@ export function KbDeepWeaveModal({
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [open]);
+
+  useEffect(() => {
+    if (!open || activeRun?.status !== 'paused') return;
+    setBudgetTokens(pickPausedResumeBudget(activeRun));
+  }, [open, activeRun?.run_id, activeRun?.status, activeRun?.max_token_budget, activeRun?.pause_reason]);
 
   useEffect(() => {
     if (!open || isRunningOrPaused) return;
@@ -127,11 +139,13 @@ export function KbDeepWeaveModal({
     setActionBusy(true);
     setEstimateError('');
     try {
-      const next = await kbStartWeaveRun({
-        scope,
-        confirmed_token_estimate: estimate.estimated_total_tokens,
-        max_token_budget: budgetTokens > 0 ? budgetTokens : null,
-      });
+      const next = await kbStartWeaveRun(
+        buildStartWeaveRunPayload({
+          scope,
+          estimatedTotalTokens: estimate.estimated_total_tokens,
+          budgetTokens,
+        }),
+      );
       onRunUpdated(next);
       toast.success('已启动 AI 深度梳理，可随时关闭窗口转入后台运行');
     } catch (err) {
@@ -159,10 +173,9 @@ export function KbDeepWeaveModal({
     if (!activeRun || actionBusy) return;
     setActionBusy(true);
     try {
-      const next = await kbResumeWeaveRun({
-        run_id: activeRun.run_id,
-        max_token_budget: budgetTokens > 0 ? budgetTokens : null,
-      });
+      const next = await kbResumeWeaveRun(
+        buildResumeWeaveRunPayload(activeRun.run_id, budgetTokens),
+      );
       onRunUpdated(next);
       toast.success('已从上次断点继续深度梳理');
     } catch (err) {
@@ -256,9 +269,8 @@ export function KbDeepWeaveModal({
                   <span>
                     条目进度 <strong>{activeRun.completed_items}/{Math.max(activeRun.total_items, activeRun.completed_items)}</strong>（{progressPct}%）
                   </span>
-                  <span>
-                    已消耗 <strong>{formatTokenCount(liveTokens)}</strong> Token
-                    {activeRun.max_token_budget > 0 ? ` / 上限 ${formatTokenCount(activeRun.max_token_budget)}` : ''}
+                  <span data-testid="weave-live-token-readout">
+                    已消耗 <strong>{formatTokenCount(liveTokens)}</strong> Token · {formatWeaveBudgetCap(activeRun.max_token_budget)}
                   </span>
                   <span>
                     新发现 <strong>{activeRun.workstreams_upserted}</strong> 脉络 · <strong>{activeRun.edges_upserted}</strong> 关联 · <strong>{activeRun.insights_created}</strong> 洞察
@@ -266,9 +278,32 @@ export function KbDeepWeaveModal({
                 </div>
 
                 {activeRun.pause_reason && (
-                  <div className="weave-token-warning" role="status">
+                  <div className="weave-token-warning" role="status" data-testid="weave-pause-reason">
                     <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
-                    <p>{activeRun.pause_reason}</p>
+                    <p>{formatWeavePauseReason(activeRun.pause_reason)}</p>
+                  </div>
+                )}
+
+                {activeRun.status === 'paused' && (
+                  <div className="weave-budget-row" data-testid="weave-paused-budget-selector">
+                    <span className="weave-section-label" style={{ marginBottom: 0 }}>
+                      继续梳理的 Token 预算上限
+                    </span>
+                    <div className="weave-budget-pills" role="group" aria-label="继续梳理的 Token 预算上限">
+                      {WEAVE_BUDGET_PRESETS.map(preset => (
+                        <button
+                          key={preset.tokens}
+                          type="button"
+                          className="weave-budget-pill"
+                          data-testid={`weave-paused-budget-${preset.tokens}`}
+                          aria-pressed={budgetTokens === preset.tokens}
+                          disabled={actionBusy}
+                          onClick={() => setBudgetTokens(preset.tokens)}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -299,7 +334,7 @@ export function KbDeepWeaveModal({
                 <div className="weave-token-warning" role="status">
                   <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" />
                   <p>
-                    <strong>当前后台版本暂未启用深度织网引擎</strong>：您可先使用「本地快速体检」整理重复节点与归档建议。
+                    <strong>当前后台版本暂未启用深度织网引擎</strong>：您可先使用「0 Token 本地去重」整理重复节点与归档建议。
                   </p>
                 </div>
               ) : estimating ? (
@@ -376,7 +411,7 @@ export function KbDeepWeaveModal({
                     <div className="weave-token-warning" role="status" data-testid="weave-no-llm-notice">
                       <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" />
                       <p>
-                        <strong>当前尚未配置可用的大模型</strong>：请先前往模型设置完成连接，或先使用零消耗「本地快速体检」进行基础整理。
+                        <strong>当前尚未配置可用的大模型</strong>：请先前往模型设置完成连接，或先使用零消耗「0 Token 本地去重」进行基础整理。
                       </p>
                     </div>
                   ) : (
@@ -421,29 +456,37 @@ export function KbDeepWeaveModal({
                 <span>停止梳理</span>
               </button>
               {activeRun.status === 'paused' ? (
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={actionBusy}
-                  onClick={() => void handleResume()}
-                >
-                  <Play size={13} strokeWidth={2} aria-hidden="true" />
-                  <span>从断点继续</span>
-                </button>
+                <>
+                  <button type="button" className="btn-secondary" onClick={onClose}>
+                    稍后处理
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    data-testid="weave-resume-btn"
+                    disabled={actionBusy}
+                    onClick={() => void handleResume()}
+                  >
+                    <Play size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>继续梳理</span>
+                  </button>
+                </>
               ) : (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={actionBusy}
-                  onClick={() => void handlePauseOrCancel(false)}
-                >
-                  <Pause size={13} strokeWidth={2} aria-hidden="true" />
-                  <span>暂停</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={actionBusy}
+                    onClick={() => void handlePauseOrCancel(false)}
+                  >
+                    <Pause size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>暂停</span>
+                  </button>
+                  <button type="button" className="btn-primary" onClick={onClose}>
+                    转入后台运行
+                  </button>
+                </>
               )}
-              <button type="button" className="btn-primary" onClick={onClose}>
-                转入后台运行
-              </button>
             </>
           ) : (
             <>
@@ -451,12 +494,13 @@ export function KbDeepWeaveModal({
                 <button
                   type="button"
                   className="btn-ghost"
+                  data-testid="weave-local-dedup-fallback-btn"
                   onClick={() => {
                     onClose();
                     onOpenLocalCurate();
                   }}
                 >
-                  仅做本地快速体检
+                  0 Token 本地去重
                 </button>
               )}
               {onOpenInsights && activeRun?.status === 'completed' && (

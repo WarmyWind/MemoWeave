@@ -2154,7 +2154,7 @@ pub(crate) fn kb_domain_tools() -> Vec<ToolSpec> {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000000,
-                        "description": "Optional hard token ceiling for start_deep_weave or resume_deep_weave."
+                        "description": "Optional hard token ceiling for start_deep_weave or resume_deep_weave. Pass 0 for unlimited (no cap); omit to default to 150000 on start or keep existing ceiling on resume."
                     },
                     "engine_override": {
                         "type": "string",

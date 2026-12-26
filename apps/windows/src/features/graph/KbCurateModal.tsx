@@ -181,9 +181,9 @@ export function KbCurateModal({
 
   const modalContent = (
     <div className="kb-modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) closeModal(); }}>
-      <div className="kb-modal is-wide" role="dialog" aria-modal="true" aria-label="知识图谱智能梳理">
+      <div className="kb-modal is-wide" role="dialog" aria-modal="true" aria-label="重复节点与本地去重">
         <div className="kb-modal-head">
-          <h2><Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />知识图谱智能梳理</h2>
+          <h2><Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />重复节点与本地去重</h2>
           <button type="button" className="kb-modal-close" aria-label="关闭弹窗" onClick={closeModal}>×</button>
         </div>
 

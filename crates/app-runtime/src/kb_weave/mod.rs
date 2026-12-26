@@ -54,6 +54,7 @@ pub(crate) const PAUSE_REASON_EXIT_RESTART: u8 = 3;
 
 pub(crate) const WEAVE_SCHEMA_VERSION: i32 = 1;
 pub(crate) const DEFAULT_WEAVE_TOKEN_BUDGET: u64 = 150_000;
+pub(crate) const MAX_FINITE_WEAVE_TOKEN_BUDGET: u64 = 10_000_000;
 pub(crate) const HIGH_COST_WARNING_THRESHOLD: u64 = 20_000;
 pub(crate) const TIER1_DAILY_SOFT_CAP_TOKENS: u64 = 50_000;
 
@@ -603,6 +604,12 @@ impl DesktopRoot {
                 "请先开启本机工作记忆后再启动 AI 深度梳理。",
             ));
         }
+        if max_token_budget.is_some_and(|b| b > MAX_FINITE_WEAVE_TOKEN_BUDGET) {
+            return Err(error(
+                "invalid_request",
+                "单次深度梳理 Token 上限不可超过 10,000,000。",
+            ));
+        }
         let norm_scope = estimator::normalize_scope(scope);
         let backend = estimator::detect_active_weave_backend(self, engine_override);
         if !backend.llm_ready {
@@ -643,7 +650,13 @@ impl DesktopRoot {
 
         let ts = now_ms();
         let run_id = format!("weave-{}", RunId::new());
-        let budget = max_token_budget.unwrap_or(DEFAULT_WEAVE_TOKEN_BUDGET);
+        // `Some(0)` explicitly means unlimited (`0`, no hard token cap);
+        // `Some(n)` enforces a hard ceiling of `n`; `None` (omitted) falls back to the safe default.
+        let budget = match max_token_budget {
+            Some(0) => 0,
+            Some(n) => n,
+            None => DEFAULT_WEAVE_TOKEN_BUDGET,
+        };
         let scope_json = serde_json::json!({
             "scope": norm_scope,
             "engine_override": engine_override.map(str::trim).filter(|s| !s.is_empty()),
@@ -736,6 +749,12 @@ impl DesktopRoot {
                 "请先开启本机工作记忆后再恢复 AI 深度梳理。",
             ));
         }
+        if max_token_budget.is_some_and(|b| b > MAX_FINITE_WEAVE_TOKEN_BUDGET) {
+            return Err(error(
+                "invalid_request",
+                "单次深度梳理 Token 上限不可超过 10,000,000。",
+            ));
+        }
         let mut run = self
             .kb_store_ref()
             .get_weave_run(run_id.trim())?
@@ -780,8 +799,19 @@ impl DesktopRoot {
             let _ = h.join();
         }
 
+        // `Some(0)` explicitly clears any previous finite cap so the resumed run is unlimited.
         if let Some(new_budget) = max_token_budget {
             run.max_token_budget = new_budget;
+        }
+        let spent_tokens = run.tokens_in.saturating_add(run.tokens_out);
+        if run.max_token_budget > 0 && spent_tokens >= run.max_token_budget {
+            return Err(error(
+                "weave_budget_already_reached",
+                &format!(
+                    "当前任务已消耗 {spent_tokens} Tokens，已达到所设上限 {} Tokens；请调高上限或切换为「不设上限」后再继续。",
+                    run.max_token_budget
+                ),
+            ));
         }
         run.status = "running".into();
         run.pause_reason = None;

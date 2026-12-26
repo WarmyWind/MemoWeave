@@ -98,6 +98,17 @@
   border-color: var(--focus) !important;
   color: var(--accent);
 }
+.graph-kb-btn.is-accent {
+  background: color-mix(in srgb, var(--accent-soft) 74%, var(--paper)) !important;
+  border-color: color-mix(in srgb, var(--accent-fill) 36%, var(--control-border)) !important;
+  color: var(--accent) !important;
+  font-weight: 600;
+}
+.graph-kb-btn.is-accent:not(:disabled):hover {
+  background: var(--accent-soft) !important;
+  border-color: var(--accent-fill) !important;
+  color: var(--accent) !important;
+}
 .graph-kb-btn.is-primary {
   background: var(--accent-fill) !important;
   border-color: var(--accent-fill) !important;
@@ -715,7 +726,9 @@
   gap: 2px;
 }
 .graph-overflow-popover {
-  width: 188px;
+  min-width: 220px;
+  width: max-content;
+  max-width: 280px;
   padding: 5px;
   display: flex;
   flex-direction: column;
@@ -741,6 +754,9 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.graph-overflow-item .graph-kb-badge-dot {
+  flex: 0 0 auto;
 }
 .graph-overflow-item kbd {
   font-family: var(--font-mono, monospace);

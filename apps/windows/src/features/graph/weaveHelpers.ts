@@ -72,6 +72,87 @@ export function pickSuggestedTokenBudget(estimate?: KbWeaveCostEstimate | null):
   return 0;
 }
 
+/**
+ * Normalize a weave token budget into a non-negative integer where `0` explicitly
+ * represents "unlimited" (不设上限). Never collapses `0` to `null` or `undefined`.
+ */
+export function normalizeWeaveTokenBudget(tokens?: number | null): number {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return 0;
+  return Math.round(tokens);
+}
+
+export function buildStartWeaveRunPayload(params: {
+  scope: KbWeaveScope;
+  estimatedTotalTokens: number;
+  budgetTokens: number;
+}): {
+  scope: KbWeaveScope;
+  confirmed_token_estimate: number;
+  max_token_budget: number;
+} {
+  return {
+    scope: params.scope,
+    confirmed_token_estimate: Math.max(0, Math.round(params.estimatedTotalTokens || 0)),
+    max_token_budget: normalizeWeaveTokenBudget(params.budgetTokens),
+  };
+}
+
+export function buildResumeWeaveRunPayload(
+  runId: string,
+  budgetTokens: number,
+): {
+  run_id: string;
+  max_token_budget: number;
+} {
+  return {
+    run_id: runId,
+    max_token_budget: normalizeWeaveTokenBudget(budgetTokens),
+  };
+}
+
+export function formatWeaveBudgetCap(maxTokenBudget?: number | null): string {
+  const budget = normalizeWeaveTokenBudget(maxTokenBudget);
+  return budget > 0 ? `上限 ${formatTokenCount(budget)}` : '不限额度';
+}
+
+export function formatWeavePauseReason(reason?: string | null): string {
+  const trimmed = (reason || '').trim();
+  if (!trimmed) return '任务已在当前断点安全暂停，可调整预算上限后继续梳理。';
+  switch (trimmed.toLowerCase()) {
+    case 'token_budget_reached':
+      return '已达到本次 Token 预算上限，任务已在当前断点安全暂停。可在下方切换为「不设上限」或调高预算上限后继续梳理。';
+    case 'user_paused':
+      return '已手动暂停本次深度梳理，已完成进度与产出已安全保留，可随时继续。';
+    case 'interrupted_restart':
+      return '上次深度梳理因应用重启中断，断点已自动保存，可从断点继续。';
+    case 'emergency_stop':
+      return '已响应紧急停止指令暂停本次深度梳理，解除后可从断点继续。';
+    default:
+      return trimmed;
+  }
+}
+
+/**
+ * Pick a sensible default budget preset when resuming a paused weave run.
+ * - For `token_budget_reached`, steps up to the next higher preset above both
+ *   consumed tokens and the previous cap (or `0` = 不设上限 if >= 30 万).
+ * - Otherwise preserves the run's existing budget (`0` stays `0` = 不设上限).
+ */
+export function pickPausedResumeBudget(run?: KbWeaveRunStatusView | null): number {
+  if (!run) return 0;
+  const currentCap = normalizeWeaveTokenBudget(run.max_token_budget);
+  const used = Math.max(0, (run.tokens_in ?? 0) + (run.tokens_out ?? 0));
+  const isBudgetPause = (run.pause_reason || '').trim().toLowerCase() === 'token_budget_reached';
+  if (!isBudgetPause) return currentCap;
+  const floor = Math.max(currentCap, used);
+  for (const preset of WEAVE_BUDGET_PRESETS) {
+    if (preset.tokens > 0 && preset.tokens > floor) {
+      return preset.tokens;
+    }
+  }
+  return 0;
+}
+
 export function formatWeaveStageLabel(stage?: string | null): string {
   switch ((stage || '').toLowerCase()) {
     case 'distill':

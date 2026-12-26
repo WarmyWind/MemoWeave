@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   FolderPlus,
+  Layers,
   LayoutGrid,
   MoreHorizontal,
   Plus,
@@ -1540,14 +1541,16 @@ export function MemoryGraphPane({
         <div className="graph-tools">
           {connected && !isPeople && (
             <>
-              <button type="button" className="graph-kb-btn" data-testid="graph-curate-btn" onClick={() => setCurateOpen(true)}>
-                <Sparkles size={13} strokeWidth={1.9} aria-hidden="true" />
-                <span className="graph-btn-label-full">智能梳理</span>
-                {curateBadgeCount > 0 && (
-                  <span className="graph-kb-badge-dot" title={curateBadgeTitle}>
-                    {curateBadgeCount}
-                  </span>
-                )}
+              <button
+                type="button"
+                className="graph-kb-btn is-accent"
+                data-testid="graph-deep-weave-btn"
+                aria-label="AI 深度梳理"
+                title="启动大模型跨文档深度梳理，发现隐性依赖、工作脉络与优先行动建议"
+                onClick={() => setDeepWeaveOpen(true)}
+              >
+                <Sparkles size={13} strokeWidth={2} aria-hidden="true" />
+                <span className="graph-btn-label-full">AI 深度梳理</span>
               </button>
               <button type="button" className="graph-kb-btn is-primary" onClick={() => setCreateOpen(true)}>
                 <Plus size={13} strokeWidth={2.2} aria-hidden="true" /><span>新建</span>
@@ -1566,13 +1569,28 @@ export function MemoryGraphPane({
                     className="graph-kb-btn graph-icon-btn"
                     data-testid="graph-overflow-btn"
                     aria-label="更多操作"
-                    title="导出、撤销、重做与位置重置"
+                    title="重复节点与本地去重、导出、撤销与重置"
                     aria-expanded={moreMenuOpen}
                   >
                     <MoreHorizontal size={15} strokeWidth={1.9} aria-hidden="true" />
                   </button>
                 }
               >
+                <button
+                  type="button"
+                  className="graph-overflow-item"
+                  data-testid="graph-local-dedup-btn"
+                  onClick={() => { setMoreMenuOpen(false); setCurateOpen(true); }}
+                >
+                  <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
+                  <span>重复节点与本地去重</span>
+                  {curateBadgeCount > 0 && (
+                    <span className="graph-kb-badge-dot" title={curateBadgeTitle}>
+                      {curateBadgeCount}
+                    </span>
+                  )}
+                </button>
+                <div className="graph-overflow-sep" role="separator" />
                 <button
                   type="button"
                   className="graph-overflow-item"
@@ -1651,16 +1669,6 @@ export function MemoryGraphPane({
             })}
           </div>
           <div className="graph-quick-bar-right">
-            <button
-              type="button"
-              className="graph-cockpit-toggle-btn"
-              data-testid="graph-deep-weave-btn"
-              title="启动大模型跨文档深度梳理，发现隐性依赖、工作脉络与优先行动建议"
-              onClick={() => setDeepWeaveOpen(true)}
-            >
-              <Sparkles size={12.5} strokeWidth={2} aria-hidden="true" />
-              <span>AI 深度梳理</span>
-            </button>
             <button
               type="button"
               className="graph-cockpit-toggle-btn"
@@ -1784,7 +1792,7 @@ export function MemoryGraphPane({
           <div className="graph-empty-card">
             <div className="graph-empty-icon" aria-hidden="true"><Share2 size={24} strokeWidth={1.6} /></div>
             <h2>开启工作记忆后，构建个人与项目知识图谱</h2>
-            <p className="muted">自动串联项目、人物、关键决策与文档依据，并支持手动整理、智能梳理与归档导出。</p>
+            <p className="muted">自动串联项目、人物、关键决策与文档依据，并支持 AI 深度梳理、手动整理与归档导出。</p>
             {onOpenMemorySettings && (
               <div className="reading-empty-actions">
                 <button type="button" className="btn-primary empty-cta" onClick={onOpenMemorySettings}>前往开启工作记忆</button>

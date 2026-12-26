@@ -209,8 +209,125 @@ test('R78-T3: KbDeepWeaveModal renders transparent token estimate, calm high-tok
   assert.ok(htmlRunning.includes('data-testid="weave-live-progress-panel"'));
   assert.ok(htmlRunning.includes('17/28'));
   assert.ok(htmlRunning.includes('5 万'));
+  assert.ok(htmlRunning.includes('上限 15 万'));
   assert.ok(htmlRunning.includes('转入后台运行'));
   assertAllButtonsHaveType(htmlRunning, 'KbDeepWeaveModal running');
+
+  // Unlimited budget (max_token_budget === 0) readout & paused budget selector + explicit 0 payloads
+  assert.deepEqual(
+    weaveHelpersMod.buildStartWeaveRunPayload({
+      scope: 'all',
+      estimatedTotalTokens: 210_000,
+      budgetTokens: 0,
+    }),
+    { scope: 'all', confirmed_token_estimate: 210_000, max_token_budget: 0 },
+    'Selecting 不设上限 on start MUST send max_token_budget: 0 (never null)',
+  );
+  assert.deepEqual(
+    weaveHelpersMod.buildResumeWeaveRunPayload('run-42', 0),
+    { run_id: 'run-42', max_token_budget: 0 },
+    'Selecting 不设上限 on resume MUST send max_token_budget: 0 (never null)',
+  );
+  assert.equal(weaveHelpersMod.formatWeaveBudgetCap(0), '不限额度');
+  assert.equal(weaveHelpersMod.formatWeaveBudgetCap(150_000), '上限 15 万');
+  assert.equal(
+    weaveHelpersMod.pickPausedResumeBudget({
+      status: 'paused',
+      pause_reason: 'token_budget_reached',
+      max_token_budget: 150_000,
+      tokens_in: 145_000,
+      tokens_out: 10_000,
+    }),
+    300_000,
+  );
+  assert.equal(
+    weaveHelpersMod.pickPausedResumeBudget({
+      status: 'paused',
+      pause_reason: 'token_budget_reached',
+      max_token_budget: 300_000,
+      tokens_in: 290_000,
+      tokens_out: 20_000,
+    }),
+    0,
+  );
+  assert.equal(
+    weaveHelpersMod.pickPausedResumeBudget({
+      status: 'paused',
+      pause_reason: 'user_paused',
+      max_token_budget: 0,
+      tokens_in: 40_000,
+      tokens_out: 10_000,
+    }),
+    0,
+  );
+
+  const htmlUnlimitedRunning = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: {
+        run_id: 'run-unlimited',
+        mode: 'deep',
+        status: 'running',
+        stage: 'link',
+        backend_label: '内置助手 · claude-sonnet-4',
+        estimated_tokens: 240_000,
+        max_token_budget: 0,
+        tokens_in: 140_000,
+        tokens_out: 25_000,
+        llm_calls: 18,
+        total_items: 40,
+        completed_items: 24,
+        nodes_upserted: 12,
+        edges_upserted: 30,
+        workstreams_upserted: 5,
+        insights_created: 4,
+        started_ms: 1,
+        updated_ms: 2,
+      },
+      onClose: () => {},
+      onRunUpdated: () => {},
+    }),
+  );
+  assert.ok(htmlUnlimitedRunning.includes('不限额度'), 'Unlimited running modal must display 不限额度');
+
+  const htmlPausedBudget = renderToStaticMarkup(
+    createElement(deepWeaveModalMod.KbDeepWeaveModal, {
+      open: true,
+      activeRun: {
+        run_id: 'run-paused',
+        mode: 'deep',
+        status: 'paused',
+        stage: 'distill',
+        pause_reason: 'token_budget_reached',
+        backend_label: '内置助手 · claude-sonnet-4',
+        estimated_tokens: 220_000,
+        max_token_budget: 150_000,
+        tokens_in: 142_000,
+        tokens_out: 9_000,
+        llm_calls: 14,
+        total_items: 40,
+        completed_items: 22,
+        nodes_upserted: 8,
+        edges_upserted: 14,
+        workstreams_upserted: 2,
+        insights_created: 1,
+        started_ms: 1,
+        updated_ms: 2,
+      },
+      onClose: () => {},
+      onRunUpdated: () => {},
+    }),
+  );
+  assert.ok(htmlPausedBudget.includes('data-testid="weave-paused-budget-selector"'));
+  assert.ok(htmlPausedBudget.includes('data-testid="weave-paused-budget-0"'));
+  assert.ok(htmlPausedBudget.includes('不设上限'));
+  assert.ok(htmlPausedBudget.includes('继续梳理'));
+  assert.ok(!htmlPausedBudget.includes('token_budget_reached'), 'Raw pause_reason code must be humanized in Chinese');
+  assertAllButtonsHaveType(htmlPausedBudget, 'KbDeepWeaveModal paused');
+
+  // Fallback button uses 0 Token 本地去重
+  assert.ok(htmlEstimate.includes('0 Token 本地去重'));
+  assert.ok(!htmlEstimate.includes('仅做本地快速体检'));
 });
 
 // ---------------------------------------------------------------------------
@@ -248,6 +365,36 @@ test('R78-T4: KbWeaveProgressDock & WorkstreamInsightsCockpit render grounded ac
   assert.ok(dockHtml.includes('data-testid="weave-progress-dock"'));
   assert.ok(dockHtml.includes('新增 5 条脉络、4 项行动洞察'));
   assertAllButtonsHaveType(dockHtml, 'KbWeaveProgressDock');
+
+  const dockUnlimitedHtml = renderToStaticMarkup(
+    createElement(progressDockMod.KbWeaveProgressDock, {
+      run: {
+        run_id: 'run-unlimited-dock',
+        mode: 'deep',
+        status: 'running',
+        stage: 'workstream',
+        backend_label: 'claude-sonnet-4',
+        estimated_tokens: 260_000,
+        max_token_budget: 0,
+        tokens_in: 140_000,
+        tokens_out: 25_000,
+        llm_calls: 15,
+        total_items: 40,
+        completed_items: 25,
+        nodes_upserted: 8,
+        edges_upserted: 20,
+        workstreams_upserted: 4,
+        insights_created: 2,
+        started_ms: 1,
+        updated_ms: 2,
+      },
+      onRunUpdated: () => {},
+      onOpenModal: () => {},
+      onOpenCockpit: () => {},
+    }),
+  );
+  assert.ok(dockUnlimitedHtml.includes('不限额度'), 'Unlimited running dock must display 不限额度');
+  assertAllButtonsHaveType(dockUnlimitedHtml, 'KbWeaveProgressDock unlimited');
 
   const sampleInsight = {
     id: 'ins-1',
@@ -340,6 +487,25 @@ test('R78-T5: Ctrl+K ranks AI 深度梳理 at #1 and MemoryGraphPane/main wire w
   assert.ok(graphSrc.includes('<KbWeaveProgressDock'));
   assert.ok(graphSrc.includes('<WorkstreamInsightsCockpit'));
   assert.ok(graphSrc.includes('isWeaveIpcUnavailableError'));
+  // Unified single AI 深度梳理 entry in top toolbar; zero 智能梳理 toolbar confusion; secondary local dedup in overflow menu
+  assert.equal(
+    (graphSrc.match(/data-testid="graph-deep-weave-btn"/g) ?? []).length,
+    1,
+    'MemoryGraphPane must render exactly ONE unified graph-deep-weave-btn entry',
+  );
+  assert.ok(!graphSrc.includes('data-testid="graph-curate-btn"'), 'Redundant 智能梳理 toolbar button must be removed');
+  assert.ok(!graphSrc.includes('智能梳理'), 'MemoryGraphPane must not contain ambiguous 智能梳理 copy');
+  assert.ok(graphSrc.includes('data-testid="graph-local-dedup-btn"'), 'Overflow menu must provide 重复节点与本地去重');
+  assert.ok(graphSrc.includes('重复节点与本地去重'));
+
+  const modalSrc = fs.readFileSync(path.resolve(root, 'src/features/graph/KbDeepWeaveModal.tsx'), 'utf8');
+  assert.ok(modalSrc.includes('buildStartWeaveRunPayload'), 'KbDeepWeaveModal must send explicit 0 budget via buildStartWeaveRunPayload');
+  assert.ok(modalSrc.includes('buildResumeWeaveRunPayload'), 'KbDeepWeaveModal must send explicit 0 budget via buildResumeWeaveRunPayload');
+  assert.ok(!modalSrc.includes('budgetTokens > 0 ? budgetTokens : null'), 'KbDeepWeaveModal must never coerce budgetTokens 0 to null');
+
+  const dockSrc = fs.readFileSync(path.resolve(root, 'src/features/graph/KbWeaveProgressDock.tsx'), 'utf8');
+  assert.ok(dockSrc.includes('buildResumeWeaveRunPayload'), 'KbWeaveProgressDock must send explicit 0 budget via buildResumeWeaveRunPayload');
+  assert.ok(!dockSrc.includes('run.max_token_budget > 0 ? run.max_token_budget : null'), 'KbWeaveProgressDock must never coerce max_token_budget 0 to null');
 
   const mainSrc = fs.readFileSync(path.resolve(root, 'src/main.tsx'), 'utf8');
   assert.ok(mainSrc.includes("import './styles/typography.css'"));

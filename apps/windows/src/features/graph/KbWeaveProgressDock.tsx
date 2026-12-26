@@ -7,8 +7,10 @@ import {
   type KbWeaveRunStatusView,
 } from '../../bridge';
 import {
+  buildResumeWeaveRunPayload,
   computeWeaveProgressPercent,
   formatTokenCount,
+  formatWeaveBudgetCap,
   formatWeaveStageLabel,
 } from './weaveHelpers';
 
@@ -60,12 +62,15 @@ export function KbWeaveProgressDock({
 
   async function handleResume() {
     if (!run || busy) return;
+    if ((run.pause_reason || '').trim().toLowerCase() === 'token_budget_reached') {
+      onOpenModal();
+      return;
+    }
     setBusy(true);
     try {
-      const next = await kbResumeWeaveRun({
-        run_id: run.run_id,
-        max_token_budget: run.max_token_budget > 0 ? run.max_token_budget : null,
-      });
+      const next = await kbResumeWeaveRun(
+        buildResumeWeaveRunPayload(run.run_id, run.max_token_budget),
+      );
       onRunUpdated(next);
       toast.success('已从断点继续深度梳理');
     } catch (err) {
@@ -107,8 +112,8 @@ export function KbWeaveProgressDock({
                   style={{ display: 'block', width: `${pct}%` }}
                 />
               </span>
-              <small>
-                {pct}% · 已用 {formatTokenCount(usedTokens)} Token
+              <small data-testid="weave-dock-token-readout">
+                {pct}% · 已用 {formatTokenCount(usedTokens)} Token · {formatWeaveBudgetCap(run.max_token_budget)}
               </small>
             </>
           )}
@@ -153,7 +158,11 @@ export function KbWeaveProgressDock({
                 onClick={() => void handleResume()}
               >
                 <Play size={11.5} strokeWidth={2} aria-hidden="true" />
-                <span>继续</span>
+                <span>
+                  {(run.pause_reason || '').trim().toLowerCase() === 'token_budget_reached'
+                    ? '调整额度继续'
+                    : '继续'}
+                </span>
               </button>
             ) : (
               <button

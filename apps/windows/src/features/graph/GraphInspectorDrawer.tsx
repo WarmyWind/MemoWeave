@@ -320,7 +320,7 @@ export function GraphInspectorDrawer({
           <span className="graph-kind-badge" data-kind={node.kind}>{visual.label}</span>
           {node.archived && <span className="kb-chip is-warn">已归档</span>}
           {node.origin === 'manual' && <span className="kb-chip">手动创建</span>}
-          {node.origin === 'curated' && <span className="kb-chip is-accent">智能梳理</span>}
+          {node.origin === 'curated' && <span className="kb-chip is-accent">本地去重整理</span>}
           {node.origin === 'llm_woven' && <span className="kb-chip is-accent">AI 织网</span>}
         </div>
         <button type="button" aria-label="关闭节点详情" onClick={onClose}><X size={16} strokeWidth={1.8} /></button>
@@ -452,7 +452,9 @@ export function GraphInspectorDrawer({
               <p className="graph-node-note">
                 {node.origin === 'manual'
                   ? '手动创建节点'
-                  : '智能梳理自本机工作资料与历史记录。'}
+                  : node.origin === 'llm_woven'
+                    ? 'AI 深度梳理自本机工作资料与跨文档脉络。'
+                    : '整理自本机工作资料与历史记录。'}
               </p>
             )}
           </>
@@ -574,7 +576,14 @@ export function GraphInspectorDrawer({
                       ) : (
                         <section id={detailsId} className="graph-edge-evidence">
                           <p>{node.label} → {peer.label}</p>
-                          <p>{edge.origin === 'manual' ? '用户手动建立的关系' : '知识库智能梳理关联'} · {relText}</p>
+                          <p>
+                            {edge.origin === 'manual'
+                              ? '用户手动建立的关系'
+                              : edge.origin === 'llm_woven'
+                                ? 'AI 深度梳理关联'
+                                : '知识库自动提取关联'}{' '}
+                            · {relText}
+                          </p>
                           {edge.note && <p>{edge.note}</p>}
                         </section>
                       )

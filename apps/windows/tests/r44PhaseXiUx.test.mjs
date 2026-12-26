@@ -269,7 +269,9 @@ test('D5: Standalone 智能归档 toolbar buttons removed from Timeline & Graph 
 
   assert.ok(!tlSrc.includes('<span>智能归档</span>'), 'Timeline toolbar must not have standalone 智能归档 button');
   assert.ok(!graphSrc.includes('<span>智能归档</span>'), 'Graph toolbar must not have standalone 智能归档 button');
-  assert.ok(graphSrc.includes('智能梳理</span>'), 'Graph toolbar must keep 智能梳理');
+  assert.ok(graphSrc.includes('AI 深度梳理</span>'), 'Graph toolbar must expose unified AI 深度梳理 entry');
+  assert.ok(graphSrc.includes('重复节点与本地去重</span>'), 'Graph overflow menu must preserve 重复节点与本地去重 utility');
+  assert.ok(!graphSrc.includes('data-testid="graph-curate-btn"'), 'Redundant 智能梳理 toolbar button must be removed');
   assert.ok(tlSrc.includes('已归档'), 'Timeline must preserve 已归档 filter tab');
   assert.ok(graphSrc.includes('已归档'), 'Graph must preserve 已归档 filter tab');
 

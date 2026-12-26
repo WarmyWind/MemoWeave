@@ -1456,6 +1456,57 @@ mod tests {
             "max_token_budget": 150000
         }))
         .unwrap();
-        assert!(matches!(ok_weave_act, DesktopAction::KbStartWeaveRun { .. }));
+        assert!(matches!(
+            ok_weave_act,
+            DesktopAction::KbStartWeaveRun {
+                max_token_budget: Some(150000),
+                ..
+            }
+        ));
+
+        let unlimited_start: DesktopAction = serde_json::from_value(serde_json::json!({
+            "kind": "kb_start_weave_run",
+            "scope": "all",
+            "confirmed_token_estimate": 250000,
+            "max_token_budget": 0
+        }))
+        .unwrap();
+        assert!(matches!(
+            unlimited_start,
+            DesktopAction::KbStartWeaveRun {
+                max_token_budget: Some(0),
+                ..
+            }
+        ));
+        let start_pass = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(unlimited_start),
+        )
+        .unwrap_err();
+        assert_eq!(start_pass.code, "core_not_ready");
+
+        let unlimited_resume: DesktopAction = serde_json::from_value(serde_json::json!({
+            "kind": "kb_resume_weave_run",
+            "run_id": "weave-run-001",
+            "max_token_budget": 0
+        }))
+        .unwrap();
+        assert!(matches!(
+            unlimited_resume,
+            DesktopAction::KbResumeWeaveRun {
+                max_token_budget: Some(0),
+                ..
+            }
+        ));
+        let resume_pass = dispatch(
+            &core,
+            "main",
+            "http://tauri.localhost/",
+            &mk_req(unlimited_resume),
+        )
+        .unwrap_err();
+        assert_eq!(resume_pass.code, "core_not_ready");
     }
 }

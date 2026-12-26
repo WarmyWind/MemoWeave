@@ -150,7 +150,7 @@ export function buildInstantActions(ctx: CommandActionContext): CommandActionIte
       label: '启动 AI 深度梳理与脉络洞察',
       description: '由大模型跨文档精读并重构工作脉络、隐性依赖与优先行动建议（含 Token 预估与断点续跑）',
       badge: '第二大脑',
-      keywords: ['深度梳理', '织网', '脉络', '洞察', '重构', '行动建议', 'weave', 'deep', 'insights', 'workstream'],
+      keywords: ['深度梳理', '智能梳理', '织网', '脉络', '洞察', '重构', '行动建议', 'weave', 'deep', 'insights', 'workstream'],
     },
     {
       id: 'open_local_mcp',
