@@ -596,8 +596,15 @@ export function ChatPane({
       return;
     }
     handledExternalFolderNonceRef.current = folderImportTrigger.nonce;
-    if (shouldStartFreshSessionForFolderImport(itemsRef.current.length > 0, folderImportTrigger.startFreshSession)) {
+    const hasExisting = Boolean(
+      itemsRef.current.length > 0 || error || errorCode || input.trim(),
+    );
+    if (shouldStartFreshSessionForFolderImport(hasExisting, folderImportTrigger.startFreshSession)) {
       startNewSession({ silent: true, preserveFolderImport: true });
+    } else if (folderImportTrigger.startFreshSession !== false) {
+      setError('');
+      setErrorCode('');
+      setInput('');
     }
     setLocalFolderTrigger(null);
     setFolderImportActive(true);
@@ -610,8 +617,15 @@ export function ChatPane({
     try {
       const pickedPath = await pickLocalFolder('选择要智能整理的资料文件夹');
       if (!mounted.current || !pickedPath) return;
-      if (shouldStartFreshSessionForFolderImport(itemsRef.current.length > 0, true)) {
+      const hasExisting = Boolean(
+        itemsRef.current.length > 0 || error || errorCode || input.trim(),
+      );
+      if (shouldStartFreshSessionForFolderImport(hasExisting, true)) {
         startNewSession({ silent: true, preserveFolderImport: true });
+      } else {
+        setError('');
+        setErrorCode('');
+        setInput('');
       }
       setFolderImportActive(true);
       setLocalFolderTrigger({ nonce: Date.now(), mode: 'path', path: pickedPath });
@@ -620,7 +634,7 @@ export function ChatPane({
     } finally {
       pickingFolderRef.current = false;
     }
-  }, []);
+  }, [error, errorCode, input]);
 
   useEffect(() => {
     if (!graphChatContext || graphChatContext.nonce === lastGraphContextNonce.current) return;
@@ -1141,7 +1155,7 @@ export function ChatPane({
       {!ready && checking && (
         <InlineAlert tone="info" role="status" message={`正在核对 ${harnessName} 连接与权限，稍候即可对话…`} />
       )}
-      {!ready && !checking && (
+      {!folderImportActive && !ready && !checking && (
         <InlineAlert
           tone="warning"
           role="status"

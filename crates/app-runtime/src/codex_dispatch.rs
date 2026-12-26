@@ -874,7 +874,7 @@ impl CodexTransport {
                 reply.control.code.as_deref(),
                 reply.control.detail.as_deref(),
                 ReadonlyLlmErrorKind::Unavailable,
-                "外部代理当前未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对连接后重试。",
+                "外部代理当前未就绪，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」核对连接后重试。",
             )),
             DriverOutput::Unknown => {
                 if cancel.load(Ordering::Acquire) {
@@ -1318,6 +1318,74 @@ pub fn preparation_dispatcher(
     })
 }
 
+fn has_http_status(lower_text: &str, status: u16) -> bool {
+    let needle = status.to_string();
+    let bytes = lower_text.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = lower_text[start..].find(&needle) {
+        let idx = start + rel;
+        let end = idx + nlen;
+        let left_boundary = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_boundary = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_boundary && right_boundary {
+            if idx > 0 && end < bytes.len() && bytes[idx - 1] == b'[' && bytes[end] == b']' {
+                return true;
+            }
+            let mut prefix_start = idx.saturating_sub(24);
+            while prefix_start < idx && !lower_text.is_char_boundary(prefix_start) {
+                prefix_start += 1;
+            }
+            let prefix = lower_text[prefix_start..idx].trim_end_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ':' | '=' | '(' | '[' | '/' | '-')
+            });
+            let has_http_prefix = [
+                "http",
+                "http/1.0",
+                "http/1.1",
+                "http/2",
+                "http/2.0",
+                "status",
+                "status_code",
+                "statuscode",
+                "code",
+                "error",
+                "err",
+                "returned",
+                "response",
+            ]
+            .iter()
+            .any(|kw| {
+                prefix.ends_with(kw)
+                    && prefix
+                        .len()
+                        .checked_sub(kw.len())
+                        .is_none_or(|p| p == 0 || !prefix.as_bytes()[p - 1].is_ascii_alphanumeric())
+            });
+            if has_http_prefix {
+                return true;
+            }
+            let suffix = lower_text[end..].trim_start();
+            let has_reason_suffix = match status {
+                401 => suffix.starts_with("unauthorized") || suffix.starts_with("unauthenticated"),
+                402 => suffix.starts_with("payment"),
+                403 => suffix.starts_with("forbidden") || suffix.starts_with("permission"),
+                429 => suffix.starts_with("too many") || suffix.starts_with("rate"),
+                500 => suffix.starts_with("internal"),
+                502 => suffix.starts_with("bad gateway"),
+                503 => suffix.starts_with("service unavailable") || suffix.starts_with("overloaded"),
+                504 => suffix.starts_with("gateway timeout"),
+                _ => false,
+            };
+            if has_reason_suffix {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn classify_codex_readonly_error(
     code: Option<&str>,
     detail: Option<&str>,
@@ -1327,21 +1395,22 @@ fn classify_codex_readonly_error(
     use crate::desktop_llm::{ReadonlyLlmError, ReadonlyLlmErrorKind};
     let clean_code = code.unwrap_or_default().trim().to_ascii_lowercase();
     let combined = format!("{clean_code} {}", detail.unwrap_or_default()).to_ascii_lowercase();
+    let with_diag = |err: ReadonlyLlmError| err.with_raw_diag(code, detail);
 
     if clean_code == "rate_limited"
-        || combined.contains("429")
+        || has_http_status(&combined, 429)
         || combined.contains("rate_limit")
         || combined.contains("too many requests")
         || combined.contains("resource_exhausted")
     {
-        return ReadonlyLlmError::with_status(
+        return with_diag(ReadonlyLlmError::with_status(
             ReadonlyLlmErrorKind::RateLimited,
             Some(429),
             "当前模型服务请求过于频繁触发限流，已安全保存进度；请稍候 1–2 分钟后点击「继续梳理」。",
-        );
+        ));
     }
 
-    let is_quota_or_billing = combined.contains("402")
+    let is_quota_or_billing = has_http_status(&combined, 402)
         || combined.contains("insufficient_quota")
         || combined.contains("quota exceeded")
         || combined.contains("quota exhausted")
@@ -1350,28 +1419,34 @@ fn classify_codex_readonly_error(
         || combined.contains("payment required")
         || combined.contains("credit balance");
     if is_quota_or_billing {
-        let status = if combined.contains("402") {
+        let status = if has_http_status(&combined, 402) {
             Some(402)
         } else {
             None
         };
-        return ReadonlyLlmError::with_status(
+        return with_diag(ReadonlyLlmError::with_status(
             ReadonlyLlmErrorKind::AuthOrQuota,
             status,
             "当前模型账号额度或账单配额不足，已安全保存进度；请检查账号配额或切换模型后点击「继续梳理」。",
-        );
+        ));
     }
 
+    let is_http_401 = has_http_status(&combined, 401);
+    let is_http_403 = has_http_status(&combined, 403);
     let is_auth_failure = matches!(
         clean_code.as_str(),
         "missing_authentication" | "auth_expired" | "auth_failed" | "unauthorized"
-    ) || combined.contains("401")
-        || combined.contains("403")
+    ) || is_http_401
+        || is_http_403
         || combined.contains("unauthorized")
         || combined.contains("unauthenticated")
         || combined.contains("not authenticated")
         || combined.contains("not logged in")
         || combined.contains("login required")
+        || combined.contains("run /login")
+        || combined.contains("sign-in is no longer valid")
+        || combined.contains("oauth refresh failed")
+        || combined.contains("invalid_state")
         || combined.contains("invalid api key")
         || combined.contains("invalid_api_key")
         || combined.contains("no api key")
@@ -1385,18 +1460,30 @@ fn classify_codex_readonly_error(
         || combined.contains("authentication failed")
         || combined.contains("authentication error");
     if is_auth_failure {
-        let status = if combined.contains("401") {
+        let status = if is_http_401 {
             Some(401)
-        } else if combined.contains("403") {
+        } else if is_http_403 {
             Some(403)
         } else {
             None
         };
-        return ReadonlyLlmError::with_status(
+        let auth_msg = if combined.contains("google-ai-ultra") {
+            "当前外部代理（Google AI Ultra）登录授权已过期，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」点击「重新登录」完成授权后再点击「继续梳理」。"
+        } else if combined.contains("expired")
+            || combined.contains("invalid_grant")
+            || combined.contains("invalid_state")
+            || combined.contains("sign-in is no longer valid")
+            || combined.contains("oauth refresh failed")
+        {
+            "当前外部代理登录授权已过期，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」点击「重新登录」完成授权后再点击「继续梳理」。"
+        } else {
+            "当前外部代理登录授权已过期或未完成鉴权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」点击「重新登录」完成授权后再点击「继续梳理」。"
+        };
+        return with_diag(ReadonlyLlmError::with_status(
             ReadonlyLlmErrorKind::AuthOrQuota,
             status,
-            "当前外部代理登录授权已过期或未完成鉴权，已安全保存进度；请前往「设置 → AI 模型与代理」重新登录后点击「继续梳理」。",
-        );
+            auth_msg,
+        ));
     }
 
     if combined.contains("context_length")
@@ -1405,10 +1492,10 @@ fn classify_codex_readonly_error(
         || combined.contains("too many tokens")
         || combined.contains("prompt is too long")
     {
-        return ReadonlyLlmError::new(
+        return with_diag(ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::ContextLimit,
             "本批内容长度超出当前模型上下文限制，已安全保存进度；建议切换更大上下文模型后点击「继续梳理」。",
-        );
+        ));
     }
 
     if matches!(
@@ -1419,10 +1506,10 @@ fn classify_codex_readonly_error(
             | "incompatible_protocol_digest"
             | "executable_changed"
     ) {
-        return ReadonlyLlmError::new(
+        return with_diag(ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::Unavailable,
-            "外部代理的模型或环境配置已发生变化，已安全保存进度；请前往「设置 → AI 模型与代理」重新检测连接后点击「继续梳理」。",
-        );
+            "外部代理的模型或环境配置已发生变化，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」重新检测连接后点击「继续梳理」。",
+        ));
     }
 
     if matches!(
@@ -1436,10 +1523,10 @@ fn classify_codex_readonly_error(
             | "unapproved_report_sources"
             | "unexpected_native_item"
     ) {
-        return ReadonlyLlmError::new(
+        return with_diag(ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::InvalidOutput,
             "模型本轮未按结构化格式返回有效结果，已安全保存进度；点击「继续梳理」将自动跳过已完成条目并重试本批。",
-        );
+        ));
     }
 
     if clean_code.ends_with("_timeout")
@@ -1451,10 +1538,10 @@ fn classify_codex_readonly_error(
         || combined.contains("timed_out")
         || combined.contains("timed out")
     {
-        return ReadonlyLlmError::new(
+        return with_diag(ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::Timeout,
             "外部代理本轮响应超时，已安全保存进度；请检查网络或切换响应更快的模型后点击「继续梳理」。",
-        );
+        ));
     }
 
     if matches!(
@@ -1464,23 +1551,23 @@ fn classify_codex_readonly_error(
             | "bridge_spawn_failed"
             | "bridge_transport_failed"
             | "process_exited"
-    ) || combined.contains("500")
-        || combined.contains("502")
-        || combined.contains("503")
-        || combined.contains("504")
+    ) || has_http_status(&combined, 500)
+        || has_http_status(&combined, 502)
+        || has_http_status(&combined, 503)
+        || has_http_status(&combined, 504)
         || combined.contains("overloaded")
         || combined.contains("econnrefused")
         || combined.contains("econnreset")
         || combined.contains("network")
         || combined.contains("connection")
     {
-        return ReadonlyLlmError::new(
+        return with_diag(ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::TransientUpstream,
             "外部代理连接意外中断或上游服务暂时不可用，已安全保存进度；请稍候点击「继续梳理」。",
-        );
+        ));
     }
 
-    ReadonlyLlmError::new(default_kind, default_msg)
+    with_diag(ReadonlyLlmError::new(default_kind, default_msg))
 }
 
 #[cfg(test)]
@@ -1524,16 +1611,51 @@ mod metered_readonly_tests {
         assert_eq!(quota.http_status, Some(402));
         assert!(quota.message.contains("额度") && !quota.message.contains("turn_failed"));
 
-        // Regression: bare "auth" substring inside unrelated words like "author" must NOT trigger AuthOrQuota!
+        // Regression: bare "auth" or bare 401/403/402/429/503 digits in non-HTTP strings
+        // (PIDs, ports, byte counts, item indices) must NOT false-match AuthOrQuota/RateLimited!
         let not_auth = classify_codex_readonly_error(
             Some("turn_failed"),
-            Some("author field missing in response"),
+            Some("author field missing at line 401 column 403 (pid 4012, bytes 4290, item 503)"),
             ReadonlyLlmErrorKind::Failed,
             "外部代理本轮推理未完成，已安全保存进度。",
         );
         assert_eq!(not_auth.kind, ReadonlyLlmErrorKind::Failed);
         assert!(!not_auth.should_auto_pause());
         assert!(!not_auth.message.contains("turn_failed"));
+
+        // Regression: real Pi CLI OAuth refresh failure maps to AuthOrQuota with real Settings path
+        // and preserves raw diagnostics for DesktopDiscovery runtime auth sync.
+        let pi_oauth = classify_codex_readonly_error(
+            Some("missing_authentication"),
+            Some("OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again."),
+            ReadonlyLlmErrorKind::Failed,
+            "fallback",
+        );
+        assert_eq!(pi_oauth.kind, ReadonlyLlmErrorKind::AuthOrQuota);
+        assert!(pi_oauth.message.contains("Google AI Ultra"));
+        assert!(pi_oauth.message.contains("设置 → 模型与对话 → 外部代理"));
+        assert!(!pi_oauth.message.contains("AI 模型与代理"));
+        assert_eq!(pi_oauth.raw_code.as_deref(), Some("missing_authentication"));
+        assert!(pi_oauth.raw_detail.as_deref().unwrap_or("").contains("OAuth refresh failed"));
+
+        // Regression (UTF-8 boundary): multi-byte Chinese text before status digits must never panic!
+        let cjk_http_401 = classify_codex_readonly_error(
+            Some("turn_failed"),
+            Some("外部代理返回中文错误详情提示信息：HTTP 401"),
+            ReadonlyLlmErrorKind::Failed,
+            "fallback",
+        );
+        assert_eq!(cjk_http_401.kind, ReadonlyLlmErrorKind::AuthOrQuota);
+        assert_eq!(cjk_http_401.http_status, Some(401));
+
+        let cjk_non_http_401 = classify_codex_readonly_error(
+            Some("turn_failed"),
+            Some("外部代理第 401 条中文记录处理中断，共 403 字节"),
+            ReadonlyLlmErrorKind::Failed,
+            "外部代理本轮推理未完成，已安全保存进度。",
+        );
+        assert_eq!(cjk_non_http_401.kind, ReadonlyLlmErrorKind::Failed);
+        assert!(!cjk_non_http_401.should_auto_pause());
 
         let bad_json = classify_codex_readonly_error(
             Some("invalid_output"),

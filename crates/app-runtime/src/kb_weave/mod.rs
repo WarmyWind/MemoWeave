@@ -180,6 +180,24 @@ impl KbWeaveManager {
         }
     }
 
+    /// Non-blocking exit stop signal for `restrict_local_before_exit`: sets `PAUSE_REASON_EXIT_RESTART`
+    /// (preserving an earlier emergency stop reason), pauses the worker, and aborts any in-flight
+    /// LLM call immediately so exit teardown can stop all subsystems in parallel before joining threads.
+    pub(crate) fn signal_exit_stop_nonblocking(&self) {
+        if let Ok(slot) = self.worker.lock()
+            && let Some(w) = slot.as_ref()
+        {
+            let _ = w.pause_reason_code.compare_exchange(
+                PAUSE_REASON_NONE,
+                PAUSE_REASON_EXIT_RESTART,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            w.pause.store(true, Ordering::Release);
+            w.abort_in_flight.store(true, Ordering::Release);
+        }
+    }
+
     /// Non-blocking stop signal for Emergency Stop: aborts any in-flight LLM call immediately and
     /// checkpoints the run as resumable `paused` (`emergency_stop`) instead of permanently cancelling.
     pub(crate) fn signal_stop_nonblocking(&self) {

@@ -38,19 +38,19 @@ export const KNOWN_UI_ERROR_CODE_MAP: Readonly<Record<string, string>> = {
   missing_authentication:
     '尚未完成模型登录或凭据已过期（本机数据安全）。请前往「设置 → 模型与对话」重新登录后重试。',
   unauthorized:
-    '模型或服务凭据验证未通过（本机数据安全）。请前往设置核对 API Key 或重新登录后重试。',
+    '模型或服务凭据验证未通过（本机数据安全）。请前往「设置 → 模型与对话」核对 API Key 或重新登录后重试。',
   token_expired:
     '登录授权已过期（本机数据安全）。请前往「设置 → 模型与对话」重新登录后继续。',
   invalid_api_key:
-    'API Key 无效或权限不足（本机数据安全）。请前往「设置 → 模型与对话」核对后重试。',
+    'API Key 无效或权限不足（本机数据安全）。请前往「设置 → 模型与对话 → 内置模型」核对后重试。',
   rate_limited:
     '当前模型请求过于频繁，触发了服务商限流（本机数据与进度已保留）。请稍候片刻再重试。',
   quota_exceeded:
-    '当前模型可用额度已用尽（本机数据与进度已保留）。请前往模型设置检查额度或切换其他模型后继续。',
+    '当前模型可用额度已用尽（本机数据与进度已保留）。请前往「设置 → 模型与对话」检查额度或切换其他模型后继续。',
   insufficient_quota:
     '当前账号额度不足（本机数据与进度已保留）。请检查模型账号余额或切换其他可用模型后重试。',
   egress_budget_exceeded:
-    '已达到本机设定的调用额度上限（本机数据与进度已保留）。请前往「设置 → 模型与对话」调高上限或开启「不限额度」。',
+    '已达到本机设定的调用额度上限（本机数据与进度已保留）。请前往「设置 → 模型与对话 → 外部代理」调高上限或开启「不限额度」。',
   network_timeout:
     '连接模型或远端服务超时（本机数据安全）。请检查网络连接或代理设置后重试。',
   timeout:
@@ -217,6 +217,13 @@ function matchTechnicalPattern(text: string): string | null {
   return null;
 }
 
+function sanitizeLegacySettingsBreadcrumbs(text: string): string {
+  return text
+    .replace(/AI\s*模型与代理/g, '模型与对话')
+    .replace(/设置\s*(?:→|->)\s*记忆与数据/g, '设置 → 记忆与资料')
+    .replace(/设置\s*(?:→|->)\s*个人与提醒/g, '设置 → 个人与偏好');
+}
+
 export function humanizeUiError(
   input: unknown,
   fallback = '操作暂未完成（本机数据安全），请稍后重试或检查相关配置。',
@@ -246,9 +253,10 @@ export function humanizeUiError(
     }
   }
 
-  // 1. If message is already clean Chinese with zero technical leaks, preserve it verbatim!
+  // 1. If message is already clean Chinese with zero technical leaks, preserve it verbatim
+  //    (normalizing any legacy/stale Settings breadcrumbs defensively).
   if (rawMessage && CJK_RE.test(rawMessage) && !isRawTechnicalErrorText(rawMessage)) {
-    return rawMessage;
+    return sanitizeLegacySettingsBreadcrumbs(rawMessage);
   }
 
   // 2. If rawMessage itself is a known bare snake_case code, translate it directly

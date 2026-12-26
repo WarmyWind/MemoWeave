@@ -190,7 +190,13 @@ export function SettingsWorkspace({
   if(!scroller)return;
   scroller.scrollTop = 0;
 
-  if(!INNER_SPOTLIGHT_TARGETS.has(target))return;
+  if(!INNER_SPOTLIGHT_TARGETS.has(target)){
+   if(targetNonce > 0 || localJumpNonce > 0){
+    const landing = scroller.querySelector<HTMLElement>(`[data-settings-target="${activeSubTarget}"]`);
+    landing?.focus({preventScroll:true});
+   }
+   return;
+  }
 
   let spotlightEl: HTMLElement | null = null;
   let spotlightTimer: number | undefined;

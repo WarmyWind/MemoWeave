@@ -226,8 +226,8 @@ export async function executeAppControl(
         statusLabel: name ? name : '尚未设置',
         tone: name ? 'ok' : 'warn',
         summary: name ? `当前称呼为「${name}」，用于识别会议与资料中交办给你的个人待办。` : '尚未设置称呼。直接对我说「把我的称呼改成xxx」即可立即保存。',
-        ctaLabel: '前往个人与提醒',
-        ctaSettingsTarget: 'personal',
+        ctaLabel: '前往个人与偏好',
+        ctaSettingsTarget: 'owner',
       };
       return { card, summary: cardSummaryText(card) };
     }
@@ -400,7 +400,7 @@ export async function executeAppControl(
         tone: memOn ? 'ok' : 'warn',
         summary: '所有识别与语义索引模型均在你的电脑本地离线运行，不向第三方上传原始文件。',
         rows,
-        ctaLabel: '前往记忆与数据设置',
+        ctaLabel: '前往记忆与资料设置',
         ctaSettingsTarget: 'memory',
       };
       return { card, summary: cardSummaryText(card) };
@@ -472,8 +472,8 @@ export async function executeAppControl(
             statusLabel: '后台处理中',
             tone: 'info',
             summary: msg || '语义索引正在后台更新，请等待当前处理结束后再试。',
-            ctaLabel: '前往记忆与数据设置',
-            ctaSettingsTarget: 'memory',
+            ctaLabel: '前往语义检索设置',
+            ctaSettingsTarget: 'semantic',
           };
           return { card, summary: cardSummaryText(card) };
         }

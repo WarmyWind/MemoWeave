@@ -76,7 +76,7 @@ impl DesktopRoot {
         if !self.profile().memory_allowed(Stage::QueryDisplay) {
             return Err(error(
                 "memory_disabled",
-                "请先在「设置 → 记忆与数据」开启本机工作记忆。",
+                "请先在「设置 → 记忆与资料 → 工作记忆与备份清理」开启本机工作记忆。",
             ));
         }
 

@@ -25,7 +25,7 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
  const progress=guide.progress,step=progress?.step??null;
  const [modelTab,setModelTab]=useState<'external'|'builtin'>(initialModelTab);
  const scrollHost=useRef<HTMLDivElement>(null),heading=useRef<HTMLHeadingElement>(null);
- useLayoutEffect(()=>{if(scrollHost.current)scrollHost.current.scrollTop=0;heading.current?.focus()},[step]);
+ useLayoutEffect(()=>{if(scrollHost.current)scrollHost.current.scrollTop=0;heading.current?.focus({preventScroll:true})},[step]);
 
  return <section className="onboarding-shell" aria-label="首次使用引导">
   <div className="onboarding-scroll" ref={scrollHost}>
@@ -142,7 +142,7 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
          <span>直观查看项目、人物与事件之间的关联脉络，管理人物档案与依据。</span>
         </button>
        </div>
-       <p className="muted" style={{marginTop:14}}>随时可在“设置 → 个人与提醒”中重新打开本引导。</p>
+       <p className="muted" style={{marginTop:14}}>随时可在「设置 → 个人与偏好 → 外观与字号」中重新打开本引导。</p>
       </>:<>
        <p>掌握以下四项控制方式，让你在使用织记时始终心里有数：</p>
        <div className="onboarding-tips-grid">

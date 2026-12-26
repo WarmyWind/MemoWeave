@@ -74,6 +74,19 @@ export function pickSuggestedTokenBudget(estimate?: KbWeaveCostEstimate | null):
 }
 
 /**
+ * When async cost estimation finishes after a scope switch, preserve any budget
+ * preset explicitly chosen by the user (e.g. `0` = 不设上限) instead of overwriting it.
+ */
+export function resolveNextEstimateBudget(
+  currentBudget: number,
+  estimate: KbWeaveCostEstimate | null | undefined,
+  userTouched: boolean,
+): number {
+  if (userTouched) return normalizeWeaveTokenBudget(currentBudget);
+  return pickSuggestedTokenBudget(estimate);
+}
+
+/**
  * Normalize a weave token budget into a non-negative integer where `0` explicitly
  * represents "unlimited" (不设上限). Never collapses `0` to `null` or `undefined`.
  */
@@ -134,7 +147,7 @@ export function formatWeavePauseReason(
     case 'auth_or_quota':
     case 'missing_authentication':
     case 'unauthorized':
-      return '模型登录已过期、未开启记忆读取授权或额度不足，任务已在当前断点安全暂停（已产出结果已保留）。请前往模型设置核对后点击「重试继续」。';
+      return '模型登录已过期、未开启记忆读取授权或额度不足，任务已在当前断点安全暂停（已产出结果已保留）。请前往「设置 → 模型与对话」核对后点击「重试继续」。';
     case 'rate_limited':
     case 'quota_exceeded':
       return '当前模型触发频率限制或额度已满，任务已在当前断点安全暂停（已完成结果已保留）。请稍候片刻重试或切换模型。';
@@ -144,7 +157,7 @@ export function formatWeavePauseReason(
       return '连接模型服务超时，任务已在当前断点安全暂停（已完成结果已保留）。请检查网络或代理设置后点击「重试继续」。';
     case 'model_unavailable':
     case 'not_configured':
-      return '当前 AI 模型暂不可用，任务已在当前断点安全暂停。请前往模型设置检查连接后再重试。';
+      return '当前 AI 模型暂不可用，任务已在当前断点安全暂停。请前往「设置 → 模型与对话」检查连接后再重试。';
     case 'user_paused':
       return '已手动暂停本次深度梳理，已完成进度与产出已安全保留，可随时继续。';
     case 'interrupted_restart':
@@ -454,4 +467,25 @@ export const GRAPH_DUAL_DRAWER_MIN_WIDTH = 1520;
 export function shouldMutuallyExcludeGraphDrawers(viewportWidth: number): boolean {
   if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return true;
   return viewportWidth < GRAPH_DUAL_DRAWER_MIN_WIDTH;
+}
+
+export type ModelSettingsTarget = 'external_agents' | 'builtin_llm' | 'model';
+
+const EXTERNAL_BACKEND_LABEL_RE =
+  /(?:\b(?:pi\s*cli|codex|antigravity|agy|hermes|claude\s*code)\b|外部代理)/i;
+const BUILTIN_BACKEND_LABEL_RE =
+  /(?:内置|builtin|ollama|lm\s*studio|openai|anthropic|deepseek|qianfan|千帆|moonshot|kimi|qwen|zhipu|glm|vertex|本机模型|自定义\s*api|gemini\s*api)/i;
+
+/**
+ * Resolve the exact Settings sub-tab (`external_agents` vs `builtin_llm`) from a weave
+ * run/estimate backend label so "前往检查模型连接" lands directly on the active engine.
+ */
+export function resolveModelSettingsTarget(
+  backendLabel?: string | null,
+): ModelSettingsTarget {
+  const s = (backendLabel || '').trim();
+  if (!s) return 'model';
+  if (EXTERNAL_BACKEND_LABEL_RE.test(s)) return 'external_agents';
+  if (BUILTIN_BACKEND_LABEL_RE.test(s)) return 'builtin_llm';
+  return 'model';
 }

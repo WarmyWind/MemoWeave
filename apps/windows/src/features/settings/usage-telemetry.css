@@ -5,6 +5,28 @@
   gap: 5px;
   white-space: nowrap;
 }
+.external-reauth-btn.is-subtle {
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.external-reauth-btn.is-subtle:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--control-border);
+  background: var(--surface-hover, var(--surface));
+}
+.external-reauth-btn.is-warning {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+.external-reauth-btn.is-warning:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warning-surface) 82%, var(--warning));
+  border-color: var(--warning);
+}
+.external-reauth-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .usage-card-controls {
   display: inline-flex;
   align-items: center;

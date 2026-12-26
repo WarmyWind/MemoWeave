@@ -78,6 +78,8 @@ pub struct ReadonlyLlmError {
     pub kind: ReadonlyLlmErrorKind,
     pub http_status: Option<u16>,
     pub message: String,
+    pub raw_code: Option<String>,
+    pub raw_detail: Option<String>,
 }
 
 impl ReadonlyLlmError {
@@ -86,6 +88,8 @@ impl ReadonlyLlmError {
             kind,
             http_status: None,
             message: message.into(),
+            raw_code: None,
+            raw_detail: None,
         }
     }
 
@@ -98,7 +102,21 @@ impl ReadonlyLlmError {
             kind,
             http_status,
             message: message.into(),
+            raw_code: None,
+            raw_detail: None,
         }
+    }
+
+    pub fn with_raw_diag(mut self, code: Option<&str>, detail: Option<&str>) -> Self {
+        self.raw_code = code
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.raw_detail = detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(320).collect());
+        self
     }
 
     pub fn is_retryable(&self) -> bool {
@@ -207,7 +225,7 @@ fn humanize_pi_model_failure(
                 "内置模型账号额度或账单配额不足，已安全保存进度；请检查账号余额或切换模型后点击「继续梳理」。"
             }
             _ => {
-                "内置模型鉴权失效或无访问权限，已安全保存进度；请前往「设置 → AI 模型与代理」检查密钥或重新登录后点击「继续梳理」。"
+                "内置模型鉴权失效或无访问权限，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」检查密钥或重新登录后点击「继续梳理」。"
             }
         },
         ReadonlyLlmErrorKind::ContextLimit => {
@@ -242,7 +260,7 @@ fn map_pi_error(err: PiError, stopped_or_cancelled: bool, timed_out: bool) -> Re
         ),
         PiError::Unavailable => ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::Unavailable,
-            "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对组件。",
+            "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」核对组件。",
         ),
         PiError::BudgetExhausted => ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::AuthOrQuota,
@@ -262,7 +280,7 @@ fn map_pi_error(err: PiError, stopped_or_cancelled: bool, timed_out: bool) -> Re
         ),
         PiError::EnvelopeRejected | PiError::HostRejected => ReadonlyLlmError::new(
             ReadonlyLlmErrorKind::Failed,
-            "内置模型连接校验未通过，已安全保存进度；请前往「设置 → AI 模型与代理」重新核对模型配置。",
+            "内置模型连接校验未通过，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」重新核对模型配置。",
         ),
     }
 }

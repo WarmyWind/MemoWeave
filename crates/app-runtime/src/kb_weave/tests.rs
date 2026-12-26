@@ -1099,7 +1099,7 @@ fn llm_error_auto_paused_persists_human_chinese_message_and_remains_resumable() 
             return Err(ReadonlyLlmError::with_status(
                 ReadonlyLlmErrorKind::AuthOrQuota,
                 Some(401),
-                "当前外部代理登录授权已过期或未完成鉴权，已安全保存进度；请前往「设置 → AI 模型与代理」重新登录后点击「继续梳理」。",
+                "当前外部代理登录授权已过期或未完成鉴权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」点击「重新登录」完成授权后再点击「继续梳理」。",
             ));
         }
         let text = if prompt.contains("只读结构化提炼阶段") {

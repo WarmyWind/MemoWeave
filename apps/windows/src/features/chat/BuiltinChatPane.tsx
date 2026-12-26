@@ -602,10 +602,17 @@ export function BuiltinChatPane({
       viewedArchive ||
         (current.current?.turns.length ?? 0) > 0 ||
         localTurns.length > 0 ||
-        interruptedTurn,
+        interruptedTurn ||
+        error ||
+        errorCode ||
+        text.trim(),
     );
     if (shouldStartFreshSessionForFolderImport(hasExisting, folderImportTrigger.startFreshSession)) {
       startNewChat({ silent: true, preserveFolderImport: true });
+    } else if (folderImportTrigger.startFreshSession !== false) {
+      setError('');
+      setErrorCode('');
+      setText('');
     }
     setLocalFolderTrigger(null);
     setFolderImportActive(true);
@@ -622,10 +629,17 @@ export function BuiltinChatPane({
         viewedArchive ||
           (current.current?.turns.length ?? 0) > 0 ||
           localTurns.length > 0 ||
-          interruptedTurn,
+          interruptedTurn ||
+          error ||
+          errorCode ||
+          text.trim(),
       );
       if (shouldStartFreshSessionForFolderImport(hasExisting, true)) {
         startNewChat({ silent: true, preserveFolderImport: true });
+      } else {
+        setError('');
+        setErrorCode('');
+        setText('');
       }
       setViewedArchive(null);
       setFolderImportActive(true);
@@ -635,7 +649,7 @@ export function BuiltinChatPane({
     } finally {
       pickingFolderRef.current = false;
     }
-  }, [viewedArchive, localTurns.length, interruptedTurn]);
+  }, [viewedArchive, localTurns.length, interruptedTurn, error, errorCode, text]);
 
   // Handle left-sidebar selection of a saved history thread
   useEffect(() => {
@@ -1066,7 +1080,7 @@ export function BuiltinChatPane({
 
   const composerAlerts = (
     <>
-      {probeFailed && (
+      {!folderImportActive && probeFailed && (
         <InlineAlert
           tone="warning"
           role="status"
@@ -1075,7 +1089,7 @@ export function BuiltinChatPane({
           onAction={onModelSettings}
         />
       )}
-      {!ready && connectionError && (
+      {!folderImportActive && !ready && connectionError && (
         <InlineAlert tone="warning" message={connectionError} actionLabel="前往配置模型" onAction={onModelSettings} />
       )}
       {instanceRecorded && <InlineAlert tone="info" role="status" message="已登记准备实例。" />}

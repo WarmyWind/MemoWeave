@@ -1075,13 +1075,21 @@ impl DesktopRoot {
         self.agent_settings()
     }
     fn resolve_bundled_pi_node_dir(&self) -> Option<PathBuf> {
-        let mut cands = Vec::with_capacity(6);
+        let mut cands = Vec::with_capacity(10);
+        if let Some(env_node) = std::env::var_os("MEMOWEAVE_NODE_EXE")
+            && !env_node.is_empty()
+        {
+            cands.push(PathBuf::from(env_node));
+        }
         if let Ok((root, _)) = self.discovery.runtime_paths() {
             if let Some(parent) = root.parent() {
                 cands.push(parent.join("pi-runtime").join("node.exe"));
                 cands.push(parent.join("pi-runtime").join("node").join("node.exe"));
+                cands.push(parent.join("pi").join("node.exe"));
+                cands.push(parent.join("pi").join("node").join("node.exe"));
             }
             cands.push(root.join("pi-runtime").join("node.exe"));
+            cands.push(root.join("runtime").join("pi").join("node.exe"));
             cands.push(root.join(".tools").join("agent-node").join("node.exe"));
         }
         if let Ok(exe) = std::env::current_exe()
@@ -1089,6 +1097,12 @@ impl DesktopRoot {
         {
             cands.push(dir.join("pi-runtime").join("node.exe"));
             cands.push(dir.join("pi-runtime").join("node").join("node.exe"));
+            cands.push(dir.join("runtime").join("pi").join("node.exe"));
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let mw = PathBuf::from(local_app_data).join("MemoWeave");
+            cands.push(mw.join("runtime").join("pi").join("node.exe"));
+            cands.push(mw.join("runtime").join("pi").join("node").join("node.exe"));
         }
         cands.into_iter().find_map(|p| {
             let s = p.to_string_lossy();
@@ -1285,15 +1299,24 @@ mod tests {
             assert_eq!(err.code, "invalid_agent_id", "must reject {bad:?}");
         }
 
-        // Runtime auth failure immediately updates DesktopDiscovery state without reading tokens.
+        // Runtime auth failure (including Pi CLI OAuth refresh invalid_state from Deep Weave)
+        // immediately updates DesktopDiscovery state without reading tokens.
         let disc = crate::desktop_discovery::DesktopDiscovery::new();
-        assert!(disc.mark_runtime_auth_failure("pi", Some("missing_authentication"), Some("invalid_grant")));
+        assert!(disc.mark_runtime_auth_failure(
+            "pi",
+            Some("missing_authentication"),
+            Some("OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again."),
+        ));
         let (st, hint, cmd) = disc.auth_state_for("pi");
         assert_eq!(st.as_deref(), Some("expired"));
         assert!(hint.as_deref().unwrap_or("").contains("授权已过期"));
         assert_eq!(cmd.as_deref(), Some("pi auth login google-ai-ultra"));
         assert!(disc.clear_runtime_auth_override("pi"));
         assert_eq!(disc.auth_state_for("pi").0, None);
+        // Also classify invalid_state even without explicit code
+        assert!(disc.mark_runtime_auth_failure("pi", None, Some("invalid_state")));
+        assert_eq!(disc.auth_state_for("pi").0.as_deref(), Some("expired"));
+        assert!(disc.clear_runtime_auth_override("pi"));
     }
 
     #[test]

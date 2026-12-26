@@ -566,7 +566,7 @@ export function AppControlCard({
         <div className="cic-actions">
           <button type="button" className="btn-primary" disabled={busy} onClick={() => void triggerImport(false)}>选择单个文件导入</button>
           <button type="button" className="btn-secondary" disabled={busy} onClick={() => void triggerImport(true)}>选择文件夹批量导入</button>
-          <button type="button" className="btn-ghost" onClick={() => host.onSettings('memory')}>前往记忆与数据</button>
+          <button type="button" className="btn-ghost" onClick={() => host.onSettings('import')}>前往记忆与资料</button>
         </div>
         {error && <p className="cic-error" role="alert">{error}</p>}
       </section>

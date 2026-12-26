@@ -14,6 +14,8 @@ import {
   formatTokenCount,
   formatWeaveBudgetCap,
   formatWeaveStageLabel,
+  resolveModelSettingsTarget,
+  type ModelSettingsTarget,
 } from './weaveHelpers';
 
 interface Props {
@@ -24,7 +26,7 @@ interface Props {
   onDismissCompleted?: (runId: string) => void;
   onOpenModal: () => void;
   onOpenCockpit: () => void;
-  onOpenModelSettings?: () => void;
+  onOpenModelSettings?: (target?: ModelSettingsTarget) => void;
 }
 
 export function KbWeaveProgressDock({
@@ -168,7 +170,7 @@ export function KbWeaveProgressDock({
                 type="button"
                 className="weave-dock-btn"
                 data-testid="weave-dock-check-model-btn"
-                onClick={onOpenModelSettings}
+                onClick={() => onOpenModelSettings(resolveModelSettingsTarget(run.backend_label))}
               >
                 <Settings size={11.5} strokeWidth={2} aria-hidden="true" />
                 <span>检查模型</span>

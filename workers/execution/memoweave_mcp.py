@@ -28,7 +28,7 @@ _CALL_TIMEOUT_SECS = 20.0
 
 _LOCAL_MCP_HINT = (
     '织记「本地 MCP 控制服务」未启用或未运行。'
-    '请在织记客户端「设置」中开启「本地 MCP 控制服务」后重试。'
+    '请在织记客户端「设置 → 进阶与开发者选项 → 开发者与外接集成」中开启「本地 MCP 控制服务」后重试。'
 )
 
 MCP_RESOURCES = [
@@ -1064,7 +1064,7 @@ def run_doctor(*, local_instance=True, discovery_file=None):
         report['message'] = err_msg or _LOCAL_MCP_HINT
         report['remediation'] = [
             '1. 启动织记（MemoWeave）桌面客户端。',
-            '2. 在「设置 → 本地 MCP 控制服务」中开启服务开关。',
+            '2. 在「设置 → 进阶与开发者选项 → 开发者与外接集成」中开启「本地 MCP 控制服务」开关。',
             '3. 再次运行 --doctor 验证本机回环连通性。',
         ]
         return report, 1
@@ -1089,7 +1089,7 @@ def run_doctor(*, local_instance=True, discovery_file=None):
         report['message'] = list_err_msg or _LOCAL_MCP_HINT
         report['remediation'] = [
             '1. 确认织记客户端正在运行且未触发「全局紧急停止」。',
-            '2. 在「设置 → 本地 MCP 控制服务」中关闭后重新开启，刷新发现文件与端口。',
+            '2. 在「设置 → 进阶与开发者选项 → 开发者与外接集成」中关闭后重新开启「本地 MCP 控制服务」，刷新发现文件与端口。',
         ]
         return report, 1
 

@@ -5,8 +5,14 @@ import { getPerceptionPolicy, launchExternalAgentReauth, request, type AgentMode
 import { InlineAlert } from '../../components/ui/InlineAlert';
 import { UiSelect } from '../../components/ui/Select';
 import { subscribeStateChange } from '../../lib/useEventSync';
+import { humanizeUiError } from '../../lib/humanizeUiError';
 import { AgentSettingsPane } from './AgentSettingsPane';
-import { resolveExternalAuthPill, type ExternalAuthPill } from './externalAuthHelpers';
+import {
+  resolveActiveAgentBannerState,
+  resolveExternalAuthPill,
+  resolveExternalReauthAction,
+  type ExternalAuthPill,
+} from './externalAuthHelpers';
 import {
   harnessLabel,
   harnessStatus,
@@ -41,7 +47,7 @@ function probeFailedHint(id: Harness['id']): string {
   return '本地 Codex 配置校验未通过，请核对 ~/.codex/config.toml 或登录状态。';
 }
 
-function HarnessRow({ harness, agent, activeBinding, authPill, reauthing, selected, disabled, reasoning, modelValue, modelOptions, modelTitle, displayProvider, displayModel, onModelChange, onReasoningChange, onChoose, onReauth }: {
+export function HarnessRow({ harness, agent, activeBinding, authPill, reauthing, selected, disabled, reasoning, modelValue, modelOptions, modelTitle, displayProvider, displayModel, onModelChange, onReasoningChange, onChoose, onReauth }: {
   harness: Harness;
   agent?: ExternalAgent;
   activeBinding?: CodexBinding | null;
@@ -93,10 +99,10 @@ function HarnessRow({ harness, agent, activeBinding, authPill, reauthing, select
     : isOptionalUnauthed
       ? (version ? `已安装 · ${version} · ${authPill?.label || '待登录'}` : (authPill?.label || '待登录'))
       : harnessStatus(agent);
-  const pillTone = selected || binding
-    ? 'positive'
-    : isOptionalUnauthed
-      ? (authPill?.status === 'expired' ? 'warning' : undefined)
+  const pillTone = isOptionalUnauthed
+    ? (authPill?.status === 'expired' ? 'warning' : undefined)
+    : selected || binding
+      ? 'positive'
       : agent?.code === 'incompatible_version' || agent?.code === 'metadata_probe_failed'
         ? 'warning'
         : undefined;
@@ -118,7 +124,16 @@ function HarnessRow({ harness, agent, activeBinding, authPill, reauthing, select
                 ? notInstalledHint(harness.id)
                 : '点击右上角「检测已安装的代理」完成环境核对后即可选用。';
 
-  const showReauthBtn = Boolean(supported && authPill);
+  const reauthAction = supported
+    ? resolveExternalReauthAction(harness.id, agent, activeBinding, authPill)
+    : null;
+  const showReauthBtn = Boolean(reauthAction?.visible);
+  const reauthBtnClass =
+    reauthAction?.emphasis === 'subtle'
+      ? 'btn-ghost external-reauth-btn is-subtle'
+      : reauthAction?.emphasis === 'warning'
+        ? 'btn-secondary external-reauth-btn is-warning'
+        : 'btn-secondary external-reauth-btn';
 
   return <article className="external-agent" data-agent={harness.id}>
     <div className="external-agent-head">
@@ -163,9 +178,9 @@ function HarnessRow({ harness, agent, activeBinding, authPill, reauthing, select
         onValueChange={next => onReasoningChange(next, effectiveHash)}
        />
       </label>}
-      {showReauthBtn && <button type="button" className="btn-secondary external-reauth-btn" disabled={disabled || reauthing}
-       title={authPill?.reauthCommand ? `运行 ${authPill.reauthCommand}` : undefined}
-       onClick={onReauth}><KeyRound size={13} aria-hidden="true" />{reauthing ? '正在打开终端…' : authPill?.status === 'expired' ? '重新登录' : '去登录'}</button>}
+      {showReauthBtn && reauthAction && <button type="button" className={reauthBtnClass} data-testid={`external-reauth-btn-${harness.id}`} data-reauth-emphasis={reauthAction.emphasis} aria-label={`${reauthAction.label} ${harness.name}`} disabled={disabled || reauthing}
+       title={reauthAction.title}
+       onClick={onReauth}><KeyRound size={13} aria-hidden="true" />{reauthing ? '正在打开终端…' : reauthAction.label}</button>}
       {binding && <button type="button" className={selected ? 'btn-secondary' : 'btn-primary'} aria-label={`选择 ${harness.name} 代理`} disabled={disabled || selected}
        onClick={() => onChoose(binding)}>{selected ? '已选作会话代理' : '用于对话'}</button>}
      </div>}
@@ -411,7 +426,7 @@ export function ExternalAgentsPane({
       toast.success(msg, { duration: 6000 });
     } catch (failure) {
       if (alive.current) {
-        const msg = (failure as Error).message || '无法打开重新登录终端。';
+        const msg = humanizeUiError(failure, '无法打开重新登录终端，请核对本机命令行环境后重试。');
         setError(msg);
         toast.error(msg);
       }
@@ -420,20 +435,33 @@ export function ExternalAgentsPane({
     }
   }
 
-  const waiting = choosing || agent?.switching;
+  const waiting = Boolean(choosing || agent?.switching);
   const activeName = choice && choice.backend !== 'builtin_pi' ? harnessLabel(choice.backend) : '外部代理';
   const activeReasoning = choice && choice.backend !== 'builtin_pi' ? normalizeReasoning(choice.binding.reasoning) : '';
   const current = choice && choice.backend !== 'builtin_pi'
     ? `${activeName} · ${choice.binding.model}${activeReasoning ? ` · ${activeReasoning}` : ''}` : '内置对话助手';
-  const statusSummary = waiting
-    ? '正在核对并切换代理…'
-    : !agent
-      ? (connected ? '正在读取会话代理…' : '工作服务尚未连接')
-      : active === 'builtin' && builtinProbeFailed
-        ? `当前生效：${current} · 连接测试未通过，请核对下方模型配置`
-        : active === 'external' && agent.configuration_state === 'checking'
-          ? `当前生效：${current} · 正在核对连接…`
-          : `当前生效：${current} · ${agent.ready ? '已就绪' : active === 'builtin' ? '待配置模型' : '待核对连接或问答权限'}`;
+  const activeDiscovered = choice && choice.backend !== 'builtin_pi'
+    ? view?.snapshot?.agents.find(candidate => candidate.id === choice.backend)
+    : undefined;
+  const activeSettingsFallback =
+    choice && choice.backend !== 'builtin_pi' && activeAgentSettings?.backend === choice.backend
+      ? activeAgentSettings.settings
+      : null;
+  const activeAuthPill = choice && choice.backend !== 'builtin_pi'
+    ? resolveExternalAuthPill(choice.backend, activeDiscovered, activeSettingsFallback)
+    : null;
+  const bannerState = resolveActiveAgentBannerState({
+    waiting,
+    connected,
+    hasAgent: Boolean(agent),
+    active,
+    current,
+    agentReady: Boolean(agent?.ready),
+    configurationState: agent?.configuration_state,
+    builtinProbeFailed,
+    activeAuthPill,
+  });
+  const statusSummary = bannerState.summary;
 
   function renderHarness(harness: Harness) {
     const discovered = view?.snapshot?.agents.find(candidate => candidate.id === harness.id);
@@ -490,13 +518,13 @@ export function ExternalAgentsPane({
           {active === 'external' && <small>当前选择</small>}
         </button>
       </div>
-      <div className={`agent-route-current${active === 'builtin' && builtinProbeFailed ? ' is-warning' : ''}`}>
+      <div className={`agent-route-current${bannerState.isWarning ? ' is-warning' : ''}`} data-testid="external-agent-status-banner">
         <p role="status">{statusSummary}</p>
         {visualChatEnabled !== null && (
           <span
             className="settings-pill"
             data-tone={visualChatEnabled ? 'positive' : undefined}
-            title="可在「采集与设备 → 主动感知时段与窗口规则」中切换视觉问答原件授权"
+            title="可在「设置 → 采集与设备 → 工作窗口与规则」中切换视觉问答原件授权"
           >
             {visualChatEnabled ? '视觉问答原件：已开启' : '视觉问答：仅文字摘要'}
           </span>
@@ -507,14 +535,14 @@ export function ExternalAgentsPane({
       {(error || readError) && <div style={{ marginTop: 10 }}><InlineAlert message={error || readError}/></div>}
     </section>}
     {!hideModeSwitcher && viewSection !== 'all' && <section className="agent-route-settings is-compact" aria-label="当前会话代理状态">
-      <div className={`agent-route-current${active === 'builtin' && builtinProbeFailed ? ' is-warning' : ''}`} style={{ marginTop: 0 }}>
+      <div className={`agent-route-current${bannerState.isWarning ? ' is-warning' : ''}`} data-testid="external-agent-status-banner" style={{ marginTop: 0 }}>
         <p role="status">{statusSummary}</p>
         <div className="setting-row-right">
           {visualChatEnabled !== null && (
             <span
               className="settings-pill"
               data-tone={visualChatEnabled ? 'positive' : undefined}
-              title="可在「采集与设备 → 感知时段与关注规则」中切换视觉问答原件授权"
+              title="可在「设置 → 采集与设备 → 工作窗口与规则」中切换视觉问答原件授权"
             >
               {visualChatEnabled ? '视觉问答原件：已开启' : '视觉问答：仅文字摘要'}
             </span>

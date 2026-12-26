@@ -34,7 +34,7 @@ const probeDiagnostics: Record<string, { cause: string; steps: string[] }> = {
   unauthorized: {
     cause: 'API 密钥验证未通过（HTTP 401）。',
     steps: [
-      '前往「设置 → 模型与对话」重新填入有效的 API Key 并点击保存。',
+      '前往「设置 → 模型与对话 → 内置模型」重新填入有效的 API Key 并点击保存。',
       '确认密钥未过期且与所选提供方协议（OpenAI 兼容 / Anthropic）一致。',
     ],
   },
@@ -195,7 +195,7 @@ export async function executeSettingsAndModelControl(
             tone: 'warn',
             summary: `本机尚未检测到可用的 ${name} 配置或登录态（${found?.code || 'not_installed'}）。请先在设置中核对安装与登录状态。`,
             ctaLabel: '前往模型与对话设置',
-            ctaSettingsTarget: 'model',
+            ctaSettingsTarget: 'external_agents',
           };
           return { card, summary: cardSummaryText(card) };
         }
@@ -263,7 +263,7 @@ export async function executeSettingsAndModelControl(
                 '点击上方模型胶囊中的「一键检测」或「立即启用」完成环境核对。',
               ],
           ctaLabel: '前往模型与对话设置',
-          ctaSettingsTarget: 'model',
+          ctaSettingsTarget: 'external_agents',
         };
         return { card, summary: cardSummaryText(card) };
       }
@@ -281,7 +281,7 @@ export async function executeSettingsAndModelControl(
             '填写 API 地址（例如 http://127.0.0.1:11434/v1）与模型 ID 后保存并测试。',
           ],
           ctaLabel: '前往模型设置',
-          ctaSettingsTarget: 'model',
+          ctaSettingsTarget: 'builtin_llm',
         };
         return { card, summary: cardSummaryText(card) };
       }
@@ -307,7 +307,7 @@ export async function executeSettingsAndModelControl(
         ],
         steps: ok ? undefined : diag.steps,
         ctaLabel: '前往模型与对话设置',
-        ctaSettingsTarget: 'model',
+        ctaSettingsTarget: 'builtin_llm',
       };
       return { card, summary: cardSummaryText(card) };
     }

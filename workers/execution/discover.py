@@ -1,4 +1,5 @@
 """Read installed Agent metadata without turns, installing packages or reading auth files."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -260,7 +261,9 @@ def candidate_for(agent):
 
 def main():
     started = time.monotonic()
-    agents = [inspect(agent, label, candidate_for(agent)) for agent, label in AGENTS]
+    with ThreadPoolExecutor(max_workers=len(AGENTS)) as pool:
+        futs = [pool.submit(inspect, agent, label, candidate_for(agent)) for agent, label in AGENTS]
+        agents = [fut.result() for fut in futs]
     print(json.dumps(dict(schema_version=1, agents=agents, model_send=False,
                           elapsed_ms=int((time.monotonic()-started)*1000)), separators=(',', ':')), flush=True)
 

@@ -472,7 +472,7 @@ fn format_send_failure(
         code, detail, failure.confirmed_not_sent
     );
     let base = match (&failure.error, failure.code.as_deref()) {
-        (EgressError::Budget, _) => "本次回答已触达本机调用额度上限，请前往「设置 → 模型与对话 → 本机调用额度」提高上限、切换为「不限额度（订阅制推荐）」或点击「清零计数」后重试。",
+        (EgressError::Budget, _) => "本次回答已触达本机调用额度上限，请前往「设置 → 模型与对话 → 外部代理」提高本机调用额度上限、切换为「不限额度（订阅制推荐）」或点击「清零计数」后重试。",
         (EgressError::Disabled, _) => "外部代理当前未启用，请在设置中开启。",
         (_, Some("missing_authentication")) => "外部代理登录或鉴权已失效，请重新登录后重试。",
         (_, Some("rate_limited")) => "模型服务触发限流，请稍后重试。",
@@ -2202,7 +2202,7 @@ mod tests {
             },
         );
         assert_eq!(code.as_deref(), Some("egress_budget"));
-        assert!(msg.contains("设置 → 模型与对话 → 本机调用额度"), "msg={msg}");
+        assert!(msg.contains("设置 → 模型与对话 → 外部代理"), "msg={msg}");
         assert!(msg.contains("不限额度"), "msg={msg}");
         assert!(msg.contains("清零计数"), "msg={msg}");
     }

@@ -69,10 +69,26 @@ if (args.includes('--version')) {
   process.exit(0);
 }
 if (args[0] === 'auth' && args[1] === 'check') {
+  if (args.includes('--no-refresh')) {
+    process.stdout.write(JSON.stringify({ status: 'ready', provider: 'google-ai-ultra', authType: 'oauth', staleNoRefresh: true }) + '\n');
+    process.exit(0);
+  }
   const am = process.env.FAKE_PI_AUTH || 'ready';
   if (am === 'expired') {
     process.stdout.write(JSON.stringify({ status: 'not_ready', provider: 'google-ai-ultra', authType: 'oauth', reason: 'invalid_grant' }) + '\n');
     process.exit(1);
+  }
+  if (am === 'invalid_state') {
+    process.stdout.write(JSON.stringify({ status: 'invalid', provider: 'google-ai-ultra', reason: 'invalid_state' }) + '\n');
+    process.exit(2);
+  }
+  if (am === 'network_offline') {
+    process.stdout.write(JSON.stringify({ status: 'invalid', provider: 'google-ai-ultra', reason: 'fetch failed: ECONNREFUSED' }) + '\n');
+    process.exit(2);
+  }
+  if (am === 'slow_timeout') {
+    setTimeout(() => process.exit(0), 5000);
+    return;
   }
   if (am === 'missing') {
     process.stdout.write(JSON.stringify({ status: 'not_ready', provider: 'openai', authType: 'api_key' }) + '\n');
@@ -1160,9 +1176,22 @@ class PhaseIXHarnessTests(unittest.TestCase):
         with mock.patch.object(pi_rpc, '_pi_env', side_effect=wrap_auth('expired')):
             st, hint = pi_rpc.pi_auth_check(str(self.cli_js), provider='google-ai-ultra')
             self.assertEqual(st, 'expired'); self.assertIn('授权已过期', hint)
+        with mock.patch.object(pi_rpc, '_pi_env', side_effect=wrap_auth('invalid_state')):
+            st, hint = pi_rpc.pi_auth_check(str(self.cli_js), provider='google-ai-ultra')
+            self.assertEqual(st, 'expired'); self.assertIn('授权已过期', hint)
+        with mock.patch.object(pi_rpc, '_pi_env', side_effect=wrap_auth('network_offline')):
+            st, hint = pi_rpc.pi_auth_check(str(self.cli_js), provider='google-ai-ultra')
+            self.assertEqual((st, hint), ('unknown', None))
+        with mock.patch.object(pi_rpc, '_pi_env', side_effect=wrap_auth('slow_timeout')):
+            st, hint = pi_rpc.pi_auth_check(str(self.cli_js), provider='google-ai-ultra', timeout=0.25)
+            self.assertEqual((st, hint), ('unknown', None))
         with mock.patch.object(pi_rpc, '_pi_env', side_effect=wrap_auth('missing')):
             st, hint = pi_rpc.pi_auth_check(str(self.cli_js), provider='openai')
             self.assertEqual(st, 'missing'); self.assertIn('尚未完成登录', hint)
+        # Non-HTTP 401 digits must not false-match auth error classification
+        self.assertFalse(pi_rpc._is_auth_error_text('worker pid 4012 processed 401 bytes'))
+        self.assertTrue(pi_rpc._is_auth_error_text('HTTP 401 unauthorized'))
+        self.assertTrue(pi_rpc._is_auth_error_text('OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.'))
         self.assertEqual(hermes_cli.classify_hermes_auth_status('Model: gemini-4-neon\nProvider: Google AI Ultra plan\n')[0], 'ready')
         st_h, hint_h = hermes_cli.classify_hermes_auth_status('Provider: Google AI Ultra plan\n', 'google-ai-ultra (1 credentials) expired\n')
         self.assertEqual(st_h, 'expired'); self.assertIn('授权已过期', hint_h)

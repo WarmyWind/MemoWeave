@@ -5,6 +5,7 @@ import { subscribeStateChange } from '../../lib/useEventSync';
 import type { Appearance } from '../appearance/appearance';
 import type { FolderImportTriggerRequest } from '../import/ConversationalFolderImportCard';
 import { harnessLabel } from '../settings/harnesses';
+import type { ModelSettingsTarget } from '../graph/weaveHelpers';
 import type { AppControlHost } from './appControlTypes';
 import type { GraphChatContextRequest } from './GraphContextCard';
 import type { WorkspaceHandlers } from './WorkspaceResultCard';
@@ -21,7 +22,7 @@ type Props = {
   memoryReady: boolean;
   externalDraft?: { nonce: number; text: string } | null;
   onPreparationTask: (id: string) => void;
-  onModelSettings: () => void;
+  onModelSettings: (target?: ModelSettingsTarget) => void;
   workspace: WorkspaceHandlers;
   appearance: Appearance;
   onAppearance: (next: Appearance) => void;
@@ -78,6 +79,16 @@ export function ConversationPane(props: Props) {
     const text = props.externalDraft.text;
     setDraft(current => ({ key: current?.key ?? 'pending', text }));
   }, [props.externalDraft?.nonce]);
+
+  useEffect(() => {
+    if (!props.newChatNonce) return;
+    setDraft(current => (current ? { ...current, text: '' } : null));
+  }, [props.newChatNonce]);
+
+  useEffect(() => {
+    if (!props.folderImportTrigger || props.folderImportTrigger.startFreshSession === false) return;
+    setDraft(current => (current ? { ...current, text: '' } : null));
+  }, [props.folderImportTrigger?.nonce, props.folderImportTrigger?.startFreshSession]);
 
   const refreshAgentSettings = useCallback(async () => {
     try {
@@ -260,7 +271,7 @@ export function ConversationPane(props: Props) {
           onPreparationTask={props.onPreparationTask}
           workspace={props.workspace}
           appControlHost={appControlHost}
-          onModelSettings={props.onModelSettings}
+          onModelSettings={() => props.onModelSettings('builtin_llm')}
           returnTrailLabel={props.returnTrailLabel}
           onReturnTrail={props.onReturnTrail}
           onOpenEvent={props.onOpenEvent}
@@ -287,7 +298,7 @@ export function ConversationPane(props: Props) {
           memoryReady={props.memoryReady}
           quote={props.quote}
           onRemoveQuote={props.onRemoveQuote}
-          onModelSettings={props.onModelSettings}
+          onModelSettings={() => props.onModelSettings('external_agents')}
           onPreparationTask={props.onPreparationTask}
           returnTrailLabel={props.returnTrailLabel}
           onReturnTrail={props.onReturnTrail}

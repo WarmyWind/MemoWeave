@@ -1,7 +1,15 @@
 import {invoke, isTauri} from '@tauri-apps/api/core';
 import {listen} from '@tauri-apps/api/event';
 import {useEffect, useRef, useState} from 'react';
+import {humanizeUiError} from '../../lib/humanizeUiError';
 import './desktop-close-dialog.css';
+
+export function formatDesktopCloseError(error: unknown): string {
+  return humanizeUiError(
+    error,
+    '关闭确认暂未完成（本机数据安全），请稍后重试或点击「再次核对并退出」。',
+  );
+}
 
 type ClosePrompt = {
   token: string;
@@ -64,8 +72,7 @@ export function DesktopCloseDialog() {
       });
       setPrompt(null);
     } catch (error) {
-      const message = typeof error === 'object' && error && 'message' in error ? String(error.message) : '关闭结果待核对。';
-      setFailure(message);
+      setFailure(formatDesktopCloseError(error));
     } finally {
       setBusy(false);
     }

@@ -32,21 +32,27 @@ pub(crate) fn classify_runtime_auth_failure(
 ) -> Option<(&'static str, String)> {
     let low_code = code.unwrap_or("").to_ascii_lowercase();
     let low_detail = detail.unwrap_or("").to_ascii_lowercase();
-    let is_auth = low_code == "missing_authentication"
-        || [
-            "invalid_grant",
-            "token expired",
-            "token_expired",
-            "auth expired",
-            "oauth",
-            "re-authenticate",
-            "unauthorized",
-            "not authenticated",
-            "login required",
-            "invalid refresh token",
-        ]
-        .iter()
-        .any(|k| low_detail.contains(k));
+    let is_auth = matches!(
+        low_code.as_str(),
+        "missing_authentication" | "auth_expired" | "auth_failed" | "unauthorized"
+    ) || [
+        "invalid_grant",
+        "invalid_state",
+        "token expired",
+        "token_expired",
+        "auth expired",
+        "oauth",
+        "re-authenticate",
+        "unauthorized",
+        "not authenticated",
+        "login required",
+        "run /login",
+        "sign-in is no longer valid",
+        "authentication failed",
+        "invalid refresh token",
+    ]
+    .iter()
+    .any(|k| low_detail.contains(k));
     if !is_auth {
         return None;
     }

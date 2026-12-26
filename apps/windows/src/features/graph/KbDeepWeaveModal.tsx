@@ -35,7 +35,10 @@ import {
   isWeaveIpcUnavailableError,
   pickPausedResumeBudget,
   pickSuggestedTokenBudget,
+  resolveModelSettingsTarget,
+  resolveNextEstimateBudget,
   resolveWeaveStageIndex,
+  type ModelSettingsTarget,
   WEAVE_BUDGET_PRESETS,
   WEAVE_SCOPE_OPTIONS,
   WEAVE_STAGE_STEPS,
@@ -51,7 +54,7 @@ interface Props {
   onClose: () => void;
   onRunUpdated: (run: KbWeaveRunStatusView | null) => void;
   onOpenLocalCurate?: () => void;
-  onOpenModelSettings?: () => void;
+  onOpenModelSettings?: (target?: ModelSettingsTarget) => void;
   onOpenInsights?: () => void;
 }
 
@@ -78,12 +81,24 @@ export function KbDeepWeaveModal({
       : pickSuggestedTokenBudget(initialEstimate),
   );
   const [actionBusy, setActionBusy] = useState(false);
+  const budgetTouchedByUserRef = useRef(false);
   const estGenRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  function selectBudgetTokens(nextTokens: number) {
+    budgetTouchedByUserRef.current = true;
+    setBudgetTokens(nextTokens);
+  }
+
   const isRunningOrPaused =
     activeRun?.status === 'running' || isPausedOrFailed;
+
+  useEffect(() => {
+    if (!open) {
+      budgetTouchedByUserRef.current = false;
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -101,6 +116,7 @@ export function KbDeepWeaveModal({
 
   useEffect(() => {
     if (!open || !isPausedOrFailed) return;
+    budgetTouchedByUserRef.current = false;
     setBudgetTokens(pickPausedResumeBudget(activeRun));
   }, [open, isPausedOrFailed, activeRun?.run_id, activeRun?.status, activeRun?.max_token_budget, activeRun?.pause_reason]);
 
@@ -108,7 +124,7 @@ export function KbDeepWeaveModal({
     if (!open || isRunningOrPaused) return;
     if (initialEstimate && initialEstimate.scope === scope) {
       setEstimate(initialEstimate);
-      setBudgetTokens(pickSuggestedTokenBudget(initialEstimate));
+      setBudgetTokens(cur => resolveNextEstimateBudget(cur, initialEstimate, budgetTouchedByUserRef.current));
       return;
     }
     const ticket = ++estGenRef.current;
@@ -119,7 +135,7 @@ export function KbDeepWeaveModal({
       .then(est => {
         if (ticket !== estGenRef.current) return;
         setEstimate(est);
-        setBudgetTokens(pickSuggestedTokenBudget(est));
+        setBudgetTokens(cur => resolveNextEstimateBudget(cur, est, budgetTouchedByUserRef.current));
       })
       .catch(err => {
         if (ticket !== estGenRef.current) return;
@@ -302,7 +318,7 @@ export function KbDeepWeaveModal({
                             data-testid="weave-check-model-btn"
                             onClick={() => {
                               onClose();
-                              onOpenModelSettings();
+                              onOpenModelSettings(resolveModelSettingsTarget(activeRun.backend_label));
                             }}
                           >
                             <Settings size={12.5} strokeWidth={1.9} aria-hidden="true" />
@@ -328,7 +344,7 @@ export function KbDeepWeaveModal({
                           data-testid={`weave-paused-budget-${preset.tokens}`}
                           aria-pressed={budgetTokens === preset.tokens}
                           disabled={actionBusy}
-                          onClick={() => setBudgetTokens(preset.tokens)}
+                          onClick={() => selectBudgetTokens(preset.tokens)}
                         >
                           {preset.label}
                         </button>
@@ -427,8 +443,9 @@ export function KbDeepWeaveModal({
                             key={preset.tokens}
                             type="button"
                             className="weave-budget-pill"
+                            data-testid={`weave-budget-${preset.tokens}`}
                             aria-pressed={budgetTokens === preset.tokens}
-                            onClick={() => setBudgetTokens(preset.tokens)}
+                            onClick={() => selectBudgetTokens(preset.tokens)}
                           >
                             {preset.label}
                           </button>
@@ -554,7 +571,7 @@ export function KbDeepWeaveModal({
                   className="btn-primary"
                   onClick={() => {
                     onClose();
-                    onOpenModelSettings();
+                    onOpenModelSettings(resolveModelSettingsTarget(estimate?.backend_label));
                   }}
                 >
                   <Settings size={13} strokeWidth={1.9} aria-hidden="true" />

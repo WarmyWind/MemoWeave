@@ -10,6 +10,14 @@ import {
   type ProviderCredentialStatus,
 } from './piContracts';
 
+export function formatProviderPickerSubId(provider: PiProviderEntry | null): string {
+  if (!provider) return '';
+  // Never expose raw snake_case or custom internal slugs (e.g. openai_compatible, anthropic_messages)
+  if (!provider.official || provider.id.includes('_')) return '';
+  if (provider.id.trim().toLowerCase() === provider.name.trim().toLowerCase()) return '';
+  return provider.id;
+}
+
 export function PiProviderPicker({
   providers,
   value,
@@ -56,7 +64,12 @@ export function PiProviderPicker({
         >
           <span className="llm-picker-trigger-main">
             <strong>{current ? current.name : value || '选择提供方'}</strong>
-            <span className="llm-picker-id">{current ? current.id : loading ? '加载中…' : ''}</span>
+            {(() => {
+              const subId = formatProviderPickerSubId(current);
+              if (subId) return <span className="llm-picker-id">{subId}</span>;
+              if (!current && loading) return <span className="llm-picker-id">加载中…</span>;
+              return null;
+            })()}
           </span>
           <span className="llm-picker-trigger-right">
             {current && providerAuthBadges(current).map(b => (
@@ -106,7 +119,9 @@ export function PiProviderPicker({
                       {p.name}
                       {saved && <span className="llm-dot-saved" title="已保存凭据" />}
                     </span>
-                    <span className="llm-picker-id">{p.id}</span>
+                    {formatProviderPickerSubId(p) && (
+                      <span className="llm-picker-id">{formatProviderPickerSubId(p)}</span>
+                    )}
                   </span>
                   <span className="llm-picker-item-meta">
                     {providerAuthBadges(p).map(b => (

@@ -95,7 +95,11 @@ import { KbExportModal } from './KbExportModal';
 import { KbNodeModal } from './KbNodeModal';
 import { KbWeaveProgressDock } from './KbWeaveProgressDock';
 import { WorkstreamInsightsCockpit } from './WorkstreamInsightsCockpit';
-import { isWeaveIpcUnavailableError, shouldMutuallyExcludeGraphDrawers } from './weaveHelpers';
+import {
+  isWeaveIpcUnavailableError,
+  shouldMutuallyExcludeGraphDrawers,
+  type ModelSettingsTarget,
+} from './weaveHelpers';
 import {
   formatRedoTooltip,
   formatUndoTooltip,
@@ -165,7 +169,7 @@ interface Props {
   onObservation: (id: string) => void;
   onClear: () => void;
   onOpenMemorySettings?: () => void;
-  onOpenModelSettings?: () => void;
+  onOpenModelSettings?: (target?: ModelSettingsTarget) => void;
   onOpenWatchedFolders?: () => void;
   onStartFolderImport?: () => void;
   onStartChatWithGraphContext?: (context: KbNodesChatContextPayload) => void;

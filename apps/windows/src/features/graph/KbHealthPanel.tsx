@@ -188,7 +188,7 @@ export function KbHealthPanel({
             <small className="muted">
               {report.watched_folder_count > 0
                 ? `已启用 ${report.watched_folder_count} 个常驻目录只读增量同步`
-                : '可在「设置 → 记忆与数据」按需添加监控目录'}
+                : '可在「设置 → 记忆与资料 → 资料导入与工作目录」按需添加监控目录'}
             </small>
           </div>
 

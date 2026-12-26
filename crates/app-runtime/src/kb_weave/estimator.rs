@@ -132,7 +132,7 @@ pub(crate) fn select_weave_backend_probe(
         is_local_model: false,
         llm_ready: false,
         unavailable_reason: Some(
-            "尚未配置可用的大语言模型或已授权外部代理，可先前往「设置 → AI 模型与代理」连接模型，或使用底部「0 Token 本地去重」。".into(),
+            "尚未配置可用的大语言模型或已授权外部代理，可先前往「设置 → 模型与对话」连接模型，或使用底部「0 Token 本地去重」。".into(),
         ),
     }
 }
@@ -178,7 +178,7 @@ pub(crate) fn detect_active_weave_backend(
                     is_local_model: local,
                     llm_ready: false,
                     unavailable_reason: Some(
-                        "内置模型运行时尚未就绪，请先前往「设置 → AI 模型与代理」核对本地组件。".into(),
+                        "内置模型运行时尚未就绪，请先前往「设置 → 模型与对话 → 内置模型」核对本地组件。".into(),
                     ),
                 });
             }
@@ -188,7 +188,7 @@ pub(crate) fn detect_active_weave_backend(
                     is_local_model: false,
                     llm_ready: false,
                     unavailable_reason: Some(
-                        "尚未开启内置模型记忆读取授权，请在「设置 → AI 模型与代理」开启后再运行深度梳理。".into(),
+                        "尚未开启内置模型记忆读取授权，请在「设置 → 模型与对话 → 内置模型」开启后再运行深度梳理。".into(),
                     ),
                 });
             }
@@ -207,7 +207,7 @@ pub(crate) fn detect_active_weave_backend(
                 is_local_model: false,
                 llm_ready: false,
                 unavailable_reason: Some(format!(
-                    "当前已连接「{display_label}」，但尚未开启「允许外部代理读取相关长期记忆」授权；请前往「设置 → AI 模型与代理」开启记忆授权，或切换已授权的内置模型。"
+                    "当前已连接「{display_label}」，但尚未开启「允许外部代理读取相关长期记忆」授权；请前往「设置 → 模型与对话 → 外部代理」开启记忆授权，或切换已授权的内置模型。"
                 )),
             }
         } else {

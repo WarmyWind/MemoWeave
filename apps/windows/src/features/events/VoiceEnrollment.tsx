@@ -64,7 +64,7 @@ export function VoiceEnrollment({selection, segmentKey, onClose}: {
     {failure && <p className="detail-error" role="alert">{failure}</p>}
     {receipt ? <>
       <p role="status">已登记。已存 {receipt.sample_count} 段样本，来自 {receipt.independent_recordings} 次独立录音。</p>
-      <p className="muted">可在设置的「人物声纹」撤销授权。</p>
+      <p className="muted">可在「设置 → 采集与设备 → 语音与会议采集」中的「人物声纹」撤销授权。</p>
     </> : preview ? <>
       <p>{preview.person} · {(preview.duration_ms / 1000).toFixed(1)} 秒</p>
       <p>声纹特征加密保存在本机，用于识别后续发言。原录音按原有期限保留。</p>

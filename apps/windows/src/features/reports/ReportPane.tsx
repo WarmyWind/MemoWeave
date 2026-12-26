@@ -238,7 +238,7 @@ export function ReportPane({
         <div className="reading-empty">
           <div className="reading-empty-icon"><FileText size={20} strokeWidth={1.65} aria-hidden="true"/></div>
           <h2>工作汇报需要开启工作记忆</h2>
-          <p>在「设置 → 记忆与数据」开启本机工作记忆后，即可在对话中生成可溯源的工作汇报草稿。</p>
+          <p>在「设置 → 记忆与资料 → 工作记忆与备份清理」开启本机工作记忆后，即可在对话中生成可溯源的工作汇报草稿。</p>
         </div>
       </section>
     );

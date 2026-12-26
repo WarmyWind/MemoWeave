@@ -40,7 +40,7 @@ fn extraction_failed(failure: UnderstandingError) -> UiError {
         UnderstandingError::ProviderFailed(reason) => match reason {
             ProviderFailure::AuthenticationRequired => error(
                 "work_model_authentication_required",
-                "当前模型拒绝了交办分析请求。请在 LLM 设置检查登录或模型访问权限后重试。",
+                "当前模型拒绝了交办分析请求。请在「设置 → 模型与对话 → 内置模型」检查登录或模型访问权限后重试。",
             ),
             ProviderFailure::RateLimited => error(
                 "work_model_rate_limited",

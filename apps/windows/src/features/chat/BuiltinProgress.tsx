@@ -47,7 +47,7 @@ export function failureText(turn: BuiltinTurn) {
   if (turn.failure === 'timed_out') return '请求等待超时，请检查模型服务响应速度或网络后重试。';
   if (turn.failure === 'budget_exhausted') return '本次处理已达到运行预算上限，可分步继续。';
   const detail = turn.failure_detail;
-  if (detail?.http_status === 401 || detail?.http_status === 403) return 'API 密钥验证或权限未通过（HTTP 401/403），请在「设置 → 模型与对话」中核对密钥。';
+  if (detail?.http_status === 401 || detail?.http_status === 403) return 'API 密钥验证或权限未通过（HTTP 401/403），请在「设置 → 模型与对话 → 内置模型」中核对密钥。';
   if (detail?.http_status === 429) return '模型服务暂时触发限流（HTTP 429），请稍后重试。';
   if (detail?.code === 'model_admission_timeout') return '本次模型调用授权检查超时，请点击重试。';
   if (detail?.code === 'model_admission_denied') return '本次模型调用未获授权，请核对资料与模型配置。';

@@ -287,21 +287,34 @@ def pi_version(executable):
         proc.close()
 
 
+_HTTP_401_RE = re.compile(
+    r'(?:\b(?:http(?:/[0-9.]+)?|status|code|error|returned|response)\s*[:=]?\s*401\b|\b401\s+(?:unauthorized|unauthenticated)\b|\[401\])'
+)
+_PI_AUTH_NETWORK_HINTS = (
+    'fetch failed', 'econnrefused', 'econnreset', 'etimedout', 'enotfound',
+    'eai_again', 'enetunreach', 'ehostunreach', 'network', 'socket', 'dns', 'timeout',
+)
+
+
 def _is_auth_error_text(text):
     lower = str(text or '').lower()
-    return any(tok in lower for tok in (
+    if any(tok in lower for tok in (
         'unauthenticated', 'not authenticated', 'not logged in', 'login required',
         'missing auth', 'missing api key', 'no api key', 'invalid api key',
-        'invalid_grant', 'token expired', 'auth required', 'sign in', 'run /login',
-        'no credentials', 'unauthorized', '401',
-    ))
+        'invalid_grant', 'invalid_state', 'token expired', 'auth required',
+        'sign in', 'sign-in is no longer valid', 'run /login',
+        'no credentials', 'unauthorized', 'oauth refresh failed',
+    )):
+        return True
+    return bool(_HTTP_401_RE.search(lower))
 
 
 def classify_auth_error(text):
     lower = str(text or '').lower()
     if any(tok in lower for tok in (
-        'invalid_grant', 'token expired', 'auth expired', 'session expired',
-        'oauth expired', 'expired', 'revoked', 'refresh_token', 'refresh failed',
+        'invalid_grant', 'invalid_state', 'token expired', 'auth expired', 'session expired',
+        'oauth expired', 'oauth refresh failed', 'sign-in is no longer valid',
+        'expired', 'revoked', 'refresh_token', 'refresh failed',
     )):
         return 'expired'
     if _is_auth_error_text(lower) or 'missing_authentication' in lower:
@@ -309,13 +322,13 @@ def classify_auth_error(text):
     return 'unknown'
 
 
-def pi_auth_check(executable, provider=None, model=None, timeout=8.0):
-    """Read-only `pi auth check --json --no-refresh` probe (never passes --credentials)."""
+def pi_auth_check(executable, provider=None, model=None, timeout=12.0):
+    """Read-only `pi auth check --json` probe (refreshes OAuth if needed; never passes --credentials)."""
     try:
         cmd, target = _launch_args(executable)
     except ProtocolFailure:
         return 'unknown', None
-    args = cmd + ['auth', 'check', '--json', '--no-refresh']
+    args = cmd + ['auth', 'check', '--json']
     prov = (provider or '').strip()
     mod = (model or '').strip()
     if prov:
@@ -324,7 +337,7 @@ def pi_auth_check(executable, provider=None, model=None, timeout=8.0):
         args.extend(['--model', mod])
     if not prov and not mod:
         args.extend(['--provider', 'google-ai-ultra'])
-    env = _pi_env(offline=True)
+    env = _pi_env(offline=False)
     proc = JobProcess(args, str(target.parent), env, max_processes=6, max_memory_mb=1024)
     proc.stdin.close()
     try:
@@ -335,11 +348,14 @@ def pi_auth_check(executable, provider=None, model=None, timeout=8.0):
         deadline = time.monotonic() + float(timeout)
         while proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.015)
-        if proc.poll() is None:
+        timed_out = proc.poll() is None
+        if timed_out:
             proc.kill()
         code = proc.wait(timeout=2)
         proc.terminate()
         t1.join(timeout=1); t2.join(timeout=1)
+        if timed_out:
+            return 'unknown', None
         out = (out_b[0] if out_b else b'').decode('utf8', errors='replace').strip()
         err = (err_b[0] if err_b else b'').decode('utf8', errors='replace').strip()
         data = None
@@ -353,9 +369,12 @@ def pi_auth_check(executable, provider=None, model=None, timeout=8.0):
         status = str((data or {}).get('status') or '').strip().lower()
         reason = str((data or {}).get('reason') or (data or {}).get('error') or '')
         combined = f'{status} {reason} {err}'.strip()
+        low_combined = combined.lower()
         label = 'Google AI Ultra' if (prov == 'google-ai-ultra' or (data or {}).get('provider') == 'google-ai-ultra') else (prov or 'Pi CLI')
         if status == 'ready' or (code == 0 and out.lower() == 'ready'):
             return 'ready', None
+        if any(tok in low_combined for tok in _PI_AUTH_NETWORK_HINTS):
+            return 'unknown', None
         if status == 'invalid' or classify_auth_error(combined) == 'expired':
             return 'expired', f'{label} 授权已过期，请重新登录后点击重新检测。'
         if status == 'not_ready' or code in (1, 2):

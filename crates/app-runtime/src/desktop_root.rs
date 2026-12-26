@@ -256,11 +256,28 @@ impl DesktopRoot {
     }
     pub(crate) fn weave_external_backend_transport(
         &self,
-    ) -> Option<(Arc<crate::codex_dispatch::CodexTransport>, bool)> {
+    ) -> Option<(&'static str, Arc<crate::codex_dispatch::CodexTransport>, bool)> {
         let rt = self.agent.lock().ok()?;
         let r = rt.as_ref()?;
         let allowed = self.weave_external_provider_allowed(&r.backend.model_provider);
-        Some((r.transport.clone(), allowed))
+        Some((r.harness_id, r.transport.clone(), allowed))
+    }
+    pub(crate) fn report_external_weave_auth_result(
+        &self,
+        harness_id: &str,
+        succeeded: bool,
+        code: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let updated = if succeeded {
+            self.discovery.clear_runtime_auth_override(harness_id)
+        } else {
+            self.discovery
+                .mark_runtime_auth_failure(harness_id, code, detail)
+        };
+        if updated {
+            self.notify_agent_state_changed();
+        }
     }
     pub(crate) fn kb_undo_lock(
         &self,
@@ -1026,7 +1043,25 @@ impl DesktopRoot {
             && self.kb_weave.quiescent()
     }
     fn restrict_local_before_exit(&self) {
+        // Phase 1: fire ALL non-blocking stop/cancel signals immediately so every background
+        // worker, audio/screen capture, LLM session, and weave run unwinds in parallel.
         let _ = self.works.suspend();
+        self.kb_weave.signal_exit_stop_nonblocking();
+        self.audio.restrict();
+        self.screen.restrict();
+        self.pi.request_global_stop();
+        self.llm.request_global_stop();
+        self.imports.request_global_stop();
+        self.llm.cancel();
+        let _ = self.invalidate_chat();
+        self.phone_sync.stop_processing();
+        self.import_analysis.stop();
+        self.import_memory.stop();
+        self.copy_publisher.close_all();
+        self.imports.stop_batches();
+        self.signal_agent_state();
+
+        // Phase 2: join blocking workers & tear down schedulers/sockets after Phase 1 signals.
         self.kb_weave.request_stop();
         let remote_sched = self
             .remote_backup_scheduler
@@ -1043,22 +1078,11 @@ impl DesktopRoot {
         self.stop_local_mcp_if_running();
         self.perception_watcher.stop();
         self.task_associations.stop();
-        self.audio.restrict();
-        self.screen.restrict();
-        self.pi.request_global_stop();
-        self.llm.request_global_stop();
-        self.imports.request_global_stop();
-        self.llm.cancel();
-        let _ = self.invalidate_chat();
-        self.phone_sync.stop_processing();
         self.phone_sync.close();
-        if let Some(reminders)=&self.reminders {reminders.stop();}
+        if let Some(reminders) = &self.reminders {
+            reminders.stop();
+        }
         self.notice_health.stop();
-        self.import_analysis.stop();
-        self.import_memory.stop();
-        self.copy_publisher.close_all();
-        self.imports.stop_batches();
-        self.signal_agent_state();
     }
 }
 impl Drop for DesktopRoot {

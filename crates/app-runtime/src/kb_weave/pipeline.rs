@@ -226,13 +226,28 @@ fn invoke_once(
             .complete_text_readonly_metered(prompt, timeout, cancel)
     };
     let call_external =
-        |transport: Arc<crate::codex_dispatch::CodexTransport>| -> Result<MeteredCompletion, ReadonlyLlmError> {
-            transport.invoke_readonly_json_metered(prompt, timeout, cancel)
+        |harness_id: &'static str,
+         transport: Arc<crate::codex_dispatch::CodexTransport>|
+         -> Result<MeteredCompletion, ReadonlyLlmError> {
+            let res = transport.invoke_readonly_json_metered(prompt, timeout, cancel);
+            match &res {
+                Ok(_) => root.report_external_weave_auth_result(harness_id, true, None, None),
+                Err(err) if err.kind == ReadonlyLlmErrorKind::AuthOrQuota => {
+                    root.report_external_weave_auth_result(
+                        harness_id,
+                        false,
+                        err.raw_code.as_deref(),
+                        err.raw_detail.as_deref(),
+                    );
+                }
+                Err(_) => {}
+            }
+            res
         };
 
     if prefer_external {
-        if let Some((transport, true)) = external_state {
-            return call_external(transport);
+        if let Some((harness_id, transport, true)) = external_state {
+            return call_external(harness_id, transport);
         }
         if !explicit_external && matches!(builtin_state, Some((true, true))) {
             return call_builtin();
@@ -240,20 +255,20 @@ fn invoke_once(
         if external_state.is_some() {
             return Err(ReadonlyLlmError::new(
                 ReadonlyLlmErrorKind::AuthOrQuota,
-                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启记忆授权后点击「继续梳理」。",
+                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」开启记忆授权后点击「继续梳理」。",
             ));
         }
         if !explicit_external && let Some((runtime_ready, consented)) = builtin_state {
             if !runtime_ready {
                 return Err(ReadonlyLlmError::new(
                     ReadonlyLlmErrorKind::Unavailable,
-                    "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对组件后重试。",
+                    "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」核对组件后重试。",
                 ));
             }
             if !consented {
                 return Err(ReadonlyLlmError::new(
                     ReadonlyLlmErrorKind::AuthOrQuota,
-                    "内置模型尚未开启记忆读取授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启授权后点击「继续梳理」。",
+                    "内置模型尚未开启记忆读取授权，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」开启授权后点击「继续梳理」。",
                 ));
             }
         }
@@ -261,34 +276,34 @@ fn invoke_once(
         if matches!(builtin_state, Some((true, true))) {
             return call_builtin();
         }
-        if !explicit_builtin && let Some((transport, true)) = external_state {
-            return call_external(transport);
+        if !explicit_builtin && let Some((harness_id, transport, true)) = external_state {
+            return call_external(harness_id, transport);
         }
         if let Some((runtime_ready, consented)) = builtin_state {
             if !runtime_ready {
                 return Err(ReadonlyLlmError::new(
                     ReadonlyLlmErrorKind::Unavailable,
-                    "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → AI 模型与代理」核对组件后重试。",
+                    "内置模型运行时尚未就绪，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」核对组件后重试。",
                 ));
             }
             if !consented {
                 return Err(ReadonlyLlmError::new(
                     ReadonlyLlmErrorKind::AuthOrQuota,
-                    "内置模型尚未开启记忆读取授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启授权后点击「继续梳理」。",
+                    "内置模型尚未开启记忆读取授权，已安全保存进度；请前往「设置 → 模型与对话 → 内置模型」开启授权后点击「继续梳理」。",
                 ));
             }
         }
         if !explicit_builtin && external_state.is_some() {
             return Err(ReadonlyLlmError::new(
                 ReadonlyLlmErrorKind::AuthOrQuota,
-                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → AI 模型与代理」开启记忆授权后点击「继续梳理」。",
+                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」开启记忆授权后点击「继续梳理」。",
             ));
         }
     }
 
     Err(ReadonlyLlmError::new(
         ReadonlyLlmErrorKind::Unavailable,
-        "尚未配置可用的深度梳理模型，已安全保存进度；请前往「设置 → AI 模型与代理」连接模型后再继续。",
+        "尚未配置可用的深度梳理模型，已安全保存进度；请前往「设置 → 模型与对话」连接模型后再继续。",
     ))
 }
 

@@ -503,7 +503,7 @@ impl RootMobileCompanion {
         if trimmed.contains("音频") && trimmed.contains("保留") && trimmed.contains("天") {
             if extract_digits(trimmed).is_some() {
                 return Some((
-                    "修改数据保留期限属于敏感数据策略变更，请在电脑端「设置 → 记忆与数据」中本地确认修改，暂不支持通过手机远程直接更改。".into(),
+                    "修改数据保留期限属于敏感数据策略变更，请在电脑端「设置 → 记忆与资料 → 工作记忆与备份清理」中本地确认修改，暂不支持通过手机远程直接更改。".into(),
                     "织记桌面控制".into(),
                     Some("需在电脑端本地确认".into()),
                 ));
@@ -579,7 +579,7 @@ impl RootMobileCompanion {
         if !root.profile.memory_allowed(Stage::QueryDisplay) {
             return Ok((
                 vec![],
-                Some("电脑端尚未开启工作记忆，请在电脑端「设置 → 记忆与数据」开启后同步待办。".into()),
+                Some("电脑端尚未开启工作记忆，请在电脑端「设置 → 记忆与资料 → 工作记忆与备份清理」开启后同步待办。".into()),
                 false,
             ));
         }
@@ -618,7 +618,7 @@ impl RootMobileCompanion {
             }
             Err(err) if err.code == "owner_profile_required" => Ok((
                 vec![],
-                Some("请先在电脑端「设置 → 个人与提醒」设置你的称呼，即可同步个人待办。".into()),
+                Some("请先在电脑端「设置 → 个人与偏好 → 个人称呼与画像」设置你的称呼，即可同步个人待办。".into()),
                 false,
             )),
             Err(err) => Ok((vec![], Some(err.message), false)),

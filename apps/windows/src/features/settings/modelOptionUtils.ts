@@ -9,10 +9,10 @@ function utf8Bytes(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-export function encodeModel(provider: string, model: string): string {
-  const m = model.trim();
+export function encodeModel(provider?: string | null, model?: string | null): string {
+  const m = (model ?? '').trim();
   if (!m) return '';
-  return `${provider.trim()}${MODEL_SEP}${m}`;
+  return `${(provider ?? '').trim()}${MODEL_SEP}${m}`;
 }
 
 export function decodeModel(value: string): { provider: string; model: string } | null {
@@ -48,6 +48,7 @@ export function buildHarnessModelOptions(
   const seen = new Set<string>();
   const merged: AgentModelOption[] = [];
   for (const opt of rawModels) {
+    if (!opt) continue;
     const key = encodeModel(opt.provider, opt.id);
     if (!key || seen.has(key)) continue;
     seen.add(key);
@@ -55,13 +56,13 @@ export function buildHarnessModelOptions(
   }
   const curKey = encodeModel(current.provider, current.model);
   if (curKey && !seen.has(curKey)) {
-    merged.unshift({ provider: current.provider.trim(), id: current.model.trim(), label: current.model.trim() });
+    merged.unshift({ provider: (current.provider ?? '').trim(), id: (current.model ?? '').trim(), label: (current.model ?? '').trim() });
   }
-  const providers = new Set(merged.map(m => m.provider.trim()).filter(Boolean));
+  const providers = new Set(merged.map(m => (m.provider ?? '').trim()).filter(Boolean));
   const multiProvider = providers.size > 1;
   const options = merged.map(m => {
     const base = m.label || m.id;
-    const prov = m.provider.trim();
+    const prov = (m.provider ?? '').trim();
     return {
       value: encodeModel(prov, m.id),
       label: multiProvider && prov ? `${prov} / ${base}` : base,

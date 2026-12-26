@@ -94,7 +94,7 @@ impl DesktopRoot {
         if !self.profile.memory_allowed(Stage::QueryDisplay) {
             return Err(error(
                 "memory_disabled",
-                "请先在“设置 → 记忆与数据”中开启工作记忆。",
+                "请先在「设置 → 记忆与资料 → 工作记忆与备份清理」中开启工作记忆。",
             ));
         }
         let stamp = self.profile.policy().cache_stamp().map_err(|_| unavailable())?;
