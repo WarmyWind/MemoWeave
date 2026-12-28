@@ -450,7 +450,7 @@ impl KbStore {
                             workstreams_upserted,insights_created,cursor_json,pause_reason,
                             error_message,started_ms,updated_ms,finished_ms
                      FROM kbg_weave_runs
-                     WHERE status='paused'
+                     WHERE status IN ('paused', 'failed')
                      ORDER BY updated_ms DESC
                      LIMIT 1",
                     [],

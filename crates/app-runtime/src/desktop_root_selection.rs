@@ -236,6 +236,12 @@ impl DesktopRoot {
                             allow_recomputed,
                         )?;
                     let saved_binding = runtime.binding.clone();
+                    // Restore any previously user-approved background consent for the target
+                    // provider BEFORE exposing `runtime` via `install_agent` so an active deep
+                    // weave never observes a transient unauthorized window mid-switch.
+                    self.restore_saved_harness_background_if_eligible(
+                        &runtime.backend.model_provider,
+                    );
                     self.invalidate_chat()?;
                     self.install_agent(runtime)?;
                     saved_binding
@@ -273,20 +279,8 @@ impl DesktopRoot {
                 .lock()
                 .ok()
                 .and_then(|a| a.as_ref().map(|r| r.backend.model_provider.clone()));
-            if let Some(prov) = active_provider
-                && let Some(&(_, wants_bg)) = self.load_harness_auth_prefs().get(&prov)
-                && wants_bg
-                && self.profile.memory_allowed(Stage::QueryDisplay)
-                && crate::desktop_agent::allowed(&self.profile, &prov)
-                && !crate::agent_background::allowed(&self.profile, &prov)
-                && let Ok(snapshot) = self.profile.policy().snapshot()
-                && let Ok(grants) = crate::agent_background::grants(snapshot.clone(), Some(&prov))
-            {
-                let _ = self.profile.policy().replace_grants(
-                    snapshot.epochs.policy,
-                    grants,
-                    "restore-previously-authorized-harness-background",
-                );
+            if let Some(prov) = active_provider {
+                self.restore_saved_harness_background_if_eligible(&prov);
             }
         }
         if backend == "builtin_pi"
@@ -301,6 +295,36 @@ impl DesktopRoot {
             .map_err(|_| unavailable())?;
         drop(_switch);
         self.notify_agent_state_changed();
+        // Notify any active AI Deep Weave worker so it immediately hands off from the
+        // previous agent onto the newly selected backend instead of stalling on the old call.
+        self.kb_weave.signal_backend_switched();
         self.agent_selection()
+    }
+
+    pub(crate) fn restore_saved_harness_background_if_eligible(&self, provider: &str) -> bool {
+        let Some(&(_, wants_bg)) = self.load_harness_auth_prefs().get(provider) else {
+            return false;
+        };
+        if !wants_bg
+            || !self.profile.memory_allowed(Stage::QueryDisplay)
+            || !crate::desktop_agent::allowed(&self.profile, provider)
+            || crate::agent_background::allowed(&self.profile, provider)
+        {
+            return false;
+        }
+        let Ok(snapshot) = self.profile.policy().snapshot() else {
+            return false;
+        };
+        let Ok(grants) = crate::agent_background::grants(snapshot.clone(), Some(provider)) else {
+            return false;
+        };
+        self.profile
+            .policy()
+            .replace_grants(
+                snapshot.epochs.policy,
+                grants,
+                "restore-previously-authorized-harness-background",
+            )
+            .is_ok()
     }
 }

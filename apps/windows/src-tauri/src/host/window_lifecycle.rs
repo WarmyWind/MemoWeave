@@ -13,6 +13,74 @@ use tauri::{
 };
 
 const CLOSE_EVENT: &str = "memoweave-desktop-close";
+pub(crate) const DEFAULT_WINDOW_WIDTH: f64 = 1200.0;
+pub(crate) const DEFAULT_WINDOW_HEIGHT: f64 = 760.0;
+pub(crate) const MIN_WINDOW_WIDTH: f64 = 960.0;
+pub(crate) const MIN_WINDOW_HEIGHT: f64 = 640.0;
+const INITIAL_WORK_AREA_MARGIN: f64 = 48.0;
+const INITIAL_WORK_AREA_MAX_RATIO: f64 = 0.88;
+
+/// Computes a consistent floating default logical window size that never fills
+/// or overflows high-DPI monitors (e.g. 2880x1800 @ 200% -> 1440x852 logical
+/// work area) while preserving comfortable desktop proportions.
+pub(crate) fn compute_initial_window_logical_size(
+    work_area_logical: Option<(f64, f64)>,
+) -> (f64, f64) {
+    let Some((work_w, work_h)) = work_area_logical else {
+        return (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    };
+    if !work_w.is_finite() || !work_h.is_finite() || work_w <= 0.0 || work_h <= 0.0 {
+        return (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    let max_w = (work_w - INITIAL_WORK_AREA_MARGIN)
+        .min(work_w * INITIAL_WORK_AREA_MAX_RATIO)
+        .max(0.0);
+    let max_h = (work_h - INITIAL_WORK_AREA_MARGIN)
+        .min(work_h * INITIAL_WORK_AREA_MAX_RATIO)
+        .max(0.0);
+    let width = DEFAULT_WINDOW_WIDTH
+        .min(max_w)
+        .max(MIN_WINDOW_WIDTH.min(work_w))
+        .round();
+    let height = DEFAULT_WINDOW_HEIGHT
+        .min(max_h)
+        .max(MIN_WINDOW_HEIGHT.min(work_h))
+        .round();
+    (width, height)
+}
+
+pub(super) fn apply_initial_window_geometry(window: &tauri::WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let work_logical = monitor.as_ref().map(|m| {
+        let work = m.work_area();
+        let scale = m.scale_factor().max(1.0);
+        (
+            work.size.width as f64 / scale,
+            work.size.height as f64 / scale,
+        )
+    });
+    let (width, height) = compute_initial_window_logical_size(work_logical);
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)));
+    if let Some(m) = monitor {
+        let work = m.work_area();
+        let scale = m.scale_factor().max(1.0);
+        let phys_w = (width * scale).round();
+        let phys_h = (height * scale).round();
+        let x = work.position.x + ((work.size.width as f64 - phys_w) / 2.0).max(0.0).round() as i32;
+        let y =
+            work.position.y + ((work.size.height as f64 - phys_h) / 2.0).max(0.0).round() as i32;
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+    } else {
+        let _ = window.center();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseDisposition {
@@ -461,5 +529,48 @@ mod tests {
         assert_eq!(p4.token, p1.token);
         assert!(!p4.work_active);
         assert!(p4.stop_started);
+    }
+
+    #[test]
+    fn initial_window_size_stays_fixed_and_floating_across_hidpi_and_standard_monitors() {
+        // 2880x1800 @ 200% DPI (logical 1440x900, work area ~1440x852): must NOT fill the screen
+        let (w200, h200) = compute_initial_window_logical_size(Some((1440.0, 852.0)));
+        assert_eq!(w200, 1200.0);
+        assert_eq!(h200, 750.0);
+        assert!(w200 < 1440.0 - 48.0 && h200 < 852.0 - 48.0);
+
+        // 2880x1800 @ 175% DPI (logical work area ~1646x980): exact fixed default 1200x760
+        assert_eq!(
+            compute_initial_window_logical_size(Some((1646.0, 980.0))),
+            (1200.0, 760.0)
+        );
+
+        // 2880x1800 @ 150% DPI (logical work area ~1920x1152): exact fixed default 1200x760
+        assert_eq!(
+            compute_initial_window_logical_size(Some((1920.0, 1152.0))),
+            (1200.0, 760.0)
+        );
+
+        // 2880x1800 @ 225% DPI (logical work area ~1280x752): comfortably bounded, never maximized
+        let (w225, h225) = compute_initial_window_logical_size(Some((1280.0, 752.0)));
+        assert_eq!(w225, 1126.0);
+        assert_eq!(h225, 662.0);
+        assert!(w225 < 1280.0 && h225 < 752.0);
+
+        // 1920x1080 @ 125% DPI (logical work area ~1536x816): floats cleanly inside work area
+        assert_eq!(
+            compute_initial_window_logical_size(Some((1536.0, 816.0))),
+            (1200.0, 718.0)
+        );
+
+        // Missing or invalid monitor falls back to exact fixed default
+        assert_eq!(
+            compute_initial_window_logical_size(None),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        );
+        assert_eq!(
+            compute_initial_window_logical_size(Some((0.0, 900.0))),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        );
     }
 }

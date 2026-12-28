@@ -317,9 +317,17 @@ export function ConversationConnection({
         </div>
 
         {externalDisabled && (
-          <div className="model-switcher-enable-banner">
-            <span>{route} 对话权限尚未开启</span>
-            <button type="button" className="btn-primary" disabled={enabling} onClick={() => void enableExternalNow()}>
+          <div className="model-switcher-enable-banner" data-testid="model-switcher-enable-banner">
+            <div className="model-switcher-enable-copy">
+              <strong className="model-switcher-enable-agent">{route}</strong>
+              <span className="model-switcher-enable-desc">对话权限尚未开启</span>
+            </div>
+            <button
+              type="button"
+              className="btn-primary model-switcher-enable-btn"
+              disabled={enabling}
+              onClick={() => void enableExternalNow()}
+            >
               <Power size={12} strokeWidth={2} aria-hidden="true" />
               <span>{enabling ? '启用中…' : '立即启用'}</span>
             </button>

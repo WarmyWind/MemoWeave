@@ -33,7 +33,12 @@ MIN_NODE_VERSION = (22, 19, 0)
 VALID_THINKING_LEVELS = frozenset({'off', 'minimal', 'low', 'medium', 'high', 'xhigh'})
 _SCRIPT_SUFFIXES = ('.js', '.mjs', '.cjs')
 _SHIM_SUFFIXES = ('.cmd', '.ps1')
-_CLI_REL = ('node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js')
+_PKG_REL = ('node_modules', '@earendil-works', 'pi-coding-agent')
+_CLI_REL = (*_PKG_REL, 'dist', 'cli.js')
+_CLI_RELS = (
+    (*_PKG_REL, 'dist', 'bundle', 'cli.js'),
+    _CLI_REL,
+)
 _NODE_VERSION_CACHE = {}
 
 
@@ -93,6 +98,13 @@ def _find_node_executable(near_dir=None):
     found = shutil.which('node')
     if found:
         candidates.append(Path(found))
+    # Official Pi Windows managed installer deploys an isolated Node 22.x under %LOCALAPPDATA%\pi-node\current\
+    localappdata = (os.environ.get('LOCALAPPDATA') or '').strip()
+    if localappdata:
+        candidates.append(Path(localappdata) / 'pi-node' / 'current' / 'node.exe')
+    userprofile = (os.environ.get('USERPROFILE') or '').strip()
+    if userprofile:
+        candidates.append(Path(userprofile) / 'AppData' / 'Local' / 'pi-node' / 'current' / 'node.exe')
     candidates.append(Path(r'C:\Program Files\nodejs\node.exe'))
     parents = Path(__file__).resolve().parents
     if len(parents) > 3:
@@ -128,21 +140,75 @@ def _find_node_executable(near_dir=None):
     raise ProtocolFailure('missing_node_runtime')
 
 
+def _resolve_package_cli(base_dir):
+    for rel in _CLI_RELS:
+        direct = base_dir.joinpath(*rel)
+        if direct.is_file():
+            try:
+                resolved = direct.resolve(strict=True)
+                if _is_local_file(resolved):
+                    return resolved
+            except OSError:
+                continue
+    pkg_dir = base_dir.joinpath(*_PKG_REL)
+    pkg_json = pkg_dir / 'package.json'
+    if pkg_json.is_file():
+        try:
+            if pkg_json.stat().st_size <= 256 << 10:
+                meta = json.loads(pkg_json.read_text(encoding='utf8', errors='replace'))
+                bin_field = meta.get('bin') if isinstance(meta, dict) else None
+                rel_entry = None
+                if isinstance(bin_field, str):
+                    rel_entry = bin_field.strip()
+                elif isinstance(bin_field, dict):
+                    val = bin_field.get('pi')
+                    if isinstance(val, str):
+                        rel_entry = val.strip()
+                if rel_entry:
+                    pkg_root = pkg_dir.resolve(strict=True)
+                    target = (pkg_root / rel_entry.replace('\\', '/')).resolve(strict=True)
+                    target.relative_to(pkg_root)
+                    if _is_local_file(target) and target.suffix.lower() in _SCRIPT_SUFFIXES:
+                        return target
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return None
+
+
 def _resolve_shim_script(shim_path):
-    direct = shim_path.parent.joinpath(*_CLI_REL)
-    if direct.is_file():
-        return direct.resolve(strict=True)
+    pkg_cli = _resolve_package_cli(shim_path.parent)
+    if pkg_cli is not None:
+        return pkg_cli
     try:
         if shim_path.stat().st_size <= 64 << 10:
             text = shim_path.read_text(encoding='utf8', errors='replace')
-            m = re.search(r'(?:%dp0%|\$basedir)[\\/]+([^\s"\']+\.(?:m|c)?js)', text, re.I)
-            if m:
-                rel = m[1].replace('\\', '/').lstrip('/')
-                target = (shim_path.parent / rel).resolve(strict=True)
-                if _is_local_file(target):
-                    return target
+            patterns = (
+                # Matches %~dp0pi-launcher.js, %~dp0\node_modules\..., %dp0%\..., $basedir/...
+                r'(?:%~?dp0%?|(?:\$basedir)|(?:\$PSScriptRoot))[\\/]*([^\s"\'()]+\.(?:m|c)?js)',
+                # Matches PowerShell: Join-Path $basedir "pi-launcher.js" / Join-Path -Path $basedir -ChildPath "..."
+                r'Join-Path\s+(?:-Path\s+)?(?:\$basedir|\$PSScriptRoot)\s+(?:-ChildPath\s+)?["\']?([^\s"\'()]+\.(?:m|c)?js)["\']?',
+            )
+            for pat in patterns:
+                m = re.search(pat, text, re.I)
+                if m:
+                    rel = m[1].replace('\\', '/').lstrip('/')
+                    try:
+                        target = (shim_path.parent / rel).resolve(strict=True)
+                    except OSError:
+                        continue
+                    if _is_local_file(target) and target.suffix.lower() in _SCRIPT_SUFFIXES:
+                        return target
     except OSError:
         pass
+    # Official Pi managed install (irm https://pi.dev/install.ps1 | iex) places pi-launcher.js next to pi.cmd/pi.ps1
+    launcher = shim_path.parent / 'pi-launcher.js'
+    if launcher.is_file():
+        try:
+            resolved = launcher.resolve(strict=True)
+            if _is_local_file(resolved):
+                return resolved
+        except OSError:
+            pass
     raise ProtocolFailure('invalid_executable')
 
 
@@ -172,22 +238,56 @@ def resolve_pi_launch(executable):
 
 def default_pi_executable():
     candidates = []
-    found = shutil.which('pi')
-    if found:
-        candidates.append(Path(found))
-    appdata = os.environ.get('APPDATA')
-    if appdata:
-        candidates.append(Path(appdata) / 'npm' / 'pi.cmd')
-        candidates.append(Path(appdata) / 'npm' / 'pi.ps1')
-        candidates.append(Path(appdata) / 'npm' / Path(*_CLI_REL))
-    userprofile = os.environ.get('USERPROFILE')
+    for name in ('pi', 'pi.cmd', 'pi.ps1'):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    # Official Pi managed install: PI_CODING_AGENT_DIR/bin and %USERPROFILE%\.pi\agent\bin
+    agent_dir = (os.environ.get('PI_CODING_AGENT_DIR') or '').strip()
+    if agent_dir:
+        bin_dir = Path(agent_dir) / 'bin'
+        candidates.extend((
+            bin_dir / 'pi-launcher.js',
+            bin_dir / 'pi.cmd',
+            bin_dir / 'pi.ps1',
+        ))
+    userprofile = (os.environ.get('USERPROFILE') or '').strip()
     if userprofile:
-        candidates.append(Path(userprofile) / 'AppData' / 'Roaming' / 'npm' / 'pi.cmd')
+        managed_bin = Path(userprofile) / '.pi' / 'agent' / 'bin'
+        candidates.extend((
+            managed_bin / 'pi-launcher.js',
+            managed_bin / 'pi.cmd',
+            managed_bin / 'pi.ps1',
+        ))
+    appdata = (os.environ.get('APPDATA') or '').strip()
+    if appdata:
+        npm_dir = Path(appdata) / 'npm'
+        candidates.append(npm_dir / 'pi.cmd')
+        candidates.append(npm_dir / 'pi.ps1')
+        pkg_cli = _resolve_package_cli(npm_dir)
+        if pkg_cli is not None:
+            candidates.append(pkg_cli)
+        for rel in _CLI_RELS:
+            candidates.append(npm_dir / Path(*rel))
+    if userprofile:
+        roaming_npm = Path(userprofile) / 'AppData' / 'Roaming' / 'npm'
+        candidates.append(roaming_npm / 'pi.cmd')
+        candidates.append(roaming_npm / 'pi.ps1')
+        pkg_cli = _resolve_package_cli(roaming_npm)
+        if pkg_cli is not None:
+            candidates.append(pkg_cli)
+        for rel in _CLI_RELS:
+            candidates.append(roaming_npm / Path(*rel))
+    seen = set()
     for cand in candidates:
         try:
             resolved = cand.resolve(strict=True)
             if not _is_local_file(resolved):
                 continue
+            key = str(resolved).lower()
+            if key in seen:
+                continue
+            seen.add(key)
             suf = resolved.suffix.lower()
             if suf == '.exe' or suf in _SCRIPT_SUFFIXES:
                 return str(resolved)

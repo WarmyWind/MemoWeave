@@ -105,7 +105,7 @@ def inspect(agent, label, candidate):
     if not candidate:
         return result
     try:
-        allowed = ('.exe', '.cmd', '.js', '.mjs', '.cjs') if agent == 'pi' else ('.exe',)
+        allowed = ('.exe', '.cmd', '.ps1', '.js', '.mjs', '.cjs') if agent == 'pi' else ('.exe',)
         executable = normal_executable(candidate, allowed_suffixes=allowed)
         if agent == 'pi':
             binding = pi_executable_binding(executable)

@@ -624,3 +624,24 @@ test('G2-G1, G2-G2 & G1-G2: shouldRefitOnViewportResize, Ego pinned new-node wir
   assert.match(specBlock, /\.memory-graph \.graph-heading \.graph-search\s*\{[^}]*min-width:\s*96px;/s);
   assert.match(specBlock, /\.graph-floating-legend\s*\{[^}]*max-width:\s*calc\(100%\s*-\s*268px\);/s);
 });
+
+// ---------------------------------------------------------------------------
+// R3 Polish: Default Fixed Window Size & Agent Enable Banner Non-Wrap Layout
+// ---------------------------------------------------------------------------
+test('R3: default window geometry is fixed (1200x760, centered, unmaximized) and agent enable banner prevents awkward text/button wrap', () => {
+  const tauriConf = JSON.parse(fs.readFileSync(path.resolve(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const win = tauriConf.app?.windows?.[0];
+  assert.ok(win, 'tauri.conf.json must define main window');
+  assert.equal(win.width, 1200);
+  assert.equal(win.height, 760);
+  assert.equal(win.center, true);
+  assert.equal(win.maximized, false);
+
+  const turnSrc = fs.readFileSync(path.resolve(root, 'src/features/chat/TurnFeedback.tsx'), 'utf8');
+  assert.ok(turnSrc.includes('className="model-switcher-enable-copy"'));
+  assert.ok(turnSrc.includes('className="btn-primary model-switcher-enable-btn"'));
+
+  const chatCss = fs.readFileSync(path.resolve(root, 'src/features/chat/chat-flagship.css'), 'utf8');
+  assert.match(chatCss, /\.model-switcher-popover\s*\{\s*width:\s*min\(352px,\s*calc\(100vw\s*-\s*24px\)\)\s*!important;\s*\}/);
+  assert.match(chatCss, /\.model-switcher-enable-btn\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap;[^}]*word-break:\s*keep-all;/s);
+});

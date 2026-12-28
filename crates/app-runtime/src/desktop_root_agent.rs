@@ -887,7 +887,7 @@ impl DesktopRoot {
         }
     }
 
-    pub(super) fn save_harness_auth_pref(
+    pub(crate) fn save_harness_auth_pref(
         &self,
         provider: &str,
         dialog: Option<bool>,
@@ -971,6 +971,7 @@ impl DesktopRoot {
         if let Some(prov) = active_provider.as_deref() {
             self.save_harness_auth_pref(prov, None, Some(enabled));
         }
+        self.kb_weave.signal_backend_switched();
         self.agent_settings()
     }
     pub(super) fn set_agent_settings(
@@ -1056,6 +1057,9 @@ impl DesktopRoot {
         result.map_err(|_| error("settings_changed", "设置未能完成，请刷新并核对当前状态。"))?;
         if let Some(prov) = active_provider.as_deref() {
             self.save_harness_auth_pref(prov, Some(enabled), None);
+            if enabled {
+                self.restore_saved_harness_background_if_eligible(prov);
+            }
         }
         if enabled {
             let store = self.choice_store()?;
@@ -1072,6 +1076,7 @@ impl DesktopRoot {
                     .map_err(|_| unavailable())?;
             }
         }
+        self.kb_weave.signal_backend_switched();
         self.agent_settings()
     }
     fn resolve_bundled_pi_node_dir(&self) -> Option<PathBuf> {

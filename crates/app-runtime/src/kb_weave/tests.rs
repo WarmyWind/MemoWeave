@@ -1287,3 +1287,253 @@ fn stage4_prompt_maps_workstream_health_statuses_to_chinese() {
     assert!(p4.contains("[专项推进 | 已完成]"));
     assert!(!p4.contains("on_track"), "Stage 4 prompt must not echo raw on_track: {p4}");
 }
+
+#[test]
+fn mid_weave_backend_switch_aborts_old_inflight_and_completes_on_new_backend() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "note".into(),
+                title: "深度梳理中途切换代理验证".into(),
+                body: "在旧代理在途调用时切换外部代理，应立即中断旧调用并在新代理上无缝续跑直至完成。".into(),
+                occurred_date: today,
+                occurred_time: "19:20".into(),
+                tags: vec![],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let first_started = Arc::new(AtomicBool::new(false));
+    let first_aborted = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fs_cb = first_started.clone();
+    let fa_cb = first_aborted.clone();
+    let calls_cb = calls.clone();
+
+    let hook: WeaveLlmHook = Arc::new(move |prompt, cancel| {
+        let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+        if n == 0 {
+            // Simulate a slow in-flight call on Agent A that waits until aborted by backend switch
+            fs_cb.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if cancel.load(Ordering::Acquire) {
+                    fa_cb.store(true, Ordering::Release);
+                    return Err(ReadonlyLlmError::new(
+                        ReadonlyLlmErrorKind::Cancelled,
+                        "旧代理在途推理已中断",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Timeout,
+                "旧代理超时",
+            ));
+        }
+        let text = if prompt.contains("只读结构化提炼阶段") {
+            r#"{"entities":[],"claims":[],"relations":[]}"#
+        } else {
+            r#"{"relations":[],"workstreams":[],"insights":[]}"#
+        };
+        Ok(MeteredCompletion {
+            text: text.into(),
+            input_tokens: 120,
+            output_tokens: 45,
+            model_id: "gemini-4-neon".into(),
+            provider_id: "google-ai-ultra".into(),
+            latency_ms: 12,
+            usage_estimated: false,
+        })
+    });
+
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook.clone()), Some(("Codex · gpt-5".into(), false)));
+
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(1_000),
+            max_token_budget: Some(0),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(started.backend_label, "Codex · gpt-5");
+
+    // Wait until old Agent A call is actively in flight
+    let wait_start = std::time::Instant::now() + Duration::from_secs(5);
+    while !first_started.load(Ordering::Acquire) && std::time::Instant::now() < wait_start {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(first_started.load(Ordering::Acquire), "old backend call should have started");
+
+    // Simulate user switching external agent from Codex -> Pi CLI mid-weave!
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("Pi CLI · gemini-4-neon".into(), false)));
+    root.kb_weave_ref().signal_backend_switched();
+
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+    assert!(first_aborted.load(Ordering::Acquire), "old in-flight call must abort promptly on switch");
+
+    let DesktopView::KbWeaveStatus { run: Some(done) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(done.status, "completed", "run must finish seamlessly on new agent without pausing/failing");
+    assert_eq!(done.backend_label, "Pi CLI · gemini-4-neon", "backend_label must refresh to switched agent");
+    assert!(done.error_message.is_none());
+    assert!(done.pause_reason.is_none());
+    assert!(done.completed_items >= 1);
+}
+
+#[test]
+fn real_pause_wins_over_concurrent_backend_switch_signal() {
+    let (_dir, root) = open_enabled_root();
+    let today = current_shanghai_date();
+    ask(
+        &root,
+        DesktopAction::KbCreateTimelineEntry {
+            input: KbCreateTimelineEntryInput {
+                entry_type: "note".into(),
+                title: "暂停优先级不变量验证".into(),
+                body: "用户显式暂停必须严格优先于后台代理切换信号。".into(),
+                occurred_date: today,
+                occurred_time: "19:25".into(),
+                tags: vec![],
+                project_id: None,
+                person_ids: vec![],
+                todo_status: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_cb = entered.clone();
+    let hook: WeaveLlmHook = Arc::new(move |_prompt, cancel| {
+        entered_cb.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::Cancelled,
+                    "aborted",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(ReadonlyLlmError::new(ReadonlyLlmErrorKind::Timeout, "timeout"))
+    });
+    root.kb_weave_ref()
+        .set_test_llm_hook(Some(hook), Some(("Codex · gpt-5".into(), false)));
+
+    let DesktopView::KbWeaveStatus { run: Some(started) } = ask(
+        &root,
+        DesktopAction::KbStartWeaveRun {
+            scope: Some("recent_7d".into()),
+            confirmed_token_estimate: Some(1_000),
+            max_token_budget: Some(0),
+            engine_override: None,
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+
+    let wait_start = std::time::Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::Acquire) && std::time::Instant::now() < wait_start {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(entered.load(Ordering::Acquire));
+
+    // Fire BOTH backend switch AND real user pause; real pause must win cleanly.
+    root.kb_weave_ref().signal_backend_switched();
+    ask(
+        &root,
+        DesktopAction::KbPauseOrCancelWeaveRun {
+            run_id: started.run_id.clone(),
+            cancel: false,
+        },
+    )
+    .unwrap();
+
+    assert!(root.kb_weave_ref().wait_for_idle(Duration::from_secs(10)));
+    let DesktopView::KbWeaveStatus { run: Some(paused) } = ask(
+        &root,
+        DesktopAction::KbGetWeaveStatus {
+            run_id: Some(started.run_id),
+        },
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.pause_reason.as_deref(), Some("user_paused"));
+}
+
+#[test]
+fn restore_saved_harness_background_restores_remembered_provider_without_overgranting_new_provider() {
+    use memoweave_domain::GrantId;
+    use memoweave_policy::{Grant, Permission, UseScope};
+
+    let (_dir, root) = open_enabled_root();
+
+    // Grant dialog permissions for BOTH "google-ai-ultra" (previously consented to background)
+    // and "google-antigravity" (never consented to background).
+    let snap = root.profile().policy().snapshot().unwrap();
+    let mut grants = snap.grants.clone();
+    for prov in ["google-ai-ultra", "google-antigravity"] {
+        for (resource, permission) in [
+            (crate::desktop_agent::agent_resource(), Permission::Execution),
+            (crate::desktop_agent::agent_resource(), Permission::Cloud),
+            (crate::desktop_agent::question_resource(), Permission::Memory),
+            (crate::desktop_agent::question_resource(), Permission::Cloud),
+        ] {
+            grants.push(Grant {
+                id: GrantId::new(),
+                permission,
+                resources: std::collections::BTreeSet::from([resource]),
+                purposes: std::collections::BTreeSet::from(["work_question".into()]),
+                use_scope: UseScope::LongTerm,
+                external_providers: std::collections::BTreeSet::from([prov.to_owned()]),
+                expires_at: None,
+                revoked: false,
+            });
+        }
+    }
+    root.profile()
+        .policy()
+        .replace_grants(snap.epochs.policy, grants, "test-seed-dialog-grants")
+        .unwrap();
+
+    // Save remembered background consent ONLY for "google-ai-ultra"
+    root.save_harness_auth_pref("google-ai-ultra", Some(true), Some(true));
+    assert!(!crate::agent_background::allowed(root.profile(), "google-ai-ultra"));
+    assert!(!crate::agent_background::allowed(root.profile(), "google-antigravity"));
+
+    // Restoring for previously-consented provider succeeds immediately
+    assert!(root.restore_saved_harness_background_if_eligible("google-ai-ultra"));
+    assert!(crate::agent_background::allowed(root.profile(), "google-ai-ultra"));
+
+    // Never-consented provider MUST NOT be silently granted background consent
+    assert!(!root.restore_saved_harness_background_if_eligible("google-antigravity"));
+    assert!(!crate::agent_background::allowed(root.profile(), "google-antigravity"));
+    // Existing grant for google-ai-ultra stays intact
+    assert!(crate::agent_background::allowed(root.profile(), "google-ai-ultra"));
+}

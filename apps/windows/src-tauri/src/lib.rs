@@ -187,10 +187,11 @@ mod host {
             .manage(Bridge(core.clone()))
             .manage(window_lifecycle::WindowLifecycle::default())
             .setup(move |app| {
-                if started_autostart
-                    && let Some(window) = app.get_webview_window("main")
-                {
-                    let _ = window.hide();
+                if let Some(window) = app.get_webview_window("main") {
+                    window_lifecycle::apply_initial_window_geometry(&window);
+                    if started_autostart {
+                        let _ = window.hide();
+                    }
                 }
                 window_lifecycle::install_tray(app, core.native_perception_paused());
                 let handle = app.handle().clone();

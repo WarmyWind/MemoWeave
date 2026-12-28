@@ -111,6 +111,72 @@ fn sleep_with_cancel(
     true
 }
 
+const MAX_BACKEND_SWITCHES_PER_CALL: usize = 6;
+
+fn is_real_stop(root: &DesktopRoot, pause: &AtomicBool, cancel: &AtomicBool) -> bool {
+    root.is_globally_stopped()
+        || cancel.load(Ordering::Acquire)
+        || pause.load(Ordering::Acquire)
+}
+
+/// Safely clears `abort_in_flight` after a backend switch handoff only if no real Pause,
+/// Cancel, or Emergency Stop raced concurrently. Returns `false` if a real stop occurred.
+fn clear_abort_for_backend_switch(
+    root: &DesktopRoot,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    abort_in_flight: &AtomicBool,
+) -> bool {
+    if is_real_stop(root, pause, cancel) {
+        return false;
+    }
+    abort_in_flight.store(false, Ordering::Release);
+    if is_real_stop(root, pause, cancel) {
+        abort_in_flight.store(true, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Waits briefly for an active `select_agent` lock or immediate frontend follow-up
+/// `set_agent_settings(true)` IPC tick to settle after a backend switch, exiting immediately
+/// once the new backend becomes ready or a real stop arrives.
+fn wait_for_backend_switch_settle(
+    root: &DesktopRoot,
+    engine_override: Option<&str>,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+) -> bool {
+    let switch_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while root.is_agent_switch_in_progress() && std::time::Instant::now() < switch_deadline {
+        if is_real_stop(root, pause, cancel) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if is_real_stop(root, pause, cancel) {
+        return false;
+    }
+    // Frontend switcher flows send `select_agent` followed ~10-50ms later by `set_agent_settings(true)`
+    // (which also restores remembered background consent). Give a brief bounded grace window so we
+    // don't race ahead and fail with AuthOrQuota milliseconds before the permission call lands.
+    let probe = estimator::detect_active_weave_backend(root, engine_override);
+    if !probe.llm_ready {
+        let auth_deadline = std::time::Instant::now() + Duration::from_millis(800);
+        while std::time::Instant::now() < auth_deadline {
+            if is_real_stop(root, pause, cancel) {
+                return false;
+            }
+            if estimator::detect_active_weave_backend(root, engine_override).llm_ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    !is_real_stop(root, pause, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_metered_with_retry(
     root: &DesktopRoot,
     prompt: &str,
@@ -119,23 +185,38 @@ pub(crate) fn invoke_metered_with_retry(
     cancel: &AtomicBool,
     pause: &AtomicBool,
     abort_in_flight: &AtomicBool,
+    backend_switched: &AtomicBool,
+    mut on_backend_refresh: impl FnMut(),
 ) -> Result<MeteredCompletion, ReadonlyLlmError> {
-    let is_aborted = || {
-        root.is_globally_stopped()
-            || cancel.load(Ordering::Acquire)
-            || pause.load(Ordering::Acquire)
-            || abort_in_flight.load(Ordering::Acquire)
-    };
     let backoff_secs = [2u64, 6u64];
-    for attempt in 0..=backoff_secs.len() {
-        if is_aborted() {
+    let mut attempt = 0usize;
+    let mut switch_handoffs = 0usize;
+    loop {
+        if is_real_stop(root, pause, cancel) {
             return Err(ReadonlyLlmError::new(
                 ReadonlyLlmErrorKind::Cancelled,
                 "深度梳理已暂停或取消",
             ));
         }
+        if backend_switched.swap(false, Ordering::AcqRel) {
+            if !wait_for_backend_switch_settle(root, engine_override, pause, cancel)
+                || !clear_abort_for_backend_switch(root, pause, cancel, abort_in_flight)
+            {
+                return Err(ReadonlyLlmError::new(
+                    ReadonlyLlmErrorKind::Cancelled,
+                    "深度梳理已暂停或取消",
+                ));
+            }
+            on_backend_refresh();
+        } else if abort_in_flight.load(Ordering::Acquire) {
+            return Err(ReadonlyLlmError::new(
+                ReadonlyLlmErrorKind::Cancelled,
+                "深度梳理已暂停或取消",
+            ));
+        }
+
         // Pass the live shared `abort_in_flight` atomic directly so Pause/Cancel/Emergency Stop/Exit
-        // immediately interrupts any blocking in-flight Built-in Pi or External Harness request!
+        // OR mid-weave agent switch immediately interrupts any blocking in-flight request!
         let res = invoke_once(root, prompt, engine_override, timeout, abort_in_flight);
         match res {
             Ok(comp) => {
@@ -153,32 +234,76 @@ pub(crate) fn invoke_metered_with_retry(
                 return Ok(comp);
             }
             Err(err) => {
-                if attempt < backoff_secs.len()
-                    && (err.is_retryable()
-                        || (attempt == 0 && err.kind == ReadonlyLlmErrorKind::InvalidOutput))
+                if is_real_stop(root, pause, cancel) {
+                    return Err(ReadonlyLlmError::new(
+                        ReadonlyLlmErrorKind::Cancelled,
+                        "深度梳理已暂停或取消",
+                    ));
+                }
+                // Seamless mid-weave handoff: if the user switched external/builtin agents while
+                // the previous call was in flight, immediately retry the same batch on the new
+                // backend without burning normal error retry attempts.
+                if backend_switched.swap(false, Ordering::AcqRel)
+                    && switch_handoffs < MAX_BACKEND_SWITCHES_PER_CALL
                 {
-                    if !sleep_with_cancel(
-                        Duration::from_secs(backoff_secs[attempt]),
-                        root,
-                        pause,
-                        cancel,
-                        abort_in_flight,
-                    ) {
+                    switch_handoffs += 1;
+                    if !wait_for_backend_switch_settle(root, engine_override, pause, cancel)
+                        || !clear_abort_for_backend_switch(root, pause, cancel, abort_in_flight)
+                    {
                         return Err(ReadonlyLlmError::new(
                             ReadonlyLlmErrorKind::Cancelled,
                             "深度梳理已暂停或取消",
                         ));
                     }
+                    on_backend_refresh();
                     continue;
                 }
+                if attempt < backoff_secs.len()
+                    && (err.is_retryable()
+                        || (attempt == 0 && err.kind == ReadonlyLlmErrorKind::InvalidOutput))
+                {
+                    let slept = sleep_with_cancel(
+                        Duration::from_secs(backoff_secs[attempt]),
+                        root,
+                        pause,
+                        cancel,
+                        abort_in_flight,
+                    );
+                    if !slept {
+                        if !is_real_stop(root, pause, cancel)
+                            && backend_switched.swap(false, Ordering::AcqRel)
+                            && switch_handoffs < MAX_BACKEND_SWITCHES_PER_CALL
+                        {
+                            switch_handoffs += 1;
+                            if !wait_for_backend_switch_settle(root, engine_override, pause, cancel)
+                                || !clear_abort_for_backend_switch(
+                                    root,
+                                    pause,
+                                    cancel,
+                                    abort_in_flight,
+                                )
+                            {
+                                return Err(ReadonlyLlmError::new(
+                                    ReadonlyLlmErrorKind::Cancelled,
+                                    "深度梳理已暂停或取消",
+                                ));
+                            }
+                            on_backend_refresh();
+                            continue;
+                        }
+                        return Err(ReadonlyLlmError::new(
+                            ReadonlyLlmErrorKind::Cancelled,
+                            "深度梳理已暂停或取消",
+                        ));
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                on_backend_refresh();
                 return Err(err);
             }
         }
     }
-    Err(ReadonlyLlmError::new(
-        ReadonlyLlmErrorKind::Failed,
-        "深度梳理模型调用未完成，已安全保存进度；请检查模型连接后点击「继续梳理」。",
-    ))
 }
 
 fn invoke_once(
@@ -253,10 +378,16 @@ fn invoke_once(
             return call_builtin();
         }
         if external_state.is_some() {
-            return Err(ReadonlyLlmError::new(
-                ReadonlyLlmErrorKind::AuthOrQuota,
-                "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」开启记忆授权后点击「继续梳理」。",
-            ));
+            let msg = match root.weave_external_backend_auth_detail() {
+                Some((label, false, _)) => format!(
+                    "当前外部代理「{label}」尚未开启对话与记忆访问权限，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」开启对话与长期记忆授权后点击「继续梳理」。"
+                ),
+                Some((label, true, false)) => format!(
+                    "当前外部代理「{label}」尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」开启记忆授权后点击「继续梳理」。"
+                ),
+                _ => "外部代理尚未开启「允许读取相关长期记忆」授权，已安全保存进度；请前往「设置 → 模型与对话 → 外部代理」开启记忆授权后点击「继续梳理」。".into(),
+            };
+            return Err(ReadonlyLlmError::new(ReadonlyLlmErrorKind::AuthOrQuota, msg));
         }
         if !explicit_external && let Some((runtime_ready, consented)) = builtin_state {
             if !runtime_ready {
@@ -363,6 +494,7 @@ pub(crate) fn run_deep_weave_worker(
     pause: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     abort_in_flight: Arc<AtomicBool>,
+    backend_switched: Arc<AtomicBool>,
     pause_reason_code: Arc<AtomicU8>,
 ) {
     struct RunningGuard(Weak<DesktopRoot>);
@@ -396,6 +528,14 @@ pub(crate) fn run_deep_weave_worker(
         let _ = kb.upsert_weave_run(run, true);
         let view = stored_run_to_view(run);
         mgr.emit_progress(&view, force_emit);
+    };
+
+    let sync_backend_label = |run: &mut StoredWeaveRun, cursor: &WeaveCursor| {
+        let probe = estimator::detect_active_weave_backend(&root, engine_override.as_deref());
+        if !probe.label.is_empty() && probe.label != run.backend_label {
+            run.backend_label = probe.label;
+            save_progress(run, cursor, true);
+        }
     };
 
     let finish_with_stop = |run: &mut StoredWeaveRun, cursor: &WeaveCursor, stop: ControlStop| {
@@ -478,6 +618,7 @@ pub(crate) fn run_deep_weave_worker(
                 finish_with_stop(&mut run, &cursor, stop);
                 return;
             }
+            sync_backend_label(&mut run, &cursor);
             let candidates = retrieve_candidate_nodes(&root, &batch, 12);
             let prompt = prompts::build_stage1_distill_prompt(&batch, &candidates);
             let comp = match invoke_metered_with_retry(
@@ -488,6 +629,8 @@ pub(crate) fn run_deep_weave_worker(
                 &cancel,
                 &pause,
                 &abort_in_flight,
+                &backend_switched,
+                || sync_backend_label(&mut run, &cursor),
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -622,6 +765,7 @@ pub(crate) fn run_deep_weave_worker(
                 .take(16)
                 .map(|e| e.edge.id.clone())
                 .collect();
+            sync_backend_label(&mut run, &cursor);
             let prompt = prompts::build_stage2_link_prompt(pack, &node_map, &related_edge_ids);
             let comp = match invoke_metered_with_retry(
                 &root,
@@ -631,6 +775,8 @@ pub(crate) fn run_deep_weave_worker(
                 &cancel,
                 &pause,
                 &abort_in_flight,
+                &backend_switched,
+                || sync_backend_label(&mut run, &cursor),
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -760,6 +906,7 @@ pub(crate) fn run_deep_weave_worker(
             return;
         }
         if !filtered_nodes.is_empty() {
+            sync_backend_label(&mut run, &cursor);
             let existing_ws = kb.list_workstreams(false, 24).unwrap_or_default();
             let prompt = prompts::build_stage3_workstream_prompt(
                 &filtered_nodes,
@@ -774,6 +921,8 @@ pub(crate) fn run_deep_weave_worker(
                 &cancel,
                 &pause,
                 &abort_in_flight,
+                &backend_switched,
+                || sync_backend_label(&mut run, &cursor),
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -847,6 +996,7 @@ pub(crate) fn run_deep_weave_worker(
             .map(|e| (e.id.to_string(), e.occurred_date.clone(), e.title.clone()))
             .collect();
         if !workstreams.is_empty() || !filtered_nodes.is_empty() {
+            sync_backend_label(&mut run, &cursor);
             let existing_insights = kb.list_weave_insights(None, None, None, 100).unwrap_or_default();
             let prompt = prompts::build_stage4_insight_prompt(
                 &workstreams,
@@ -862,6 +1012,8 @@ pub(crate) fn run_deep_weave_worker(
                 &cancel,
                 &pause,
                 &abort_in_flight,
+                &backend_switched,
+                || sync_backend_label(&mut run, &cursor),
             ) {
                 Ok(c) => c,
                 Err(err) => {

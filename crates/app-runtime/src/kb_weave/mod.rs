@@ -68,6 +68,7 @@ pub(crate) struct ActiveWeaveWorker {
     pub(crate) pause: Arc<AtomicBool>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) abort_in_flight: Arc<AtomicBool>,
+    pub(crate) backend_switched: Arc<AtomicBool>,
     pub(crate) pause_reason_code: Arc<AtomicU8>,
     pub(crate) handle: Option<JoinHandle<()>>,
 }
@@ -207,6 +208,19 @@ impl KbWeaveManager {
             w.pause_reason_code
                 .store(PAUSE_REASON_EMERGENCY_STOP, Ordering::Release);
             w.pause.store(true, Ordering::Release);
+            w.abort_in_flight.store(true, Ordering::Release);
+        }
+    }
+
+    /// Non-blocking signal when the user switches active external/builtin agents or updates
+    /// agent permissions mid-weave: interrupts any blocking call on the old backend WITHOUT
+    /// pausing or cancelling the run, so the worker seamlessly hands off the current batch onto
+    /// the newly selected backend (or auto-pauses cleanly with an accurate reason if unauthorized).
+    pub(crate) fn signal_backend_switched(&self) {
+        if let Ok(slot) = self.worker.lock()
+            && let Some(w) = slot.as_ref()
+        {
+            w.backend_switched.store(true, Ordering::Release);
             w.abort_in_flight.store(true, Ordering::Release);
         }
     }
@@ -713,12 +727,14 @@ impl DesktopRoot {
         let pause = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let abort_in_flight = Arc::new(AtomicBool::new(false));
+        let backend_switched = Arc::new(AtomicBool::new(false));
         let pause_reason_code = Arc::new(AtomicU8::new(PAUSE_REASON_NONE));
         mgr.running.store(true, Ordering::Release);
         let weak_root = self.self_weak_arc();
         let p_clone = pause.clone();
         let c_clone = cancel.clone();
         let a_clone = abort_in_flight.clone();
+        let s_clone = backend_switched.clone();
         let r_clone = pause_reason_code.clone();
         let run_clone = initial_run.clone();
         let handle = std::thread::Builder::new()
@@ -730,6 +746,7 @@ impl DesktopRoot {
                     p_clone,
                     c_clone,
                     a_clone,
+                    s_clone,
                     r_clone,
                 );
             })
@@ -742,6 +759,7 @@ impl DesktopRoot {
             pause,
             cancel,
             abort_in_flight,
+            backend_switched,
             pause_reason_code,
             handle: Some(handle),
         });
@@ -844,12 +862,14 @@ impl DesktopRoot {
         let pause = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let abort_in_flight = Arc::new(AtomicBool::new(false));
+        let backend_switched = Arc::new(AtomicBool::new(false));
         let pause_reason_code = Arc::new(AtomicU8::new(PAUSE_REASON_NONE));
         mgr.running.store(true, Ordering::Release);
         let weak_root = self.self_weak_arc();
         let p_clone = pause.clone();
         let c_clone = cancel.clone();
         let a_clone = abort_in_flight.clone();
+        let s_clone = backend_switched.clone();
         let r_clone = pause_reason_code.clone();
         let run_clone = run.clone();
         let handle = std::thread::Builder::new()
@@ -861,6 +881,7 @@ impl DesktopRoot {
                     p_clone,
                     c_clone,
                     a_clone,
+                    s_clone,
                     r_clone,
                 );
             })
@@ -873,6 +894,7 @@ impl DesktopRoot {
             pause,
             cancel,
             abort_in_flight,
+            backend_switched,
             pause_reason_code,
             handle: Some(handle),
         });
@@ -1192,6 +1214,7 @@ impl DesktopRoot {
         let candidates = pipeline::retrieve_candidate_nodes(self, &[item.clone()], 12);
         let prompt = prompts::build_stage1_distill_prompt(&[item.clone()], &candidates);
         let cancel = self.controls_signal();
+        let tier1_switched = AtomicBool::new(false);
         let completion = match pipeline::invoke_metered_with_retry(
             self,
             &prompt,
@@ -1200,6 +1223,8 @@ impl DesktopRoot {
             &cancel,
             &AtomicBool::new(false),
             &cancel,
+            &tier1_switched,
+            || {},
         ) {
             Ok(c) => c,
             Err(_) => {

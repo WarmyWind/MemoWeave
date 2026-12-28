@@ -254,6 +254,33 @@ impl DesktopRoot {
         };
         Some((label, allowed))
     }
+    pub(crate) fn is_agent_switch_in_progress(&self) -> bool {
+        self.agent_switch.try_lock().is_err()
+    }
+    pub(crate) fn weave_external_backend_auth_detail(&self) -> Option<(String, bool, bool)> {
+        let rt = self.agent.lock().ok()?;
+        let r = rt.as_ref()?;
+        let dialog_ok = !self.controls.blocked()
+            && self.profile.memory_allowed(Stage::QueryDisplay)
+            && crate::desktop_agent::allowed(&self.profile, &r.backend.model_provider);
+        let bg_ok =
+            dialog_ok && crate::agent_background::allowed(&self.profile, &r.backend.model_provider);
+        let harness_label = match r.harness_id {
+            "pi" => "Pi CLI",
+            "codex" => "Codex",
+            "claude" => "Claude Code",
+            "agy" => "Antigravity",
+            "hermes" => "Hermes",
+            other => other,
+        };
+        let m = r.backend.model.trim();
+        let label = if m.is_empty() {
+            harness_label.to_owned()
+        } else {
+            format!("{harness_label} · {m}")
+        };
+        Some((label, dialog_ok, bg_ok))
+    }
     pub(crate) fn weave_external_backend_transport(
         &self,
     ) -> Option<(&'static str, Arc<crate::codex_dispatch::CodexTransport>, bool)> {

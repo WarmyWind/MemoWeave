@@ -310,9 +310,94 @@ class PiRpcTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'executable_changed')
         with self.assertRaises(ProtocolFailure):
             pi_rpc.resolve_pi_launch(r'\\server\share\pi.cmd')
-        self.assertEqual(discover.normal_executable(str(self.cmd), ('.exe', '.cmd', '.js')), self.cmd.resolve())
+        self.assertEqual(discover.normal_executable(str(self.cmd), ('.exe', '.cmd', '.ps1', '.js')), self.cmd.resolve())
         with self.assertRaises(ValueError):
             discover.normal_executable(str(self.cmd))
+
+    def test_official_pi_112_managed_install_shims_bundle_cli_and_pi_node(self):
+        # 1. Official Windows managed installer layout: %USERPROFILE%\.pi\agent\bin\{pi.cmd,pi.ps1,pi-launcher.js}
+        managed_root = Path(tempfile.mkdtemp(prefix='mw-test-pi-managed-'))
+        try:
+            managed_bin = managed_root / '.pi' / 'agent' / 'bin'
+            managed_bin.mkdir(parents=True)
+            launcher = managed_bin / 'pi-launcher.js'
+            launcher.write_text(FAKE_PI_JS, encoding='utf8')
+            pi_cmd = managed_bin / 'pi.cmd'
+            pi_cmd.write_text('@echo off\r\n"node.exe" "%~dp0pi-launcher.js" %*\r\n', encoding='utf8')
+            pi_ps1 = managed_bin / 'pi.ps1'
+            pi_ps1.write_text(
+                '$basedir = Split-Path -Parent $MyInvocation.MyCommand.Definition\r\n'
+                '$launcher = Join-Path $basedir "pi-launcher.js"\r\n'
+                '& node $launcher @args\r\n',
+                encoding='utf8',
+            )
+
+            self.assertEqual(pi_rpc._resolve_shim_script(pi_cmd), launcher.resolve())
+            self.assertEqual(pi_rpc._resolve_shim_script(pi_ps1), launcher.resolve())
+            self.assertEqual(Path(pi_rpc.resolve_pi_launch(str(pi_cmd))[1]), launcher.resolve())
+            self.assertEqual(Path(pi_rpc.resolve_pi_launch(str(pi_ps1))[1]), launcher.resolve())
+            self.assertEqual(
+                discover.normal_executable(str(pi_ps1), ('.exe', '.cmd', '.ps1', '.js', '.mjs', '.cjs')),
+                pi_ps1.resolve(),
+            )
+
+            # Fallback discovery via USERPROFILE\.pi\agent\bin when pi is not on PATH
+            with mock.patch.object(pi_rpc.shutil, 'which', return_value=None), \
+                 mock.patch.dict(os.environ, {
+                     'USERPROFILE': str(managed_root),
+                     'APPDATA': str(managed_root / 'empty-appdata'),
+                     'PI_CODING_AGENT_DIR': '',
+                 }, clear=False):
+                self.assertEqual(Path(pi_rpc.default_pi_executable()), launcher.resolve())
+
+            # Custom PI_CODING_AGENT_DIR/bin takes precedence over USERPROFILE\.pi\agent\bin
+            custom_agent = managed_root / 'custom-pi'
+            custom_launcher = custom_agent / 'bin' / 'pi-launcher.js'
+            custom_launcher.parent.mkdir(parents=True)
+            custom_launcher.write_text(FAKE_PI_JS, encoding='utf8')
+            with mock.patch.object(pi_rpc.shutil, 'which', return_value=None), \
+                 mock.patch.dict(os.environ, {
+                     'USERPROFILE': str(managed_root),
+                     'APPDATA': str(managed_root / 'empty-appdata'),
+                     'PI_CODING_AGENT_DIR': str(custom_agent),
+                 }, clear=False):
+                self.assertEqual(Path(pi_rpc.default_pi_executable()), custom_launcher.resolve())
+
+            # 2. Pi 1.12.0 npm layout: dist/bundle/cli.js and package.json bin.pi fallback
+            npm_dir = managed_root / 'npm-bundle'
+            bundle_cli = npm_dir / 'node_modules' / '@earendil-works' / 'pi-coding-agent' / 'dist' / 'bundle' / 'cli.js'
+            bundle_cli.parent.mkdir(parents=True)
+            bundle_cli.write_text(FAKE_PI_JS, encoding='utf8')
+            npm_cmd = npm_dir / 'pi.cmd'
+            npm_cmd.write_text('@echo off\r\n', encoding='utf8')
+            self.assertEqual(pi_rpc._resolve_shim_script(npm_cmd), bundle_cli.resolve())
+
+            npm_pkg_dir = managed_root / 'npm-pkgbin'
+            pkg_root = npm_pkg_dir / 'node_modules' / '@earendil-works' / 'pi-coding-agent'
+            custom_entry = pkg_root / 'dist' / 'v2' / 'entry.mjs'
+            custom_entry.parent.mkdir(parents=True)
+            custom_entry.write_text(FAKE_PI_JS, encoding='utf8')
+            (pkg_root / 'package.json').write_text(
+                json.dumps({'name': '@earendil-works/pi-coding-agent', 'bin': {'pi': './dist/v2/entry.mjs'}}),
+                encoding='utf8',
+            )
+            self.assertEqual(pi_rpc._resolve_package_cli(npm_pkg_dir), custom_entry.resolve())
+
+            # 3. Official managed Node runtime: %LOCALAPPDATA%\pi-node\current\node.exe
+            fake_local = managed_root / 'localappdata'
+            pi_node = fake_local / 'pi-node' / 'current' / 'node.exe'
+            pi_node.parent.mkdir(parents=True)
+            pi_node.write_bytes(b'MZ')
+            with mock.patch.object(pi_rpc.shutil, 'which', return_value=None), \
+                 mock.patch.object(pi_rpc, '_node_version', side_effect=lambda p: (22, 23, 5) if Path(p).resolve() == pi_node.resolve() else None), \
+                 mock.patch.dict(os.environ, {
+                     'MEMOWEAVE_NODE_EXE': '',
+                     'LOCALAPPDATA': str(fake_local),
+                     'USERPROFILE': str(managed_root),
+                 }, clear=False):
+                self.assertEqual(Path(pi_rpc._find_node_executable()), pi_node.resolve())
+        finally:
+            shutil.rmtree(managed_root, ignore_errors=True)
 
     def test_noauth_and_eof_close(self):
         with self._run_env('noauth'):

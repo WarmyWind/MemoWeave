@@ -8,13 +8,13 @@
 
 *Local-First, Privacy-Preserving Cross-Platform AI Memory & Knowledge Workspace — Your Second Brain*
 
-[![Release](https://img.shields.io/badge/Desktop-v0.1.72-2563EB?style=flat-square&logo=windows)](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.72)
-[![Android](https://img.shields.io/badge/Android-v0.1.34-0F7B6C?style=flat-square&logo=android)](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.72)
+[![Release](https://img.shields.io/badge/Desktop-v0.1.73-2563EB?style=flat-square&logo=windows)](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.73)
+[![Android](https://img.shields.io/badge/Android-v0.1.34-0F7B6C?style=flat-square&logo=android)](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.73)
 [![MCP](https://img.shields.io/badge/Local_MCP-v2.4.0-6D28D9?style=flat-square)](workers/execution/memoweave_mcp.py)
 [![Local-First](https://img.shields.io/badge/Privacy-100%25_Local--First-059669?style=flat-square)](#七架构与隐私安全红线)
 [![License](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](LICENSE)
 
-[**Windows 全量版下载 (~415 MiB)**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.72/MemoWeave_0.1.72_x64-setup.exe) · [**Windows 精简版下载 (~19 MiB)**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.72/MemoWeave_0.1.72_x64-slim-setup.exe) · [**Android 伴侣端 v0.1.34**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.72/MemoWeave_0.1.34_android-arm64-v8a.apk) · [**观看高清演示视频 (MP4)**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.71/MemoWeave_0.1.71_showcase.mp4) · [**全部发版资产**](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.72)
+[**Windows 全量版下载 (~415 MiB)**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.73/MemoWeave_0.1.73_x64-setup.exe) · [**Windows 精简版下载 (~19 MiB)**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.73/MemoWeave_0.1.73_x64-slim-setup.exe) · [**Android 伴侣端 v0.1.34**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.73/MemoWeave_0.1.34_android-arm64-v8a.apk) · [**观看高清演示视频 (MP4)**](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.71/MemoWeave_0.1.71_showcase.mp4) · [**全部发版资产**](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.73)
 
 </div>
 
@@ -54,7 +54,7 @@
 
 ## 二、直击行业痛点 × 织记核心优势
 
-| 常见行业痛点 | 传统工具局限（NotebookLM / Obsidian+插件 / Notion AI / Tana） | MemoWeave（织记 `v0.1.72`）破局方案 |
+| 常见行业痛点 | 传统工具局限（NotebookLM / Obsidian+插件 / Notion AI / Tana） | MemoWeave（织记 `v0.1.73`）破局方案 |
 |---|---|---|
 | **1. 模板僵化与业务流水误判** | 依赖固定字段模板或粗糙正则，常把退费、调账、发票、赔付、单号误判成“项目预算”，跨目录文档长期孤立 | **去模板化通用抽取**（**`0/28`** 运营流水预算误报、**`6/6`** 真预算召回）+ **四阶段 AI 深度脉络编织**（扁平文档库孤立节点率直降 **`85.0%`**，支持 `5万/15万/30万/不设上限` 透明预算与零重计费续跑） |
 | **2. 知识图谱“好看不好用”** | 满屏节点毛线球，缺少行动价值；AI 容易编造来源或覆盖用户手工修订的结论 | **核心枢纽渐进展开 + 「工作脉络 & 战略洞察驾驶舱」**：自动提炼 5 类超越人工翻检的洞察（重复卡点、隐性依赖、口径冲突、悬空承诺、下周优先项），**`66/66`** 伪造引文 100% 拦截，手工编辑绝不覆盖，**`< 1ms`** 回流至对话；Ego 聚焦新建节点自动纳入画布并支持窗口缩放平滑重适配 |
@@ -129,37 +129,37 @@
 
 ---
 
-## 四、实测硬核指标（`v0.1.72` 全量门禁验证）
+## 四、实测硬核指标（`v0.1.73` 全量门禁验证）
 
 以下全部指标均来自仓库内置可复现自动化基准与全量回归门禁（`python tools/test/regression_gate.py --full`，**`45 / 45 PASS`**）：
 
-| 验证维度 | 实测成绩（`v0.1.72` / `--locked`） |
+| 验证维度 | 实测成绩（`v0.1.73` / `--locked`） |
 |---|---|
 | **`KG_WEAVE_BENCH`（Phase 6 三大支柱 E2E）** | 预算误报率 **`0.0000 (0/28)`**｜真预算召回 **`1.0000 (6/6)`**｜扁平库孤立节点降幅 **`85.0%` (`0.9375 → 0.1406`)**｜伪造引文幻觉拦截 **`100% (66/66)`**｜中文人名误合并率 **`0.0000`**｜当前/历史双时态精度 **`1.0000 / 1.0000`**｜洞察回流热路径延迟 **`< 1ms`**｜失败关闭隐私与审批门控 **`100% PASS`** |
 | **225 查询 1 年 OOD 检索消融基准** | **`R@1 = R@3 = R@5 = MRR = 1.0000`**｜`nDCG@5 = 0.9945`｜`AuxPass = 96/96 (1.0000)`｜误答率 **`FP = 0/40 (0.0000)`** |
 | **`EVAL50` / `EVAL-Hard v2` / `KB_SCALE`** | `EVAL50`: `R@5 = 1.0000, MRR = 0.8730, FP = 0.0000`｜`EVAL-Hard v2 (32 维)`: `R@5 = 1.0000, MRR = 1.0000, FP = 0.0000`｜`KB_SCALE (1,200 节点 / 2,400 边)`: `R@5 = 1.000, MRR = 0.900, FP = 0.000` |
 | **图谱引擎性能与高精度实体消歧** | `KG_EVO_ER (68 对高噪消歧)`: **`F1 = 1.0000, FMR = 0.0000`**｜`memory-graph` 10,000 节点 Release：`weave p50 = 15.75ms`, `projection p50 = 8.14ms` |
-| **全栈自动化测试覆盖** | Rust 全工作区 **25 crates** 全绿｜Python Workers & Release **`54 / 54 PASS`**｜Windows 桌面前端 **`213 / 213 PASS`** + `tsc` 0 错｜Android `v0.1.34` **`227 / 227 PASS`** + `lintVitalRelease` 0 错 |
+| **全栈自动化测试覆盖** | Rust 全工作区 **25 crates** 全绿｜Python Workers & Release **`55 / 55 PASS`**｜Windows 桌面前端 **`214 / 214 PASS`** + `tsc` 0 错｜Android `v0.1.34` **`227 / 227 PASS`** + `lintVitalRelease` 0 错 |
 | **发版安全与合规守卫** | Full + Slim 双渠道 NSIS + 运行组件包全量 **Ed25519 签名** 与 SHA-256 校验｜零 `.pyc` 运行｜完整卸载清理｜严禁捆绑受限外部代理二进制 |
 
 ---
 
 ## 五、完整安装方法
 
-### 1. Windows 桌面端（Windows 10 / 11 x64，推荐 `v0.1.72`）
+### 1. Windows 桌面端（Windows 10 / 11 x64，推荐 `v0.1.73`）
 
 提供 **全量版（Full）** 与 **精简版（Slim）** 两个官方 NSIS 安装包，均支持**覆盖升级自动保留历史数据**及**卸载完整清理**，并在应用内支持 Ed25519 验签自动更新：
 
 | 安装渠道 | 下载链接 | 体积 | 适用场景 |
 |---|---|---|---|
-| **全量版 Full NSIS**（推荐首次安装） | [`MemoWeave_0.1.72_x64-setup.exe`](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.72/MemoWeave_0.1.72_x64-setup.exe) | `~415.1 MiB` | **开箱即用 / 离线首装**：内置全部 5 套离线本地 AI 模型（人声感知 / 语音转写 / OCR / 向量检索 / 说话人声纹）与 Python/Node 运行环境（含 MCP `v2.4.0`），安装完即可断网使用 |
-| **精简版 Slim NSIS** | [`MemoWeave_0.1.72_x64-slim-setup.exe`](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.72/MemoWeave_0.1.72_x64-slim-setup.exe) | `~19.3 MiB` | **轻量下载 / 已有组件升级**：首启后自动按需拉取经 SHA-256 与 Ed25519 双重校验的运行组件包（内置中国大陆 EdgeOne / 镜像加速自动测速回退，配置见 [`packaging/mirrors.json`](packaging/mirrors.json)） |
+| **全量版 Full NSIS**（推荐首次安装） | [`MemoWeave_0.1.73_x64-setup.exe`](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.73/MemoWeave_0.1.73_x64-setup.exe) | `~415.1 MiB` | **开箱即用 / 离线首装**：内置全部 5 套离线本地 AI 模型（人声感知 / 语音转写 / OCR / 向量检索 / 说话人声纹）与 Python/Node 运行环境（含 MCP `v2.4.0` 与 Pi 1.12+ 托管探测），安装完即可断网使用 |
+| **精简版 Slim NSIS** | [`MemoWeave_0.1.73_x64-slim-setup.exe`](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.73/MemoWeave_0.1.73_x64-slim-setup.exe) | `~19.3 MiB` | **轻量下载 / 已有组件升级**：首启后自动按需拉取经 SHA-256 与 Ed25519 双重校验的运行组件包（内置中国大陆 EdgeOne / 镜像加速自动测速回退，配置见 [`packaging/mirrors.json`](packaging/mirrors.json)） |
 
-> **离线组件包（供精简版手动/内网部署）**：在 [v0.1.72 Release 页面](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.72) 同步提供 `MemoWeave_0.1.72_local-runtime-win64.zip`、`MemoWeave_0.1.72_pi-runtime-win64.zip` 与 Ed25519 签名更新清单 `latest.json`。
+> **离线组件包（供精简版手动/内网部署）**：在 [v0.1.73 Release 页面](https://github.com/WarmyWind/MemoWeave/releases/tag/v0.1.73) 同步提供 `MemoWeave_0.1.73_local-runtime-win64.zip`、`MemoWeave_0.1.73_pi-runtime-win64.zip` 与 Ed25519 签名更新清单 `latest.json`。
 
 ### 2. Android 伴侣端（`v0.1.34`，Android 12+ / `arm64-v8a`）
 
-1. 在手机浏览器下载 [`MemoWeave_0.1.34_android-arm64-v8a.apk`](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.72/MemoWeave_0.1.34_android-arm64-v8a.apk)（`~30.3 MiB`，`minSdk = 31` / Android 12+）并完成安装。
+1. 在手机浏览器下载 [`MemoWeave_0.1.34_android-arm64-v8a.apk`](https://github.com/WarmyWind/MemoWeave/releases/download/v0.1.73/MemoWeave_0.1.34_android-arm64-v8a.apk)（`~30.3 MiB`，`minSdk = 31` / Android 12+）并完成安装。
 2. 确保手机与电脑处于同一局域网（Wi-Fi）。
 3. 在 Windows 桌面端打开 **「设置 → 采集与设备 → 手机配对与同步」**，开启局域网同步并生成配对二维码 / 6 位同步码。
 4. 在 Android 伴侣端扫码或输入 6 位同步码，核对安全校验码（SAS）后确认配对，即可实现 **局域网端到端加密（E2EE）自动增量同步**。
