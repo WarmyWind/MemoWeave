@@ -35,6 +35,23 @@ export function computeDrawerResizeCameraShift(
   };
 }
 
+/**
+ * Determines whether a significant viewport size change (e.g., 1360x920 <-> 1024x720
+ * or opening/closing docked drawers) should trigger a debounced auto-fit refit.
+ */
+export function shouldRefitOnViewportResize(
+  baseline: { w: number; h: number },
+  next: { w: number; h: number },
+  userLocked: boolean,
+): boolean {
+  return (
+    baseline.w > 0 &&
+    next.w > 0 &&
+    (Math.abs(next.w - baseline.w) >= 48 || Math.abs(next.h - baseline.h) >= 48) &&
+    !userLocked
+  );
+}
+
 export function formatUndoRedoToast(
   direction: 'undo' | 'redo',
   humanLabel: string,

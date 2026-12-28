@@ -48,6 +48,7 @@ import {
   computeSavedSig,
   useChatBackgroundSnapshot,
 } from './chatBackgroundStore';
+import { loadDynamicChatStarters, type DynamicChatStarter } from './chatDynamicStarters';
 import { resolveCommitmentTimelineEntryId, resolveInsightSourceAction } from './chatEvidenceInsights';
 import {
   EGRESS_BUDGET_ACTION_LABEL,
@@ -74,6 +75,7 @@ import {
   prependGraphContextToPrompt,
   type GraphChatContextRequest,
 } from './GraphContextCard';
+import { runOfflineMemoryFallback, shouldAttemptOfflineMemoryFallback } from './offlineMemoryFallback';
 import { SourcesDrawer } from './SourcesDrawer';
 import { ConversationConnection, TurnFeedback } from './TurnFeedback';
 import { dispatchLocalChatCommand, useChatGlobalShortcuts } from './useChatCommon';
@@ -190,11 +192,13 @@ export function BuiltinChatPane({
   const [audioAttrExpanded, setAudioAttrExpanded] = useState(false);
   const [activeGraphContext, setActiveGraphContext] = useState<KbNodesChatContextPayload | null>(null);
   const [graphContextApplied, setGraphContextApplied] = useState(false);
+  const [dynamicStarters, setDynamicStarters] = useState<DynamicChatStarter[]>([]);
   const lastGraphContextNonce = useRef(0);
   const handledExternalFolderNonceRef = useRef(0);
   const pickingFolderRef = useRef(false);
   const lastSelectedSessionNonceRef = useRef(0);
   const lastNewChatNonceRef = useRef(newChatNonce);
+  const offlineFallbackInFlightRef = useRef(false);
 
   useEffect(() => {
     if (externalSavedSessions) {
@@ -223,6 +227,25 @@ export function BuiltinChatPane({
   useEffect(() => {
     if (audioAttributionOpenNonce > 0) setAudioAttrExpanded(true);
   }, [audioAttributionOpenNonce]);
+
+  useEffect(() => {
+    if (!active || !memoryReady) {
+      if (!memoryReady) setDynamicStarters([]);
+      return;
+    }
+    let live = true;
+    const refreshStarters = () => {
+      void loadDynamicChatStarters().then(list => {
+        if (live) setDynamicStarters(list);
+      });
+    };
+    refreshStarters();
+    const unsub = subscribeStateChange(['data'], refreshStarters);
+    return () => {
+      live = false;
+      unsub();
+    };
+  }, [active, memoryReady, contextRevision]);
 
   const handleDismissFolderImport = useCallback(() => {
     setDismissedFolderNonce(prev =>
@@ -763,7 +786,17 @@ export function BuiltinChatPane({
     liveRetryTurnId?: string,
   ) {
     const question = (overrideText ?? text).trim();
-    if (composing.current || !question || session?.busy || session?.mode === 'auto_approve' || sending || changingMode) return;
+    if (
+      composing.current ||
+      !question ||
+      session?.busy ||
+      session?.mode === 'auto_approve' ||
+      sending ||
+      changingMode ||
+      offlineFallbackInFlightRef.current
+    ) {
+      return;
+    }
     const isFromComposer = overrideText === undefined;
     const rawVal = text;
     returnFocus.current = document.activeElement === draft.current;
@@ -846,10 +879,46 @@ export function BuiltinChatPane({
         return;
       }
 
-      // 3. Built-in LLM Conversation
+      // 3. Built-in LLM Conversation (with zero-LLM local memory fallback when unconfigured)
       if (!ready) {
+        if (shouldAttemptOfflineMemoryFallback(question, memoryReady)) {
+          let fallbackCard = null;
+          offlineFallbackInFlightRef.current = true;
+          try {
+            fallbackCard = await runOfflineMemoryFallback(question, {
+              unconfiguredReason: '尚未配置内置对话模型',
+            });
+          } finally {
+            offlineFallbackInFlightRef.current = false;
+          }
+          if (!valid(sendToken)) return;
+          if (fallbackCard) {
+            if (needsFreshBackendSession && current.current) {
+              const prior = current.current;
+              current.current = null;
+              setSession(null);
+              if (!prior.busy) {
+                void request({ kind: 'close_builtin_session', session: prior.id }).catch(() => {});
+              }
+            }
+            const fallbackTurn: LocalCardTurn = {
+              id: crypto.randomUUID(),
+              kind: 'app_control',
+              question,
+              card: fallbackCard,
+              createdAtMs,
+            };
+            setLocalTurns(prior => [...prior, fallbackTurn]);
+            if (isFromComposer) setText('', rawVal);
+            if (quoteId) onRemoveQuote();
+            return;
+          }
+        }
         setErrorCode('model_not_configured');
-        setError('尚未配置内置对话模型。你仍可直接用自然语言控制全部织记设置与采集设备（如“切换深色模式”“查看采集状态”“测试当前模型连接”），或前往「模型与对话」连接本地/API 模型。');
+        const queryHint = shouldAttemptOfflineMemoryFallback(question, memoryReady)
+          ? `本地记忆库中暂未直接命中「${question.slice(0, 24)}${question.length > 24 ? '…' : ''}」。`
+          : '';
+        setError(`${queryHint}尚未配置内置对话模型。你仍可直接用自然语言控制全部织记设置与采集设备（如“切换深色模式”“查看采集状态”“测试当前模型连接”），或前往「模型与对话」连接本地/API 模型。`);
         return;
       }
       const target = needsFreshBackendSession ? await open(false) : (current.current || (await open(false)));
@@ -1352,6 +1421,7 @@ export function BuiltinChatPane({
               title="想了解什么，或要织记帮你完成什么？"
               subtitle="问工作记忆、管采集设备，或直接交办任务"
               disabled={opening || sending}
+              dynamicStarters={dynamicStarters}
               banner={
                 <>
                   {graphContextBanner}

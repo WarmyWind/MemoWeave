@@ -118,6 +118,8 @@ export function ConversationPane(props: Props) {
       onOpenReport: props.workspace.onOpenReport,
       onOpenObservation: props.workspace.onOpenObservation,
       onOpenObservations: props.workspace.onOpenObservations,
+      onOpenEvent: props.onOpenEvent,
+      onOpenGraphNode: props.onOpenGraphNode,
     }),
     [
       props.appearance,
@@ -128,6 +130,8 @@ export function ConversationPane(props: Props) {
       props.onRefreshStatus,
       triggerReload,
       props.onPreparationTask,
+      props.onOpenEvent,
+      props.onOpenGraphNode,
     ],
   );
 

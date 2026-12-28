@@ -1305,6 +1305,89 @@
 .cic-search-hit-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; }
 .cic-search-hit p { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
 
+/* Offline Zero-LLM Memory Fallback Evidence Card */
+.cic-offline-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--warning-border);
+  background: color-mix(in srgb, var(--warning-surface) 44%, var(--paper));
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.cic-offline-notice small {
+  color: var(--warning);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.cic-offline-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cic-offline-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.cic-offline-item {
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cic-offline-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.cic-offline-item-head strong {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-weight: 560;
+}
+.cic-offline-time {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.cic-offline-jump {
+  margin-left: auto;
+  flex: none;
+}
+.cic-offline-jump:focus-visible {
+  outline: 2px solid var(--accent-fill);
+  outline-offset: 2px;
+}
+.cic-offline-item-snippet {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 /* 13. Compact Horizontal Attachment Chips & Frosted Drop Overlay */
 .question-attachments-tray {
   margin-bottom: 8px;
@@ -1676,6 +1759,18 @@
 }
 
 /* 15. Popover Widths, Inline Controls & Frosted Glass Scrims */
+.permission-trigger[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.permission-trigger[aria-disabled="true"]:hover {
+  background: transparent;
+  color: var(--muted);
+}
+.permission-trigger.is-danger[aria-disabled="true"]:hover {
+  background: var(--warning-surface);
+  color: var(--warning);
+}
 .permission-menu-popover { width: 348px !important; }
 .model-switcher-popover { width: 320px !important; }
 .model-switcher-head {
@@ -2052,8 +2147,11 @@
   color: var(--accent);
   flex: none;
 }
-.composer-assist-alias {
+.composer-assist-alias,
+.composer-assist-alias-sub {
+  display: block;
   font-size: 11px;
+  line-height: 1.38;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;

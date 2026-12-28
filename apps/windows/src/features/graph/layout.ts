@@ -33,12 +33,12 @@ export function nodeBoxSize(
   isFocal: boolean,
 ): NodeBox {
   if (mode === 'grid') return { width: GRAPH_NODE_WIDTH, height: GRAPH_NODE_HEIGHT };
-  if (mode === 'overview') return { width: 220, height: 96 };
+  if (mode === 'overview') return { width: 224, height: 100 };
   if (isFocal && (mode === 'ego' || mode === 'focus')) return { width: 190, height: 84 };
   if (node.kind === 'person') return { width: 152, height: 58 };
   if (node.kind === 'project') return { width: 178, height: 78 };
   if (node.kind === 'event' || node.kind === 'observation' || node.kind === 'decision') return { width: 174, height: 76 };
-  return { width: 166, height: 74 };
+  return { width: 174, height: 84 };
 }
 
 function relaxOverlaps(

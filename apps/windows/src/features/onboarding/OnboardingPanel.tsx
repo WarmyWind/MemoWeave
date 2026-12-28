@@ -11,7 +11,7 @@ import './onboarding.css';
 const titles=['配置模型','添加基础资料','认识工作界面','掌握必要操作'];
 type Guide=ReturnType<typeof useOnboarding>;
 
-export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,onChanged,onModelChanged,onNavigate,onStartFolderImport,initialModelTab='external'}:{
+export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,onChanged,onModelChanged,onNavigate,onStartFolderImport,onCompleted,initialModelTab='external'}:{
  guide:Guide;
  connected:boolean;
  memoryEnabled:boolean;
@@ -20,6 +20,7 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
  onModelChanged:()=>void;
  onNavigate:(page:'timeline'|'chat'|'graph'|'settings')=>void;
  onStartFolderImport?:()=>void;
+ onCompleted?:()=>void;
  initialModelTab?:'external'|'builtin';
 }){
  const progress=guide.progress,step=progress?.step??null;
@@ -67,7 +68,7 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
      <p className="onboarding-welcome-note"><ShieldCheck size={14} strokeWidth={1.9} aria-hidden="true"/><span>浏览引导不会自动开启麦克风、窗口观察或上传任何文件。</span></p>
      <div className="onboarding-actions">
       <button type="button" className="btn-primary" disabled={guide.busy} onClick={()=>void guide.start()}>开始 4 步引导</button>
-      <button type="button" className="btn-secondary" disabled={guide.busy} onClick={()=>void guide.skipAll()}>先跳过，直接进入工作台</button>
+      <button type="button" className="btn-secondary" disabled={guide.busy} onClick={async()=>{await guide.skipAll();onCompleted?.()}}>先跳过，直接进入工作台</button>
      </div>
     </div>:<>
      <nav className="onboarding-steps" aria-label="引导步骤">{titles.map((title,i)=><button type="button" key={title} aria-current={step===i?'step':undefined} disabled={guide.busy} onClick={()=>void guide.visit(i as 0|1|2|3)}>
@@ -176,10 +177,10 @@ export function OnboardingPanel({guide,connected,memoryEnabled,refreshRevision,o
    <div className="onboarding-footer">
     <div className="onboarding-footer-left">
      <button type="button" className="btn-secondary" disabled={guide.busy} onClick={()=>void guide.visit(step===0?null:(step-1) as 0|1|2)}>上一步</button>
-     <button type="button" className="btn-ghost" disabled={guide.busy} onClick={()=>void guide.advance('skipped')}>跳过这一步</button>
-     <button type="button" className="btn-ghost" disabled={guide.busy} onClick={()=>void guide.skipAll()}>结束引导</button>
+     <button type="button" className="btn-ghost" disabled={guide.busy} onClick={async()=>{await guide.advance('skipped');if(step===3)onCompleted?.()}}>跳过这一步</button>
+     <button type="button" className="btn-ghost" disabled={guide.busy} onClick={async()=>{await guide.skipAll();onCompleted?.()}}>结束引导</button>
     </div>
-    <button type="button" className="btn-primary" disabled={guide.busy} onClick={()=>void guide.advance('read')}>{step===3?'开始使用':'下一步'}</button>
+    <button type="button" className="btn-primary" disabled={guide.busy} onClick={async()=>{await guide.advance('read');if(step===3)onCompleted?.()}}>{step===3?'开始使用':'下一步'}</button>
    </div>
   </div>}
  </section>;

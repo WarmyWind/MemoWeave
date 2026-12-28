@@ -51,6 +51,14 @@ export function cardSummaryText(card: AppControlCardData): string {
       return `检索「${card.query}」：命中 ${card.results.evidence.length} 条原文、${card.results.events.length} 条记录`;
     case 'person_verify':
       return card.confirmedName ? `已确认人物：${card.confirmedName}` : `人物「${card.queryName}」核对结果（${card.matches.length} 条）`;
+    case 'offline_memory_fallback': {
+      const hits =
+        card.results.evidence.length +
+        card.results.events.length +
+        card.results.tasks.length +
+        card.graphNodes.length;
+      return `本机记忆检索线索「${card.query}」：命中 ${hits} 条记忆线索`;
+    }
   }
 }
 

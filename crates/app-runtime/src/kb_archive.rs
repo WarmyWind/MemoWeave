@@ -432,6 +432,13 @@ impl DesktopRoot {
                 .map_err(|_| error("export_failed", "序列化知识库 JSON 失败。"))?;
             ("json".to_owned(), "json", json_str)
         } else {
+            let scope_label = match scope {
+                "all" => "全部知识库（图谱 + 时间线）",
+                "graph" => "仅知识图谱（节点与关系）",
+                "timeline" => "仅时间线记录",
+                "project" => "按单个项目导出",
+                _ => scope,
+            };
             let mut md = String::new();
             md.push_str("# 织记知识库导出简报\n\n");
             md.push_str(&format!(
@@ -439,7 +446,7 @@ impl DesktopRoot {
                 chrono::Utc::now()
                     .with_timezone(&chrono_tz::Asia::Shanghai)
                     .format("%Y-%m-%d %H:%M"),
-                scope,
+                scope_label,
                 node_count,
                 timeline_count
             ));
@@ -616,5 +623,57 @@ mod r44_02_utf8_date_tests {
         // Genuine prior-year undated doc IS still detected cleanly.
         let sig = detect_archive_signal("2024年预算复盘", "历史总结", None, false, today);
         assert_eq!(sig.map(|(b, _)| b), Some("2024 历史记录".into()));
+    }
+
+    #[test]
+    fn kb_export_markdown_localizes_scope_and_preserves_json_enum() {
+        use memoweave_desktop::{DesktopAction, DesktopCore, DesktopView, IpcRequest};
+        use memoweave_domain::RunId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = DesktopRoot::open(dir.path(), None).unwrap();
+        let ask = |action: DesktopAction| {
+            root.handle(&IpcRequest {
+                schema_version: 1,
+                request_id: RunId::new(),
+                action,
+            })
+        };
+        let DesktopView::MemorySettings { settings } =
+            ask(DesktopAction::GetMemorySettings {}).unwrap()
+        else {
+            panic!("memory settings")
+        };
+        ask(DesktopAction::SetMemorySettings {
+            enabled: true,
+            expected_policy: settings.policy_revision,
+        })
+        .unwrap();
+
+        for (scope, expected_zh) in [
+            ("all", "全部知识库（图谱 + 时间线）"),
+            ("graph", "仅知识图谱（节点与关系）"),
+            ("timeline", "仅时间线记录"),
+            ("project", "按单个项目导出"),
+        ] {
+            let md_res = root
+                .kb_export_knowledge_impl(scope, "markdown", KbArchiveMode::Active, None, None)
+                .expect("markdown export should succeed");
+            assert!(
+                md_res.content.contains(&format!("- 导出范围：{expected_zh}")),
+                "Expected localized scope label `{expected_zh}` for `{scope}`, got:\n{}",
+                md_res.content
+            );
+            assert!(
+                !md_res.content.contains(&format!("- 导出范围：{scope}\n")),
+                "Raw scope enum `{scope}` must not appear in Markdown header"
+            );
+        }
+
+        let json_res = root
+            .kb_export_knowledge_impl("all", "json", KbArchiveMode::Active, None, None)
+            .expect("json export should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&json_res.content).unwrap();
+        assert_eq!(parsed["scope"], "all");
     }
 }

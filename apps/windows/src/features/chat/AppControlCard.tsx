@@ -12,6 +12,7 @@ import {
   Radio,
   Search,
   Settings,
+  Share2,
   ShieldAlert,
   Smartphone,
   UserCheck,
@@ -32,6 +33,27 @@ function domainIcon(domain: string) {
     case 'model': return <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />;
     case 'safety': return <ShieldAlert size={15} strokeWidth={1.85} aria-hidden="true" />;
     default: return <Settings size={15} strokeWidth={1.85} aria-hidden="true" />;
+  }
+}
+
+function offlineKindLabel(kind: string): string {
+  switch ((kind || '').toLowerCase()) {
+    case 'project': return '项目';
+    case 'person': return '人物';
+    case 'org': return '组织';
+    case 'decision': return '决策';
+    case 'milestone': return '里程碑';
+    case 'document': return '文档';
+    case 'source': return '资料';
+    case 'collection': return '资料集';
+    case 'watched_folder':
+    case 'folder': return '监控目录';
+    case 'workstream': return '工作脉络';
+    case 'event': return '事件';
+    case 'task': return '待办';
+    case 'note': return '笔记';
+    case 'topic': return '主题';
+    default: return '知识节点';
   }
 }
 
@@ -738,6 +760,156 @@ export function AppControlCard({
             ))}
           </div>
         )}
+      </section>
+    );
+  }
+
+  if (card.card === 'offline_memory_fallback') {
+    const r = card.results;
+    const totalHits =
+      r.evidence.length +
+      r.events.length +
+      r.tasks.length +
+      card.graphNodes.length;
+    return (
+      <section
+        className="chat-interactive-card"
+        data-domain="memory"
+        data-tone="warn"
+        data-testid="offline-memory-fallback-card"
+        aria-label={card.title}
+      >
+        <header className="cic-header">
+          <div className="cic-title-wrap">
+            <span className="cic-icon" data-tone="warn"><Search size={15} strokeWidth={1.85} aria-hidden="true" /></span>
+            <h3>{card.title}</h3>
+          </div>
+          <span className="cic-pill" data-tone="warn">{totalHits} 条线索</span>
+        </header>
+        <div className="cic-offline-notice" role="status">
+          <span>当前未连接大模型，以下为本机工作记忆的零幻觉关键词检索线索</span>
+          {card.unconfiguredReason && <small>{card.unconfiguredReason}</small>}
+        </div>
+
+        {card.graphNodes.length > 0 && (
+          <div className="cic-offline-group">
+            <span className="cic-offline-group-title">
+              <Share2 size={12} strokeWidth={1.9} aria-hidden="true" />
+              <span>知识图谱节点</span>
+            </span>
+            <div className="cic-search-hits">
+              {card.graphNodes.map(n => (
+                <div key={n.id} className="cic-offline-item">
+                  <div className="cic-offline-item-head">
+                    <span className="cic-tag">{offlineKindLabel(n.kind)}</span>
+                    <strong>{n.label}</strong>
+                    {n.time_label && <span className="cic-offline-time">{n.time_label}</span>}
+                    <button
+                      type="button"
+                      className="cic-row-link cic-offline-jump"
+                      onClick={() => {
+                        if (host.onOpenGraphNode) host.onOpenGraphNode(n.id);
+                        else host.onNavigate('graph');
+                      }}
+                    >
+                      在图谱中查看
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {r.events.length > 0 && (
+          <div className="cic-offline-group">
+            <span className="cic-offline-group-title">时间线记录</span>
+            <div className="cic-search-hits">
+              {r.events.map(ev => (
+                <div key={ev.id} className="cic-offline-item">
+                  <div className="cic-offline-item-head">
+                    <span className="cic-tag">记录</span>
+                    <strong>{ev.title}</strong>
+                    <button
+                      type="button"
+                      className="cic-row-link cic-offline-jump"
+                      onClick={() => {
+                        if (host.onOpenEvent) host.onOpenEvent(ev.id);
+                        else host.onNavigate('timeline');
+                      }}
+                    >
+                      在时间线中查看
+                    </button>
+                  </div>
+                  {ev.detail && <p className="cic-offline-item-snippet">{ev.detail}</p>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {r.tasks.length > 0 && (
+          <div className="cic-offline-group">
+            <span className="cic-offline-group-title">待办与交办线索</span>
+            <div className="cic-search-hits">
+              {r.tasks.map(t => (
+                <div key={t.id} className="cic-offline-item">
+                  <div className="cic-offline-item-head">
+                    <span className="cic-tag">待办</span>
+                    <strong>{t.title}</strong>
+                    {t.due_original && <span className="cic-offline-time">{t.due_original}</span>}
+                    <button
+                      type="button"
+                      className="cic-row-link cic-offline-jump"
+                      onClick={() => host.onOpenTask(t.id)}
+                    >
+                      在时间线中查看
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {r.evidence.length > 0 && (
+          <div className="cic-offline-group">
+            <span className="cic-offline-group-title">原文证据片段</span>
+            <div className="cic-search-hits">
+              {r.evidence.map((ev, idx) => (
+                <div key={`${ev.source.stream_id}-${ev.source.sequence}-${idx}`} className="cic-offline-item">
+                  <div className="cic-offline-item-head">
+                    <span className="cic-tag">S{idx + 1}</span>
+                    <strong>{ev.source_label}</strong>
+                    {Boolean(ev.event_id) && (
+                      <button
+                        type="button"
+                        className="cic-row-link cic-offline-jump"
+                        onClick={() => {
+                          if (host.onOpenEvent) host.onOpenEvent(ev.event_id!);
+                          else host.onNavigate('timeline');
+                        }}
+                      >
+                        在时间线中查看
+                      </button>
+                    )}
+                  </div>
+                  <p className="cic-offline-item-snippet">{ev.exact_text}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="cic-actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => host.onSettings('model')}
+          >
+            前往配置模型
+          </button>
+        </div>
       </section>
     );
   }

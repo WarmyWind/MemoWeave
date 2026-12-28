@@ -747,3 +747,115 @@ export function buildWeeklyPulseBriefMarkdown(
 
   return lines.join('\n').trim();
 }
+
+export function buildTimelineChatSummaryPrompt(
+  pulse: DailyPulseSummary,
+  opts?: {
+    date?: string;
+    entries?: readonly KbTimelineEntry[];
+    weeklyDigest?: KbDailyDigestView | null;
+  },
+): string {
+  const isWeekly = pulse.pulseWindow === '7d';
+  const weeklyDigest = opts?.weeklyDigest ?? null;
+  const dateLabel = opts?.date?.trim() || '';
+  const rangeLabel = isWeekly
+    ? (pulse.dateRangeLabel || resolveWeeklyRangeLabel(weeklyDigest, dateLabel))
+    : dateLabel;
+
+  const lines: string[] = [
+    isWeekly
+      ? `请帮我梳理并总结近 7 天（${rangeLabel}）的工作脉络与重点事项：`
+      : `请帮我梳理并总结${dateLabel ? ` ${dateLabel} ` : '今日'}的工作脉络与重点事项：`,
+  ];
+
+  const statBits: string[] = [];
+  if (pulse.totalMoments > 0) {
+    const modBreakdown = pulse.modalities.map(m => `${m.label} ${m.count}`).join('、');
+    statBits.push(`共记录 ${pulse.totalMoments} 条工作沉淀${modBreakdown ? `（${modBreakdown}）` : ''}`);
+  }
+  if (pulse.voiceBookmarkCount > 0) {
+    statBits.push(`语音重点标记 ${pulse.voiceBookmarkCount} 处`);
+  }
+  if (statBits.length > 0) {
+    lines.push(`- 沉淀概览：${statBits.join('；')}`);
+  }
+
+  if (isWeekly) {
+    const rollups = (pulse.projectRollups ?? [])
+      .filter(r => {
+        const title = r.projectTitle.trim();
+        return Boolean(title) && title !== '未归属项目' && title !== '未分类' && title !== '未分类项目';
+      })
+      .slice(0, 5);
+    if (rollups.length > 0) {
+      const rollupSummary = rollups
+        .map(r => {
+          const bits: string[] = [];
+          if (r.timelineCount > 0) bits.push(`${r.timelineCount} 条记录`);
+          if (r.openCommitmentCount > 0) bits.push(`${r.openCommitmentCount} 项待跟进`);
+          return bits.length > 0 ? `${r.projectTitle}（${bits.join('，')}）` : r.projectTitle;
+        })
+        .join('；');
+      lines.push(`- 重点项目：${rollupSummary}`);
+    }
+  }
+
+  const projects = pulse.entityChips.filter(c => c.kind === 'project' && isCleanEntityLabel(c.label));
+  const people = pulse.entityChips.filter(c => c.kind === 'person' && isCleanEntityLabel(c.label));
+  if (!isWeekly && projects.length > 0) {
+    lines.push(`- 涉及项目：${projects.map(p => p.label).join('、')}`);
+  }
+  if (people.length > 0) {
+    lines.push(`- 活跃协作人：${people.map(p => p.label).join('、')}`);
+  }
+
+  const weeklyTodos = isWeekly ? (weeklyDigest?.open_commitments ?? []) : [];
+  if (weeklyTodos.length > 0) {
+    const todoTitles = weeklyTodos
+      .slice(0, 6)
+      .map(item => `${item.title.trim()}${item.overdue ? '（已过原定节点）' : ''}`)
+      .filter(Boolean);
+    if (todoTitles.length > 0) {
+      lines.push(`- 待跟进事项（共 ${Math.max(weeklyTodos.length, pulse.globalOpenCommitmentCount)} 项）：${todoTitles.join('；')}`);
+    }
+  } else if (pulse.openTodos.length > 0) {
+    const todoTitles = pulse.openTodos
+      .slice(0, 6)
+      .map(t => t.title.trim())
+      .filter(Boolean);
+    if (todoTitles.length > 0) {
+      lines.push(`- 未完成待办（共 ${pulse.openTodoCount} 项）：${todoTitles.join('；')}`);
+    }
+  } else if (pulse.allTodosCleared) {
+    lines.push(`- 待办进度：当前 ${pulse.doneTodoCount} 项待办已全部完成`);
+  }
+
+  if (pulse.globalOpenCommitmentCount > pulse.openTodoCount && !isWeekly) {
+    const overdueHint =
+      pulse.overdueCommitmentCount > 0 ? `（含 ${pulse.overdueCommitmentCount} 项已过原定节点）` : '';
+    lines.push(`- 跨日待跟进：共 ${pulse.globalOpenCommitmentCount} 项${overdueHint}`);
+  }
+
+  const keyEntries = isWeekly && (weeklyDigest?.timeline_entries?.length ?? 0) > 0
+    ? weeklyDigest!.timeline_entries
+        .filter(e => e.entry_type !== 'todo' && Boolean(e.title?.trim()))
+        .slice(0, 6)
+        .map(e => e.title.trim())
+    : (opts?.entries ?? [])
+        .filter(e => !e.archived && e.entry_type !== 'todo' && Boolean(e.title?.trim()))
+        .slice(0, 6)
+        .map(e => e.title.trim());
+
+  if (keyEntries.length > 0) {
+    lines.push(`- 关键工作记录：${keyEntries.join('；')}`);
+  }
+
+  lines.push(
+    isWeekly
+      ? '请提炼本周核心进展、关键决策、未收口待办的优先顺序，以及下阶段行动建议。'
+      : '请提炼关键进展、未完成待办的优先顺序，以及接下来的行动建议。',
+  );
+
+  return lines.join('\n');
+}

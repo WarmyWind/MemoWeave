@@ -10,6 +10,7 @@ import {
   Copy,
   FileText,
   FolderKanban,
+  MessageSquareQuote,
   Mic,
   Monitor,
   Sparkles,
@@ -17,11 +18,19 @@ import {
   Star,
   StickyNote,
   User,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { KbDailyDigestView, KbTimelineEntry } from '../../bridge';
+import type {
+  KbCommitmentItem,
+  KbDailyDigestView,
+  KbOpenCommitmentsView,
+  KbTimelineEntry,
+} from '../../bridge';
+import { UiPopover } from '../../components/ui/Popover';
 import {
   buildDailyPulseBriefMarkdown,
+  buildTimelineChatSummaryPrompt,
   buildWeeklyPulseBriefMarkdown,
   type DailyPulseModalityKind,
   type DailyPulseSummary,
@@ -53,10 +62,14 @@ export function DailyPulseStrip({
   pulseWindow = '1d',
   weeklyLoading = false,
   weeklyDigest = null,
+  globalCommitments = null,
   onChangePulseWindow,
   onToggleCollapse,
   onToggleTodoFocus,
   onOpenAllDateTodos,
+  onJumpToCommitment,
+  onToggleCommitmentItem,
+  onAskInChat,
   onSelectModalityFocus,
   onToggleTodo,
   onSelectEntry,
@@ -72,25 +85,42 @@ export function DailyPulseStrip({
   pulseWindow?: DailyPulseWindow;
   weeklyLoading?: boolean;
   weeklyDigest?: KbDailyDigestView | null;
+  globalCommitments?: KbOpenCommitmentsView | null;
   onChangePulseWindow?: (next: DailyPulseWindow) => void;
   onToggleCollapse: () => void;
   onToggleTodoFocus: () => void;
   onOpenAllDateTodos?: () => void;
+  onJumpToCommitment?: (date: string | null, entryId: string, source: string) => void;
+  onToggleCommitmentItem?: (item: KbCommitmentItem) => void;
+  onAskInChat?: (prompt: string) => void;
   onSelectModalityFocus: (next: DailyPulseModalityKind | null) => void;
   onToggleTodo: (entry: KbTimelineEntry) => void;
   onSelectEntry: (entryId: string) => void;
   onOpenGraphNode: (nodeId: string) => void;
 }) {
   const [copiedBrief, setCopiedBrief] = useState(false);
+  const [crossDayOpen, setCrossDayOpen] = useState(false);
   const copyTimerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
   useEffect(() => {
     setCopiedBrief(false);
   }, [pulseWindow]);
+  const crossDayItems = globalCommitments?.commitments ?? [];
+  const hasCrossDayItems = crossDayItems.length > 0;
+  useEffect(() => {
+    if (!hasCrossDayItems && crossDayOpen) {
+      setCrossDayOpen(false);
+    }
+  }, [hasCrossDayItems, crossDayOpen]);
 
   if (!pulse.shouldShow) return null;
 
   const isWeekly = pulseWindow === '7d';
+  const showCrossDayAction =
+    ((isWeekly && pulse.globalOpenCommitmentCount > 0) ||
+      (!isWeekly && pulse.globalOpenCommitmentCount > pulse.openTodoCount)) &&
+    (Boolean(onOpenAllDateTodos) || hasCrossDayItems);
+  const overdueCrossDayCount = globalCommitments?.overdue_count ?? pulse.overdueCommitmentCount;
 
   async function handleCopyDailyBrief() {
     const md = isWeekly
@@ -213,9 +243,146 @@ export function DailyPulseStrip({
         </div>
 
         <div className="tl-daily-pulse-actions">
-          {((isWeekly && pulse.globalOpenCommitmentCount > 0) ||
-            (!isWeekly && pulse.globalOpenCommitmentCount > pulse.openTodoCount)) &&
-            onOpenAllDateTodos && (
+          {showCrossDayAction && (hasCrossDayItems ? (
+            <UiPopover
+              open={crossDayOpen}
+              onOpenChange={setCrossDayOpen}
+              side="bottom"
+              align="end"
+              sideOffset={6}
+              ariaLabel="跨日待跟进承诺"
+              className="tl-crossday-popover"
+              trigger={
+                <button
+                  type="button"
+                  className={`tl-pulse-global-pill${crossDayOpen ? ' is-open' : ''}`}
+                  data-testid="daily-pulse-global-commitments-btn"
+                  aria-expanded={crossDayOpen}
+                  title="查看并处理跨日尚未收口的待办与承诺"
+                >
+                  <Clock size={12} strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    {isWeekly ? '待跟进承诺' : '跨日待跟进'} {pulse.globalOpenCommitmentCount}
+                    {pulse.overdueCommitmentCount > 0 ? ` · 含 ${pulse.overdueCommitmentCount} 项已过原定节点` : ''}
+                  </span>
+                  <ChevronDown size={11.5} strokeWidth={2} aria-hidden="true" />
+                </button>
+              }
+            >
+              <div className="tl-crossday-drawer" data-testid="daily-pulse-crossday-drawer">
+                <div className="tl-crossday-head">
+                  <div className="tl-crossday-head-title">
+                    <strong>跨日待跟进承诺</strong>
+                    <span className="tl-crossday-count">{crossDayItems.length} 项</span>
+                    {overdueCrossDayCount > 0 && (
+                      <span className="tl-crossday-overdue-summary">
+                        含 {overdueCrossDayCount} 项已过原定节点
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="tl-crossday-close-btn"
+                    aria-label="关闭跨日待跟进面板"
+                    onClick={() => setCrossDayOpen(false)}
+                  >
+                    <X size={13} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <ul className="tl-crossday-list">
+                  {crossDayItems.map(item => {
+                    const isEditableTodo = item.source === 'timeline_todo' && !item.read_only;
+                    const isDone = item.todo_status === 'done';
+                    const jumpDate = item.occurred_date ?? item.work_date ?? null;
+                    const dateLabel = jumpDate ?? '未定日期';
+                    const sourceBadgeLabel = item.source === 'work_task' ? '任务队列' : '只读';
+                    return (
+                      <li
+                        key={`${item.source}-${item.id}`}
+                        className={`tl-crossday-row${item.overdue ? ' is-overdue' : ''}${isDone ? ' is-done' : ''}`}
+                        data-testid={`crossday-item-${item.id}`}
+                      >
+                        {isEditableTodo ? (
+                          <button
+                            type="button"
+                            className={`tl-crossday-check${isDone ? ' is-done' : ''}`}
+                            data-testid={`crossday-toggle-${item.id}`}
+                            disabled={busy || item.id.startsWith('optimistic:')}
+                            aria-label={isDone ? `重新打开「${item.title}」` : `标记「${item.title}」为已完成`}
+                            title={isDone ? '点击重新打开待办' : '点击标记为已完成'}
+                            onClick={() => onToggleCommitmentItem?.(item)}
+                          >
+                            {isDone ? (
+                              <CheckSquare size={14} strokeWidth={2} aria-hidden="true" />
+                            ) : (
+                              <Square size={14} strokeWidth={2} aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : (
+                          <span className="tl-crossday-source-badge" data-source={item.source}>
+                            {sourceBadgeLabel}
+                          </span>
+                        )}
+
+                        <div className="tl-crossday-main">
+                          <div className={`tl-crossday-title${isDone ? ' is-done' : ''}`} title={item.title}>
+                            {item.title}
+                          </div>
+                          <div className="tl-crossday-meta">
+                            <span className="tl-crossday-date" title={dateLabel}>
+                              {dateLabel}
+                            </span>
+                            {item.due_display && (
+                              <span className="tl-crossday-due">期限 {item.due_display}</span>
+                            )}
+                            {item.overdue && (
+                              <span className="tl-crossday-overdue">已过原定节点</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {onJumpToCommitment && (
+                          <button
+                            type="button"
+                            className="tl-crossday-jump-btn"
+                            data-testid={`crossday-jump-${item.id}`}
+                            title={
+                              item.source === 'work_task'
+                                ? '打开待办与交办核对定位该事项'
+                                : '定位到时间线对应日期与记录'
+                            }
+                            onClick={() => {
+                              setCrossDayOpen(false);
+                              onJumpToCommitment(jumpDate, item.id, item.source);
+                            }}
+                          >
+                            定位
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                {onOpenAllDateTodos && (
+                  <div className="tl-crossday-footer">
+                    <button
+                      type="button"
+                      className="tl-crossday-expand-btn"
+                      data-testid="crossday-expand-all-btn"
+                      onClick={() => {
+                        setCrossDayOpen(false);
+                        onOpenAllDateTodos();
+                      }}
+                    >
+                      在时间线中展开全部
+                    </button>
+                  </div>
+                )}
+              </div>
+            </UiPopover>
+          ) : (
             <button
               type="button"
               className="tl-pulse-global-pill"
@@ -229,7 +396,7 @@ export function DailyPulseStrip({
                 {pulse.overdueCommitmentCount > 0 ? ` · 含 ${pulse.overdueCommitmentCount} 项已过原定节点` : ''}
               </span>
             </button>
-          )}
+          ))}
           {!isWeekly && ((pulse.openTodoCount > 0 || todoFocusOnly) ? (
             <button
               type="button"
@@ -248,6 +415,27 @@ export function DailyPulseStrip({
               <span>待办已清空 ({pulse.doneTodoCount})</span>
             </span>
           ) : null)}
+
+          {onAskInChat && (
+            <button
+              type="button"
+              className="tl-pulse-chat-btn"
+              data-testid="daily-pulse-summarize-chat-btn"
+              title={isWeekly ? '携带近7天工作脉络进入对话总结' : '携带今日工作脉络进入对话总结'}
+              onClick={() =>
+                onAskInChat(
+                  buildTimelineChatSummaryPrompt(pulse, {
+                    date,
+                    entries,
+                    weeklyDigest,
+                  }),
+                )
+              }
+            >
+              <MessageSquareQuote size={12} strokeWidth={1.95} aria-hidden="true" />
+              <span>{isWeekly ? '在对话中总结本周' : '在对话中总结今日'}</span>
+            </button>
+          )}
 
           <button
             type="button"

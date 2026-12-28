@@ -13,7 +13,7 @@ import { splitSourcePath } from '../../lib/formatPath';
 import type { AppearanceTokens } from '../appearance/appearance';
 import { routeCurvedEdge, type Rect } from './edgeGeometry';
 import { computeClusterHulls } from './graphClusterHulls';
-import { computeDrawerResizeCameraShift } from './graphEdgeCaseHelpers';
+import { computeDrawerResizeCameraShift, shouldRefitOnViewportResize } from './graphEdgeCaseHelpers';
 import {
   cameraNearlyEqual,
   computeFocusNodePose,
@@ -263,8 +263,18 @@ export function GraphSurface({
   const onMarqueeActiveChangeRef = useRef(onMarqueeActiveChange);
   onMarqueeActiveChangeRef.current = onMarqueeActiveChange;
   const prevViewportRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const lastFittedViewportRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const userZoomPanLockedRef = useRef(false);
+  const resizeRefitTimerRef = useRef<number | null>(null);
   const selectedIdsRef = useRef(selectedIds);
   selectedIdsRef.current = selectedIds;
+
+  const clearResizeRefitTimer = useCallback(() => {
+    if (resizeRefitTimerRef.current !== null) {
+      window.clearTimeout(resizeRefitTimerRef.current);
+      resizeRefitTimerRef.current = null;
+    }
+  }, []);
 
   const effectivePositions = useMemo(
     () => applyPinnedOffsets(layout.positions, pinnedOffsets, liveDrag),
@@ -396,14 +406,43 @@ export function GraphSurface({
         if (!list) {
           const bucketed = Math.round((w / h) * 8) / 8;
           onAspectChangeRef.current?.(Math.max(1.1, Math.min(2.2, bucketed)));
+          if (
+            hasFittedOnceRef.current &&
+            nodeCountRef.current > 0 &&
+            shouldRefitOnViewportResize(lastFittedViewportRef.current, { w, h }, userZoomPanLockedRef.current)
+          ) {
+            clearResizeRefitTimer();
+            resizeRefitTimerRef.current = window.setTimeout(() => {
+              resizeRefitTimerRef.current = null;
+              const curW = viewport.current?.clientWidth || w;
+              const curH = viewport.current?.clientHeight || h;
+              if (
+                curW <= 0 ||
+                curH <= 0 ||
+                !nodeCountRef.current ||
+                !shouldRefitOnViewportResize(
+                  lastFittedViewportRef.current,
+                  { w: curW, h: curH },
+                  userZoomPanLockedRef.current,
+                )
+              ) {
+                return;
+              }
+              lastFittedViewportRef.current = { w: curW, h: curH };
+              animateCameraToRef.current(computeFitRef.current(curW, curH, 1.05), 220);
+            }, 140);
+          }
         }
       }
     };
     measure();
     const obs = new ResizeObserver(measure);
     obs.observe(el);
-    return () => obs.disconnect();
-  }, [list]);
+    return () => {
+      obs.disconnect();
+      clearResizeRefitTimer();
+    };
+  }, [list, clearResizeRefitTimer]);
 
   const computeFitRef = useRef(computeFit);
   computeFitRef.current = computeFit;
@@ -425,8 +464,14 @@ export function GraphSurface({
   const lastFittedKeyRef = useRef<string>('');
 
   useEffect(() => {
+    userZoomPanLockedRef.current = false;
+    clearResizeRefitTimer();
+  }, [structuralFitKey, clearResizeRefitTimer]);
+
+  useEffect(() => {
     if (list) {
       lastFittedKeyRef.current = '';
+      clearResizeRefitTimer();
       return;
     }
     if (!nodeCountRef.current || layoutComputing || !hasPositions) return;
@@ -435,6 +480,9 @@ export function GraphSurface({
     if (w <= 0 || h <= 0) return;
     if (lastFittedKeyRef.current === structuralFitKey) return;
     lastFittedKeyRef.current = structuralFitKey;
+    lastFittedViewportRef.current = { w, h };
+    userZoomPanLockedRef.current = false;
+    clearResizeRefitTimer();
     const fitted = computeFitRef.current(w, h, 1.05);
     if (!hasFittedOnceRef.current) {
       hasFittedOnceRef.current = true;
@@ -447,11 +495,13 @@ export function GraphSurface({
       const timer = window.setTimeout(() => setLayoutGliding(false), 300);
       return () => window.clearTimeout(timer);
     }
-  }, [list, layoutComputing, hasPositions, structuralFitKey, viewportMeasured]);
+  }, [list, layoutComputing, hasPositions, structuralFitKey, viewportMeasured, clearResizeRefitTimer]);
 
   useEffect(() => {
     camera.current = {
       zoomBy: amount => {
+        userZoomPanLockedRef.current = true;
+        clearResizeRefitTimer();
         const cur = camRef.current;
         const nextScale = Math.max(minGraphZoom, Math.min(maxGraphZoom, cur.scale + amount));
         const cx = viewportSize.w / 2;
@@ -464,14 +514,26 @@ export function GraphSurface({
         }, 200);
       },
       reset: () => {
+        userZoomPanLockedRef.current = false;
+        clearResizeRefitTimer();
+        const w = viewport.current?.clientWidth || viewportSize.w;
+        const h = viewport.current?.clientHeight || viewportSize.h;
+        if (w > 0 && h > 0) lastFittedViewportRef.current = { w, h };
         const anchor = center ? (effectivePositionsRef.current.get(center) ?? layout.positions.get(center)) : undefined;
         if (anchor) {
-          animateCameraTo({ scale: 1, tx: viewportSize.w / 2 - anchor.x, ty: viewportSize.h / 2 - anchor.y }, 260);
+          animateCameraTo({ scale: 1, tx: w / 2 - anchor.x, ty: h / 2 - anchor.y }, 260);
         } else {
-          animateCameraTo(computeFit(viewportSize.w, viewportSize.h, 1.0), 260);
+          animateCameraTo(computeFit(w, h, 1.0), 260);
         }
       },
-      fit: () => animateCameraTo(computeFit(viewportSize.w, viewportSize.h, 1.05), 260),
+      fit: () => {
+        userZoomPanLockedRef.current = false;
+        clearResizeRefitTimer();
+        const w = viewport.current?.clientWidth || viewportSize.w;
+        const h = viewport.current?.clientHeight || viewportSize.h;
+        if (w > 0 && h > 0) lastFittedViewportRef.current = { w, h };
+        animateCameraTo(computeFit(w, h, 1.05), 260);
+      },
       focusNode: (nodeId, opts) => {
         const pos = effectivePositionsRef.current.get(nodeId) ?? layout.positions.get(nodeId);
         if (!pos) return;
@@ -496,6 +558,8 @@ export function GraphSurface({
     if (!el || list) return;
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
+      userZoomPanLockedRef.current = true;
+      clearResizeRefitTimer();
       const rect = el.getBoundingClientRect();
       const cur = camRef.current;
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
@@ -511,7 +575,7 @@ export function GraphSurface({
     };
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
-  }, [list, setCameraState]);
+  }, [list, setCameraState, clearResizeRefitTimer]);
 
   const handlePanToWorld = useCallback(
     (worldX: number, worldY: number) => {
@@ -569,6 +633,10 @@ export function GraphSurface({
     const onMove = (e: MouseEvent) => {
       const start = panStart.current;
       if (!start) return;
+      if (e.clientX !== start.x || e.clientY !== start.y) {
+        userZoomPanLockedRef.current = true;
+        clearResizeRefitTimer();
+      }
       setCameraState({
         scale: camRef.current.scale,
         tx: start.tx + (e.clientX - start.x),
@@ -586,7 +654,7 @@ export function GraphSurface({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [panning, setCameraState]);
+  }, [panning, setCameraState, clearResizeRefitTimer]);
 
   // Marquee selection mousemove/mouseup
   useEffect(() => {
@@ -975,13 +1043,19 @@ export function GraphSurface({
     const fontBoxScale = computeGraphCardFontScale(fontSizePx);
     const hubWBonus = isHub ? 14 : 0;
     const hubHBonus = isHub ? 6 : 0;
-    const twoLineHBonus = !compactLod && node.kind !== 'person' && !group && displayName.length >= 10 ? 14 : 0;
+    const twoLineHBonus = !compactLod && node.kind !== 'person' && !group && displayName.length >= 9
+      ? (metaSub ? 18 : 10)
+      : 0;
     const clusterHBonus = showClusterToggle ? 8 : 0;
     const microHBonus = microSummary ? 26 : 0;
     const scaledW = Math.round((box.width + hubWBonus) * fontBoxScale * cam.scale);
     const scaledH = Math.round((box.height + hubHBonus + twoLineHBonus + clusterHBonus + microHBonus) * fontBoxScale * cam.scale);
     const cardW = !list && !group ? Math.max(compactLod ? 92 : 118, scaledW) : scaledW;
-    const cardH = !list && !group ? Math.max(compactLod ? 30 : (showClusterToggle ? 68 : 48), scaledH) : scaledH;
+    const twoLineMetaFloor = !compactLod && !hideMeta && node.kind !== 'person' && Boolean(metaSub) && displayName.length >= 9
+      ? Math.round(82 * fontBoxScale)
+      : 0;
+    const minCardH = compactLod ? 30 : Math.max(showClusterToggle ? 68 : 48, twoLineMetaFloor);
+    const cardH = !list && !group ? Math.max(minCardH, scaledH) : scaledH;
 
     const className = list
       ? `graph-list-card graph-kind-${node.kind}${chosen ? ' is-chosen' : ''}${isMatched ? ' is-matched' : ''}`

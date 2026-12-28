@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Check, ChevronDown, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { toast } from 'sonner';
 import type { BuiltinSession, CodexExecutionMode } from '../../bridge';
 import { UiPopover } from '../../components/ui/Popover';
 
@@ -37,6 +38,7 @@ export function ExecutionPermissions({
 }) {
   const [open, setOpen] = useState(false);
   const unsupported = mode === null;
+  const isDisabled = Boolean(disabled || unsupported);
   const legacy = mode === 'auto_approve';
   const order = allowReadOnly ? codexOrder : builtinOrder;
   const currentMeta = !unsupported && !legacy ? modeMeta[mode] : null;
@@ -49,8 +51,17 @@ export function ExecutionPermissions({
   return (
     <div className="execution-permissions">
       <UiPopover
-        open={open}
-        onOpenChange={setOpen}
+        open={!isDisabled && open}
+        onOpenChange={next => {
+          if (isDisabled) {
+            if (next) {
+              toast.info('未配置模型，本机指令可直接用；连接模型后可改权限');
+            }
+            setOpen(false);
+            return;
+          }
+          setOpen(next);
+        }}
         side="top"
         align="start"
         sideOffset={6}
@@ -60,7 +71,7 @@ export function ExecutionPermissions({
           <button
             type="button"
             className={`permission-trigger${currentMeta?.danger ? ' is-danger' : ''}`}
-            disabled={disabled || unsupported}
+            aria-disabled={isDisabled}
             aria-label={`会话执行权限：${currentLabel}`}
             title={currentMeta?.subtitle || '控制代理读写文件和执行命令的权限'}
           >

@@ -7,6 +7,7 @@ import {
   type UIEvent,
 } from 'react';
 import { ArrowDown, ArrowLeft, Plus, Upload } from 'lucide-react';
+import type { DynamicChatStarter } from './chatDynamicStarters';
 import { ChatStarterGrid, ChatWelcomeHero } from './ChatWelcomeHero';
 
 export function computeStickyScrollAtBottom(
@@ -289,6 +290,7 @@ export function ChatEmptyStage({
   subtitle,
   disabled,
   banner,
+  dynamicStarters,
   onPickPrompt,
   onStartFolderImport,
   composer,
@@ -297,6 +299,7 @@ export function ChatEmptyStage({
   subtitle: string;
   disabled: boolean;
   banner?: ReactNode;
+  dynamicStarters?: readonly DynamicChatStarter[];
   onPickPrompt: (prompt: string) => void;
   onStartFolderImport?: () => void;
   composer: ReactNode;
@@ -307,7 +310,12 @@ export function ChatEmptyStage({
         <ChatWelcomeHero title={title} subtitle={subtitle} onPickPrompt={onPickPrompt} />
         {banner}
         {composer}
-        <ChatStarterGrid disabled={disabled} onPickPrompt={onPickPrompt} onStartFolderImport={onStartFolderImport} />
+        <ChatStarterGrid
+          disabled={disabled}
+          dynamicStarters={dynamicStarters}
+          onPickPrompt={onPickPrompt}
+          onStartFolderImport={onStartFolderImport}
+        />
       </div>
     </div>
   );

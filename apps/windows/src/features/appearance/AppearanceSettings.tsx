@@ -21,7 +21,7 @@ const shapes = [
 ] as const;
 const modes = [
   { value: 'light', label: '亮色' },
-  { value: 'dark', label: '暗色' },
+  { value: 'dark', label: '深色' },
   { value: 'system', label: '跟随系统' },
 ] as const;
 const colorFields = [

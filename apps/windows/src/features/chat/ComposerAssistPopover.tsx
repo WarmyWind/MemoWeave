@@ -250,6 +250,7 @@ export function ComposerAssistPopover({
               );
             }
             const ent = item.entity;
+            const showAliasSub = Boolean(ent.aliases[0]?.trim()) && !ent.summary?.includes(ent.aliases[0].trim());
             return (
               <button
                 key={ent.id}
@@ -268,10 +269,12 @@ export function ComposerAssistPopover({
                 <span className="composer-assist-body">
                   <span className="composer-assist-row-top">
                     <strong>{ent.label}</strong>
-                    {ent.aliases[0] && (
-                      <span className="composer-assist-alias">又称 {ent.aliases[0]}</span>
-                    )}
                   </span>
+                  {showAliasSub && (
+                    <span className="composer-assist-alias-sub" title={ent.aliases[0]}>
+                      又称 {ent.aliases[0]}
+                    </span>
+                  )}
                   {ent.summary && <small>{ent.summary}</small>}
                 </span>
                 <span className="composer-assist-badge" data-entity-kind={ent.kind}>

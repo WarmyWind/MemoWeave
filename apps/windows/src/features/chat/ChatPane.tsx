@@ -33,6 +33,7 @@ import {
   computeSavedSig,
   useChatBackgroundSnapshot,
 } from './chatBackgroundStore';
+import { loadDynamicChatStarters, type DynamicChatStarter } from './chatDynamicStarters';
 import { resolveCommitmentTimelineEntryId, resolveInsightSourceAction } from './chatEvidenceInsights';
 import {
   EGRESS_BUDGET_ACTION_LABEL,
@@ -56,7 +57,10 @@ import {
   type ChatEntry,
   type ChatTimelineItem,
 } from './chatPaneHelpers';
-import { preserveSessionMeta } from './chatStorage';
+import {
+  preserveSessionMeta,
+  type LocalCardTurn,
+} from './chatStorage';
 import {
   ChatDropOverlay,
   ChatEmptyStage,
@@ -70,6 +74,7 @@ import {
   prependGraphContextToPrompt,
   type GraphChatContextRequest,
 } from './GraphContextCard';
+import { runOfflineMemoryFallback, shouldAttemptOfflineMemoryFallback } from './offlineMemoryFallback';
 import { fileToBase64, isDuplicateAttachment, QuestionAttachments } from './QuestionAttachments';
 import { ScopeAdjust } from './ScopeAdjust';
 import { SourcesDrawer } from './SourcesDrawer';
@@ -182,11 +187,13 @@ export function ChatPane({
   const [audioAttrExpanded, setAudioAttrExpanded] = useState(false);
   const [activeGraphContext, setActiveGraphContext] = useState<KbNodesChatContextPayload | null>(null);
   const [graphContextApplied, setGraphContextApplied] = useState(false);
+  const [dynamicStarters, setDynamicStarters] = useState<DynamicChatStarter[]>([]);
   const lastGraphContextNonce = useRef(0);
   const handledExternalFolderNonceRef = useRef(0);
   const pickingFolderRef = useRef(false);
   const lastSelectedSessionNonceRef = useRef(0);
   const lastNewChatNonceRef = useRef(newChatNonce);
+  const offlineFallbackInFlightRef = useRef(false);
 
   useEffect(() => {
     if (externalSavedSessions) setSavedSessions(externalSavedSessions);
@@ -208,6 +215,25 @@ export function ChatPane({
   useEffect(() => {
     if (audioAttributionOpenNonce > 0) setAudioAttrExpanded(true);
   }, [audioAttributionOpenNonce]);
+
+  useEffect(() => {
+    if (!active || !memoryReady) {
+      if (!memoryReady) setDynamicStarters([]);
+      return;
+    }
+    let live = true;
+    const refreshStarters = () => {
+      void loadDynamicChatStarters().then(list => {
+        if (live) setDynamicStarters(list);
+      });
+    };
+    refreshStarters();
+    const unsub = subscribeStateChange(['data'], refreshStarters);
+    return () => {
+      live = false;
+      unsub();
+    };
+  }, [active, memoryReady]);
 
   const handleDismissFolderImport = useCallback(() => {
     setDismissedFolderNonce(prev =>
@@ -660,7 +686,17 @@ export function ChatPane({
 
   async function submitPrompt(overrideText?: string, baseItems?: ChatTimelineItem[]) {
     const question = (overrideText ?? input).trim();
-    if (composing.current || submitting || attachmentBusy || attachments.some(f => !f.units) || !question || hasPending) return;
+    if (
+      composing.current ||
+      submitting ||
+      attachmentBusy ||
+      attachments.some(f => !f.units) ||
+      !question ||
+      hasPending ||
+      offlineFallbackInFlightRef.current
+    ) {
+      return;
+    }
     const originEpoch = sessionEpochRef.current;
     const originSessionId = sessionIdRef.current;
     const isFromComposer = overrideText === undefined;
@@ -726,7 +762,45 @@ export function ChatPane({
       }
       if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
       if (!canSend) {
-        setError(`当前 ${harnessName} 尚未就绪，可点击上方代理胶囊一键启用或检测，也可直接输入本地控制指令。`);
+        if (shouldAttemptOfflineMemoryFallback(question, memoryReady)) {
+          let fallbackCard = null;
+          offlineFallbackInFlightRef.current = true;
+          try {
+            fallbackCard = await runOfflineMemoryFallback(question, {
+              unconfiguredReason: `当前 ${harnessName} 尚未就绪`,
+            });
+          } finally {
+            offlineFallbackInFlightRef.current = false;
+          }
+          if (!mounted.current || sessionEpochRef.current !== originEpoch) return;
+          if (fallbackCard) {
+            const fallbackTurn: LocalCardTurn = {
+              id: crypto.randomUUID(),
+              kind: 'app_control',
+              question,
+              card: fallbackCard,
+              createdAtMs,
+            };
+            const nextLocalItems: ChatTimelineItem[] = [
+              ...(baseItems ?? itemsRef.current),
+              { kind: 'local', id: fallbackTurn.id, createdAtMs, turn: fallbackTurn },
+            ];
+            setItems(nextLocalItems);
+            chatBackgroundStore.syncExternalItemsFromPane(originSessionId, nextLocalItems, {
+              backendId,
+              model: model ?? null,
+              harnessName,
+              existingMeta: restoredSessionMetaRef.current,
+            });
+            if (isFromComposer) setInput('', rawComposerVal);
+            onRemoveQuote();
+            return;
+          }
+        }
+        const queryHint = shouldAttemptOfflineMemoryFallback(question, memoryReady)
+          ? `本地记忆库中暂未直接命中「${question.slice(0, 24)}${question.length > 24 ? '…' : ''}」。`
+          : '';
+        setError(`${queryHint}当前 ${harnessName} 尚未就绪，可点击上方代理胶囊一键启用或检测，也可直接输入本地控制指令。`);
         return;
       }
       const sourceItems = baseItems ?? itemsRef.current;
@@ -1170,6 +1244,7 @@ export function ChatPane({
               title={`向 ${harnessName} 提问或交办工作`}
               subtitle="问工作记忆、管采集设备，或直接交办任务"
               disabled={submitting}
+              dynamicStarters={dynamicStarters}
               banner={
                 <>
                   {graphContextBanner}

@@ -447,7 +447,7 @@ export function AudioSettingsPane({
    )}
   </div>
 
-  {status?.model_state!=='ready'&&<div style={{marginTop:10}}><InlineAlert tone="warning" role="status" message={status?.model_state==='checking'?'正在校验本机语音组件…':'本机语音识别组件尚未就绪。请确认通过完整安装包安装，或检查本地 models 目录中的语音模型文件。'}/></div>}
+  {status?.model_state!=='ready'&&<div style={{marginTop:10}}><InlineAlert tone="warning" role="status" message={status?.model_state==='checking'?'正在校验本机语音组件…':'本机语音识别组件尚未就绪。请确认通过完整安装包安装，或重新校验本机语音识别组件完整性。'}/></div>}
 
   {/* Card 2: Recording Environment (1 concise sentence, zero duplicate subtitle) */}
   <div className="settings-group-card audio-sensitivity-card" data-testid="audio-sensitivity-card">

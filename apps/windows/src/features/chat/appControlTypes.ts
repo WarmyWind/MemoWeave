@@ -20,6 +20,8 @@ export type AppControlHost = {
   onOpenReport: (id: string) => void;
   onOpenObservation: (id: string) => void;
   onOpenObservations: () => void;
+  onOpenEvent?: (id: string) => void;
+  onOpenGraphNode?: (id: string) => void;
 };
 
 export type AppControlIntent =
@@ -186,6 +188,14 @@ export type AppControlCardData =
       queryName: string;
       matches: { name: string; identity: string | null; role: string | null; evidence: string | null; confirmed: boolean }[];
       confirmedName?: string;
+    }
+  | {
+      card: 'offline_memory_fallback';
+      title: string;
+      query: string;
+      results: QuickSearchResults;
+      graphNodes: Array<{ id: string; label: string; kind: string; time_label?: string | null }>;
+      unconfiguredReason?: string;
     };
 
 export type PersistedAppControlPayload = {

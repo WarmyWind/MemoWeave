@@ -19,6 +19,7 @@ import {
   kbUpdateTimelineEntry,
   type Item,
   type KbArchiveMode,
+  type KbCommitmentItem,
   type KbDailyDigestView,
   type KbOpenCommitmentsView,
   type KbTimelineEntry,
@@ -70,6 +71,12 @@ const SOURCE_FILTERS = [
   { id: 'mobile', label: '手机同步' },
   { id: 'curated', label: '智能摘要' },
 ] as const;
+
+const COMPACT_QUICK_PLACEHOLDERS: Record<QuickCaptureKind, string> = {
+  note: '输入进展或 #标签，回车保存',
+  todo: '输入待办或 #标签，回车保存',
+  decision: '输入决策或 #标签，回车保存',
+};
 
 function entryBadgeInfo(entry: KbTimelineEntry): { kind: string; label: string; icon: ReactNode } {
   const p = { size: 12, strokeWidth: 1.9, 'aria-hidden': true as const };
@@ -227,6 +234,9 @@ export interface TimelineWorkspaceProps {
   onReviewSaved: () => void;
   onStartFolderImport?: () => void;
   onOpenAudioAttribution?: () => void;
+  onOpenChat?: () => void;
+  onAskInChat?: (prompt: string) => void;
+  onOpenTask?: (taskId: string) => void;
 }
 
 export function TimelineWorkspace(props: TimelineWorkspaceProps) {
@@ -260,6 +270,9 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
     onReviewSaved,
     onStartFolderImport,
     onOpenAudioAttribution,
+    onOpenChat,
+    onAskInChat,
+    onOpenTask,
   } = props;
 
   const hasFreshTargetOnMount = Boolean(targetEventId && targetEventNonce > 0);
@@ -338,6 +351,14 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   const lastScrolledTargetKeyRef = useRef<string | null>(null);
   const lastHandledJumpKeyRef = useRef<string | null>(initialJumpKey);
   const appliedTargetKeyRef = useRef<string | null>(null);
+  const pendingJumpRef = useRef<{
+    id: string;
+    targetDate: string | null;
+    targetAllDates: boolean;
+    needsReload: boolean;
+    fromSnapshot: KbTimelineSnapshot | null;
+    sawLoading: boolean;
+  } | null>(null);
   const latestScrollTopRef = useRef(canInitFromSnapshot && initialViewState ? initialViewState.scrollTop : 0);
   const onViewStateChangeRef = useRef(onViewStateChange);
   onViewStateChangeRef.current = onViewStateChange;
@@ -675,6 +696,29 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
   }, [memoryReady, entryModalOpen, deleteDialogEntry, visibleEntries, selectedId, scrollEntryIntoView]);
 
   useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (pending) {
+      if (loading) {
+        pending.sawLoading = true;
+      }
+      const dateMatches = pending.targetAllDates
+        ? effectiveAllDates
+        : (!pending.targetDate || date === pending.targetDate);
+      const reloadSettled =
+        !pending.needsReload || pending.sawLoading || snapshot !== pending.fromSnapshot;
+      if (dateMatches && reloadSettled && !loading && visibleEntries.some(e => e.id === pending.id)) {
+        pendingJumpRef.current = null;
+        setSelectedId(pending.id);
+        scrollEntryIntoView(pending.id, true);
+        return;
+      }
+      if (dateMatches && !loading && reloadSettled) {
+        pendingJumpRef.current = null;
+      } else {
+        setSelectedId(pending.id);
+        return;
+      }
+    }
     if (!visibleEntries.length) {
       setSelectedId(null);
       return;
@@ -690,7 +734,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
       if (prev && visibleEntries.some(e => e.id === prev)) return prev;
       return visibleEntries[0].id;
     });
-  }, [visibleEntries, targetEventId, targetEventNonce, targetEventArchived]);
+  }, [visibleEntries, snapshot, targetEventId, targetEventNonce, targetEventArchived, effectiveAllDates, date, loading, scrollEntryIntoView]);
 
   useLayoutEffect(() => {
     if (!visibleEntries.length) return;
@@ -891,6 +935,150 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
       toast.error(err instanceof Error ? err.message : '更新待办状态失败');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleToggleCommitmentItem(item: KbCommitmentItem) {
+    if (busy || item.id.startsWith('optimistic:') || item.source !== 'timeline_todo' || item.read_only) return;
+    const previousStatus = item.todo_status;
+    const nextStatus = previousStatus === 'done' ? 'open' : 'done';
+    setBusy(true);
+    setSnapshot(prev => {
+      if (!prev) return prev;
+      return { ...prev, items: toggleEntryTodoOptimistically(prev.items, item.id).next };
+    });
+    setGlobalCommitments(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        commitments: prev.commitments.map(c => (c.id === item.id ? { ...c, todo_status: nextStatus } : c)),
+      };
+    });
+    try {
+      try {
+        await kbCompleteCommitment({ entry_id: item.id, todo_status: nextStatus });
+      } catch (completeErr) {
+        if (!isLegacyCommitmentIpcFallbackError(completeErr)) throw completeErr;
+        await kbUpdateTimelineEntry({ entry_id: item.id, todo_status: nextStatus });
+      }
+      toast.success(nextStatus === 'done' ? '跨日待办已标记完成' : '跨日待办已重新打开', {
+        duration: 4200,
+        action: {
+          label: '撤销',
+          onClick: () => {
+            const revertStatus = (
+              previousStatus === 'done'
+                ? 'done'
+                : previousStatus === 'cancelled'
+                  ? 'cancelled'
+                  : 'open'
+            ) as 'done' | 'open' | 'cancelled';
+            void kbCompleteCommitment({ entry_id: item.id, todo_status: revertStatus })
+              .catch(undoErr => {
+                if (!isLegacyCommitmentIpcFallbackError(undoErr)) throw undoErr;
+                return kbUpdateTimelineEntry({
+                  entry_id: item.id,
+                  todo_status: revertStatus === 'done' ? 'done' : 'open',
+                });
+              })
+              .then(() => {
+                toast.success('已撤销待办状态变更');
+                triggerReload();
+              })
+              .catch(err => {
+                toast.error(err instanceof Error ? err.message : '撤销待办状态失败');
+              });
+          },
+        },
+      });
+      triggerReload();
+    } catch (err) {
+      setSnapshot(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          items: prev.items.map(i => (i.id === item.id ? { ...i, todo_status: previousStatus } : i)),
+        };
+      });
+      setGlobalCommitments(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          commitments: prev.commitments.map(c => (c.id === item.id ? { ...c, todo_status: previousStatus } : c)),
+        };
+      });
+      toast.error(err instanceof Error ? err.message : '更新待办状态失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleJumpToCommitment(jumpDate: string | null, entryId: string, source: string) {
+    if (source === 'work_task') {
+      if (onOpenTask) {
+        onOpenTask(entryId);
+        return;
+      }
+      if (jumpDate && /^\d{4}-\d{2}-\d{2}$/.test(jumpDate)) {
+        setArchiveMode('active');
+        setSourceFilter('all');
+        setProjectFilter('');
+        setPersonFilter('');
+        setQueryText('');
+        setDebouncedQuery('');
+        setTodoFocusOnly(false);
+        setModalityFocus(null);
+        setAllDatesMode(false);
+        if (jumpDate !== date) onCommitDate(jumpDate);
+        toast.info('该事项来自待办与交办核对队列，已为您切换至对应日期。');
+      } else {
+        toast.info('该事项来自左上角「待办与交办核对」队列，可在队列中直接查看与核对。');
+      }
+      return;
+    }
+
+    const normalizedDate = jumpDate && /^\d{4}-\d{2}-\d{2}$/.test(jumpDate) ? jumpDate : null;
+    const targetAllDates = normalizedDate === null;
+    const needsReload =
+      archiveMode !== 'active' ||
+      sourceFilter !== 'all' ||
+      Boolean(projectFilter) ||
+      Boolean(personFilter) ||
+      debouncedQuery.length > 0 ||
+      effectiveAllDates !== targetAllDates ||
+      (!targetAllDates && normalizedDate !== date);
+    setArchiveMode('active');
+    setSourceFilter('all');
+    setProjectFilter('');
+    setPersonFilter('');
+    setQueryText('');
+    setDebouncedQuery('');
+    setTodoFocusOnly(false);
+    setModalityFocus(null);
+    pendingJumpRef.current = {
+      id: entryId,
+      targetDate: normalizedDate,
+      targetAllDates,
+      needsReload,
+      fromSnapshot: snapshot,
+      sawLoading: false,
+    };
+    setSelectedId(entryId);
+    if (targetAllDates) {
+      setAllDatesMode(true);
+    } else {
+      setAllDatesMode(false);
+      if (normalizedDate !== date) {
+        onCommitDate(normalizedDate);
+      }
+    }
+    const alreadyInView =
+      !needsReload &&
+      ((targetAllDates && effectiveAllDates) || (!targetAllDates && normalizedDate === date)) &&
+      visibleEntries.some(e => e.id === entryId);
+    if (alreadyInView) {
+      pendingJumpRef.current = null;
+      scrollEntryIntoView(entryId, true);
     }
   }
 
@@ -1193,6 +1381,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
         pulseWindow={pulseWindow}
         weeklyLoading={weeklyLoading}
         weeklyDigest={weeklyDigest}
+        globalCommitments={globalCommitments}
         onChangePulseWindow={next => {
           setPulseWindow(next);
           if (next === '7d') {
@@ -1212,6 +1401,9 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
           setAllDatesMode(true);
           setTodoFocusOnly(true);
         }}
+        onJumpToCommitment={handleJumpToCommitment}
+        onToggleCommitmentItem={item => void handleToggleCommitmentItem(item)}
+        onAskInChat={onAskInChat}
         onSelectModalityFocus={nextModality => {
           setTodoFocusOnly(false);
           setModalityFocus(nextModality);
@@ -1334,6 +1526,11 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
                   )}
                   <button type="button" className="btn-secondary" onClick={() => (onStartFolderImport ? onStartFolderImport() : onOpenSettings('memory'))}>导入本地资料</button>
                   <button type="button" className="btn-secondary" onClick={onOpenSearch}>Ctrl+K 搜索记忆</button>
+                  {onOpenChat && (
+                    <button type="button" className="btn-secondary" data-testid="tl-empty-open-chat-btn" onClick={onOpenChat}>
+                      前往对话工作台
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -1351,7 +1548,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
                       {k.label}
                     </button>
                   ))}
-                  <span className="tl-quick-capture-hint" aria-hidden="true">N 速记 · ↑↓ 浏览</span>
+                  <span className="tl-quick-capture-hint" aria-hidden="true" title="按 N 聚焦速记，↑ / ↓ 或 J / K 浏览记录">N 速记 · ↑↓</span>
                 </div>
                 <div className="tl-quick-capture-row">
                   <input
@@ -1359,7 +1556,7 @@ export function TimelineWorkspace(props: TimelineWorkspaceProps) {
                     type="text"
                     maxLength={160}
                     aria-label="快速记录工作进展"
-                    placeholder={QUICK_CAPTURE_KINDS.find(k => k.value === quickKind)?.placeholder}
+                    placeholder={COMPACT_QUICK_PLACEHOLDERS[quickKind] ?? QUICK_CAPTURE_KINDS.find(k => k.value === quickKind)?.placeholder}
                     value={quickText}
                     disabled={quickBusy}
                     onChange={e => setQuickText(e.target.value)}

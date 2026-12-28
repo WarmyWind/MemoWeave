@@ -271,6 +271,7 @@ export function MemoryGraphPane({
   const [undoBusy, setUndoBusy] = useState(false);
   const [inspectorEditNonce, setInspectorEditNonce] = useState(0);
   const [pinnedOffsets, setPinnedOffsets] = useState<PinnedOffsetsMap>(() => loadPinnedOffsets('focus'));
+  const [sessionPinnedNodeIds, setSessionPinnedNodeIds] = useState<Set<string>>(() => new Set());
 
   const generation = useRef(0);
   const lastSnapshotDigestRef = useRef('');
@@ -278,6 +279,8 @@ export function MemoryGraphPane({
   const undoLockRef = useRef(false);
   const knownNodeLabelsRef = useRef<Map<string, string>>(new Map());
   const lastCanvasNodeClickRef = useRef<{ nodeId: string; clientX: number; clientY: number; at: number } | null>(null);
+  const pendingFocusNodeIdRef = useRef<string | null>(null);
+  const pendingCreatedToastRef = useRef<{ id: string; label: string; projectId: string | null } | null>(null);
 
   const triggerReload = useCallback(() => setLocalRev(n => n + 1), []);
 
@@ -475,6 +478,7 @@ export function MemoryGraphPane({
     setSelected(nodeId);
     setSelectedIds(new Set([nodeId]));
     setActivePath(null);
+    setSessionPinnedNodeIds(prev => (prev.size === 0 ? prev : new Set()));
     setCollapsedProjectIds(prev => {
       if (!prev.has(nodeId)) return prev;
       const next = new Set(prev);
@@ -490,6 +494,7 @@ export function MemoryGraphPane({
     setSelected(null);
     setSelectedIds(new Set());
     setActivePath(null);
+    setSessionPinnedNodeIds(new Set());
     onClear();
   }, [onClear]);
 
@@ -772,25 +777,32 @@ export function MemoryGraphPane({
       let baseNodes = expanded.nodes;
       if (filterKind !== 'all') {
         const seedSet = new Set(activeFocusSeeds);
-        baseNodes = baseNodes.filter(n => seedSet.has(n.id) || n.kind === filterKind);
+        baseNodes = baseNodes.filter(n => seedSet.has(n.id) || n.kind === filterKind || sessionPinnedNodeIds.has(n.id));
+      }
+      if (sessionPinnedNodeIds.size > 0) {
+        const existingIds = new Set(baseNodes.map(n => n.id));
+        const extraPinned = legacyNodes.filter(n => sessionPinnedNodeIds.has(n.id) && !existingIds.has(n.id));
+        if (extraPinned.length > 0) {
+          baseNodes = [...baseNodes, ...extraPinned];
+        }
       }
       const ids = new Set(baseNodes.map(n => n.id));
-      const baseEdges = expanded.edges.filter(e => ids.has(e.from) && ids.has(e.to));
+      const baseEdges = legacyEdges.filter(e => ids.has(e.from) && ids.has(e.to));
       return { baseNodes, baseEdges };
     }
     let baseNodes = isDefaultCoreHubView
-      ? legacyNodes.filter(n => coreHubNodeIds.has(n.id))
+      ? legacyNodes.filter(n => coreHubNodeIds.has(n.id) || sessionPinnedNodeIds.has(n.id))
       : legacyNodes;
     if (filterKind !== 'all') {
-      baseNodes = baseNodes.filter(n => n.kind === filterKind);
+      baseNodes = baseNodes.filter(n => n.kind === filterKind || sessionPinnedNodeIds.has(n.id));
     }
     if (radarFilter === 'orphans') {
-      baseNodes = baseNodes.filter(n => orphanNodeIds.has(n.id));
+      baseNodes = baseNodes.filter(n => orphanNodeIds.has(n.id) || sessionPinnedNodeIds.has(n.id));
     }
     const ids = new Set(baseNodes.map(n => n.id));
     const baseEdges = legacyEdges.filter(e => ids.has(e.from) && ids.has(e.to));
     return { baseNodes, baseEdges };
-  }, [activeFocusSeeds, legacyNodes, legacyEdges, focusHops, isDefaultCoreHubView, coreHubNodeIds, filterKind, radarFilter, orphanNodeIds]);
+  }, [activeFocusSeeds, legacyNodes, legacyEdges, focusHops, isDefaultCoreHubView, coreHubNodeIds, filterKind, radarFilter, orphanNodeIds, sessionPinnedNodeIds]);
 
   const simplified = useMemo(() => {
     if (isDefaultCoreHubView || Boolean(activeFocusSeeds) || isList || debouncedQuery.length > 0 || showSources || expandAllSources || radarFilter !== 'none') {
@@ -846,13 +858,15 @@ export function MemoryGraphPane({
         totalCount: collapsed.nodes.length,
       };
     }
+    const pinnedSet = new Set<string>(activeFocusSeeds ?? []);
+    for (const id of sessionPinnedNodeIds) pinnedSet.add(id);
     return capGraphNodesForLayout(collapsed.nodes, collapsed.edges, {
       maxNodes: MAX_GRAPH_LAYOUT_NODES,
       degreeById: totalRelationCounts,
       updatedMsById,
-      pinnedIds: activeFocusSeeds ? new Set(activeFocusSeeds) : undefined,
+      pinnedIds: pinnedSet.size > 0 ? pinnedSet : undefined,
     });
-  }, [isList, collapsed.nodes, collapsed.edges, totalRelationCounts, updatedMsById, activeFocusSeeds]);
+  }, [isList, collapsed.nodes, collapsed.edges, totalRelationCounts, updatedMsById, activeFocusSeeds, sessionPinnedNodeIds]);
 
   const nodes = canvasCapped.nodes;
   const visibleIds = useMemo(() => new Set(nodes.map(n => n.id)), [nodes]);
@@ -879,6 +893,51 @@ export function MemoryGraphPane({
     canvasAspect,
     !isList,
   );
+
+  // Post-reload Ego connectivity check for newly created nodes
+  useEffect(() => {
+    const pendingToast = pendingCreatedToastRef.current;
+    if (!pendingToast || !kbNodeMap.has(pendingToast.id)) return;
+    pendingCreatedToastRef.current = null;
+    if (!activeFocusSeeds?.length) return;
+    const naturalEgo = expandEgoNeighborhood(legacyNodes, legacyEdges, activeFocusSeeds, focusHops);
+    const inEgoNeighborhood = naturalEgo.nodes.some(n => n.id === pendingToast.id);
+    const linkedViaProject = Boolean(pendingToast.projectId && activeFocusSeeds.includes(pendingToast.projectId));
+    if (!inEgoNeighborhood && !linkedViaProject) {
+      toast.success(`已创建「${pendingToast.label}」并同步展示在当前视图`, {
+        action: {
+          label: '返回核心枢纽',
+          onClick: handleExitEgoExpansion,
+        },
+      });
+    }
+  }, [kbNodeMap, legacyNodes, legacyEdges, activeFocusSeeds, focusHops, handleExitEgoExpansion]);
+
+  // Focus camera on newly created node ONLY after nodes & layout positions settle past structuralFitKey auto-fit
+  useEffect(() => {
+    const targetId = pendingFocusNodeIdRef.current;
+    if (!targetId) return;
+    if (isList) {
+      if (visibleIds.has(targetId)) {
+        pendingFocusNodeIdRef.current = null;
+      }
+      return;
+    }
+    if (layoutComputing || !visibleIds.has(targetId) || !layout.positions.has(targetId)) return;
+    let rafId = 0;
+    const timer = window.setTimeout(() => {
+      if (pendingFocusNodeIdRef.current !== targetId) return;
+      pendingFocusNodeIdRef.current = null;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        camera.current?.focusNode(targetId, { onlyIfOffscreen: true });
+      });
+    }, 280);
+    return () => {
+      window.clearTimeout(timer);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [isList, layoutComputing, layout.positions, visibleIds]);
 
   const graphScopeKey = useMemo(
     () => `${archiveMode}:${filterKind}:${radarFilter}:${focusHops}:${activeFocusSeeds?.join(',') ?? 'core'}`,
@@ -1378,6 +1437,7 @@ export function MemoryGraphPane({
               type="button"
               className="nav-return-pill"
               data-testid="nav-return-pill"
+              aria-label={returnTrailLabel}
               title={`${returnTrailLabel} (Alt+←)`}
               onClick={onReturnTrail}
             >
@@ -1388,7 +1448,7 @@ export function MemoryGraphPane({
           <h1 id="graph-title" className="sr-only">记忆知识图谱</h1>
           <div ref={graphTabsRef} className="graph-seg-pill mw-sliding-host" role="tablist" aria-label="图谱主视图">
             <span className="mw-sliding-pill" style={graphTabsPillStyle} aria-hidden="true" />
-            <button type="button" role="tab" aria-selected={topTab === 'canvas'} aria-pressed={topTab === 'canvas'} disabled={!canToggleViews} onClick={() => { setFocusNodeIds(null); setFocusTrail([]); setFocusHops(1); switchTab('canvas'); }}>图谱画布</button>
+            <button type="button" role="tab" aria-selected={topTab === 'canvas'} aria-pressed={topTab === 'canvas'} disabled={!canToggleViews} onClick={() => { setFocusNodeIds(null); setFocusTrail([]); setFocusHops(1); setSessionPinnedNodeIds(new Set()); switchTab('canvas'); }}>图谱画布</button>
             <button type="button" role="tab" aria-selected={topTab === 'list'} aria-pressed={topTab === 'list'} disabled={!canToggleViews} onClick={() => switchTab('list')}>节点列表</button>
             <button type="button" role="tab" aria-selected={topTab === 'people'} aria-pressed={topTab === 'people'} disabled={!connected} onClick={() => openPeopleFor(null)}>人物档案</button>
           </div>
@@ -1493,13 +1553,13 @@ export function MemoryGraphPane({
               <div className="graph-filter-field">
                 <span>归档状态</span>
                 <div className="graph-seg-pill" role="group" aria-label="归档状态筛选">
-                  <button type="button" aria-pressed={archiveMode === 'active'} onClick={() => setArchiveMode('active')}>
+                  <button type="button" aria-pressed={archiveMode === 'active'} onClick={() => { setSessionPinnedNodeIds(new Set()); setArchiveMode('active'); }}>
                     活跃{snapshot ? ` (${snapshot.total_active_nodes})` : ''}
                   </button>
-                  <button type="button" aria-pressed={archiveMode === 'archived'} onClick={() => setArchiveMode('archived')}>
+                  <button type="button" aria-pressed={archiveMode === 'archived'} onClick={() => { setSessionPinnedNodeIds(new Set()); setArchiveMode('archived'); }}>
                     已归档{snapshot ? ` (${snapshot.total_archived_nodes})` : ''}
                   </button>
-                  <button type="button" aria-pressed={archiveMode === 'all'} onClick={() => setArchiveMode('all')}>
+                  <button type="button" aria-pressed={archiveMode === 'all'} onClick={() => { setSessionPinnedNodeIds(new Set()); setArchiveMode('all'); }}>
                     全部
                   </button>
                 </div>
@@ -1852,7 +1912,7 @@ export function MemoryGraphPane({
             <h2>{archiveMode === 'archived' ? '暂无已归档节点' : '当前筛选下暂无匹配节点'}</h2>
             <p className="muted">{archiveMode === 'archived' ? '已归档的历史项目与节点将集中保存在这里，可随时恢复。' : '可切换为「活跃 / 全部」或清空关键词与类型筛选。'}</p>
             <div className="reading-empty-actions">
-              <button type="button" className="btn-secondary" onClick={() => { setFilterKind('all'); setRadarFilter('none'); setShowPending(true); setShowSources(true); setNodeQuery(''); setArchiveMode('active'); setFocusNodeIds(null); setFocusTrail([]); setFocusHops(1); setCollapsedProjectIds(new Set()); setActivePath(null); }}>
+              <button type="button" className="btn-secondary" onClick={() => { setFilterKind('all'); setRadarFilter('none'); setShowPending(true); setShowSources(true); setNodeQuery(''); setArchiveMode('active'); setFocusNodeIds(null); setFocusTrail([]); setFocusHops(1); setCollapsedProjectIds(new Set()); setActivePath(null); setSessionPinnedNodeIds(new Set()); }}>
                 重置筛选
               </button>
             </div>
@@ -2107,8 +2167,17 @@ export function MemoryGraphPane({
         projects={projects}
         onClose={() => setCreateOpen(false)}
         onCreated={created => {
+          setSessionPinnedNodeIds(prev => {
+            const next = new Set(prev);
+            next.add(created.id);
+            return next;
+          });
+          pendingFocusNodeIdRef.current = created.id;
+          pendingCreatedToastRef.current = activeFocusSeeds?.length
+            ? { id: created.id, label: created.label, projectId: created.project_id ?? null }
+            : null;
           triggerReload();
-          setTopTab('canvas');
+          setTopTab(prev => (prev === 'people' ? 'canvas' : prev));
           setSelected(created.id);
           setSelectedIds(new Set([created.id]));
         }}
